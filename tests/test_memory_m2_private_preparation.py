@@ -65,18 +65,15 @@ class TunnelCompositionTest(unittest.TestCase):
     def test_inert_composition_keeps_database_offline_and_publishes_no_port(self):
         values = {
             "LAB_CORE_IMAGE": "sha256:" + "a" * 64,
-            "LAB_POSTGRES_IMAGE": "postgres@sha256:" + "b" * 64,
             "LAB_HTTP_DIRECTORY": "/run/andy-memory-m2/http",
             "LAB_PRIVATE_CONFIG": "/protected/example/config.json",
             "LAB_DB_PASSWORD_FILE": "/protected/example/db-password",
-            "LAB_VERIFIER_PROXY": "http://certificate-proxy:3128",
-            "LAB_TLS_IMAGE": "unused:inert",
-            "LAB_TLS_DIRECTORY": "/protected/unused",
         }
         result = subprocess.run(
             ["docker", "compose", "-f", "experiments/incremental_memory/device/compose.tunnel.yaml",
              "--profile", "authorized-device", "config", "--format", "json"],
-            env={**os.environ, **values}, check=True, capture_output=True, text=True, timeout=15,
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("LAB_")}, **values},
+            check=True, capture_output=True, text=True, timeout=15,
         )
         config = json.loads(result.stdout)
         self.assertEqual(set(config["services"]), {"core", "db", "socket-init", "certificate-proxy"})

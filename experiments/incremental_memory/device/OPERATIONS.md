@@ -90,6 +90,11 @@ the HTTP directory to a dedicated bind mount reachable by the host connector. It
 has no TLS container, published port, restart policy, Docker socket or production
 mount. It is an independent Compose entrypoint, NOT an overlay to activate alongside
 `compose.yaml`. The bind directory must be created explicitly and exclusively before
+socket-init. The three selected service declarations are explicit here: Compose
+`extends` also evaluates unused TLS variables, so it cannot remove those obsolete
+prerequisites. Images, limits, HBA and service commands remain the certified ones.
+The base declaration is preserved, and no TLS image/path placeholder is required by
+the tunnel entrypoint. The bind directory must be created explicitly before
 socket-init; missing paths fail instead of being auto-created. The certificate proxy
 is pinned to Canonical's Squid 7.2 image and admits only CONNECT to
 `www.googleapis.com:443`, rejecting direct IPs, private destinations and plain HTTP.

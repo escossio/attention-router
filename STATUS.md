@@ -18,6 +18,8 @@ corrected from the upstream Canonical source. Removed an unsupported cloudflared
 configuration key detected by the installed binary's offline validator.
 Core DNS fallback to host resolvers is explicitly disabled; its internal proxy alias
 continues through Docker service discovery. Final certification covers this boundary.
+The tunnel entrypoint no longer inherits unused TLS variables through Compose
+extends; its four actual inputs are tested without dummy TLS configuration.
 
 ## Pré-voo CI pós-merge · #428
 
