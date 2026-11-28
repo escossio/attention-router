@@ -4,8 +4,7 @@ on:
   pull_request:
     branches: [experiment/incremental-memory-v0-device]
     paths:
-      - experiments/incremental_memory/device/prepare_private.py
-      - experiments/incremental_memory/device/compose.tunnel.yaml
+      - experiments/incremental_memory/device/**
       - tests/test_memory_m2_private_preparation.py
       - .github/workflows/m2-preparation.yml
 permissions:
@@ -13,7 +12,7 @@ permissions:
 jobs:
   preparation:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -31,3 +30,7 @@ jobs:
           docker compose version
           python -m unittest discover -s tests -p test_memory_m2_private_preparation.py -v
           git diff --exit-code
+      - name: Certify restricted certificate proxy on this disposable worker
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash experiments/incremental_memory/device/certify-proxy.sh "$EXPECTED_SHA"

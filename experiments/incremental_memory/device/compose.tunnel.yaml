@@ -21,15 +21,45 @@ services:
       file: compose.yaml
       service: core
     pull_policy: never
+    environment:
+      HTTPS_PROXY: http://certificate-proxy:3128
+      NO_PROXY: ""
     volumes:
       - type: bind
         source: ${LAB_HTTP_DIRECTORY:?exclusive HTTP socket directory required}
         target: /http
         bind:
           create_host_path: false
+  certificate-proxy:
+    profiles: [authorized-device]
+    # Canonical ubuntu/squid 7.2-26.04_stable, exact linux/amd64 manifest.
+    image: ubuntu/squid@sha256:c00d84ee3376797a1d7f709bd4d8de2903299dc859e0aa4026632d2c4fc3ed22
+    platform: linux/amd64
+    entrypoint: [/usr/sbin/squid]
+    command: [-N, -f, /etc/squid/squid.conf]
+    user: "584792:584792"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    mem_limit: 128m
+    cpus: 0.25
+    tmpfs: [/tmp]
+    dns: [1.1.1.1]
+    sysctls:
+      net.ipv4.ip_forward: "0"
+      net.ipv6.conf.all.forwarding: "0"
+    volumes:
+      - ./certificates.squid.conf:/etc/squid/squid.conf:ro
+    networks: [lab, certificate-egress]
 networks:
   lab:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-am2-core
+  certificate-egress:
+    driver_opts:
+      com.docker.network.bridge.name: br-am2-egress
 volumes:
   pgdata: {}
   pgsocket: {}

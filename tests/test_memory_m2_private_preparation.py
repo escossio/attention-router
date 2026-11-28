@@ -79,10 +79,13 @@ class TunnelCompositionTest(unittest.TestCase):
             env={**os.environ, **values}, check=True, capture_output=True, text=True, timeout=15,
         )
         config = json.loads(result.stdout)
-        self.assertEqual(set(config["services"]), {"core", "db", "socket-init"})
+        self.assertEqual(set(config["services"]), {"core", "db", "socket-init", "certificate-proxy"})
         self.assertEqual(config["services"]["core"]["pull_policy"], "never")
         self.assertEqual(config["services"]["db"]["network_mode"], "none")
-        self.assertTrue(next(iter(config["networks"].values()))["internal"])
+        self.assertTrue(config["networks"]["lab"]["internal"])
+        self.assertEqual(set(config["services"]["core"]["networks"]), {"lab"})
+        proxy = config["services"]["certificate-proxy"]
+        self.assertEqual(proxy["sysctls"]["net.ipv4.ip_forward"], "0")
         for service in config["services"].values():
             self.assertFalse(service.get("ports"))
             self.assertEqual(service["restart"], "no")

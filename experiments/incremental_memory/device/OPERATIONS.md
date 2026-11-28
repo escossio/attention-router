@@ -77,10 +77,28 @@ the HTTP directory to a dedicated bind mount reachable by the host connector. It
 has no TLS container, published port, restart policy, Docker socket or production
 mount. It is an independent Compose entrypoint, NOT an overlay to activate alongside
 `compose.yaml`. The bind directory must be created explicitly and exclusively before
-socket-init; missing paths fail instead of being auto-created. The core's restricted
-Google certificate proxy and bridge-to-host deny enforcement are STILL required;
-an internal bridge by itself is not proof of isolation. No network policy is applied
-by this preparation. Import the certified archive only after checking its checksum
+socket-init; missing paths fail instead of being auto-created. The certificate proxy
+is pinned to Canonical's Squid 7.2 image and admits only CONNECT to
+`www.googleapis.com:443`, rejecting direct IPs, private destinations and plain HTTP.
+TLS is verified by the existing client, never intercepted. The proxy has two
+exclusive bridges because it alone must reach both core and public certificates;
+IP forwarding is disabled and it has no NET_ADMIN capability. `isolation.nft` is a
+NEW scoped table: it drops traffic from both new bridges to host services, confines
+the core to proxy port3128, and confines proxy egress to public HTTPS and the
+dedicated public DNS resolver. It does not flush or replace existing rules. The
+proxy ACL further restricts the HTTPS destination; CONNECT does not filter encrypted
+URL paths. Fixed bridge names are interface identifiers, not static IP assignments,
+and must pass collision checks before creation.
+
+An internal bridge alone is not isolation evidence. Apply the prepared nft table
+BEFORE starting any M2 container and prove packet enforcement in the authorized
+window. `cloudflared.service.example` separately constrains the new host process
+with DynamicUser, credential-file loading, read-only socket access and cgroup IP
+allowlists for Cloudflare edges/DNS. Actual kernel BPF enforcement and socket
+permissions must be proven; unsupported controls block activation. Copy only the
+dedicated `resolv.conf.example` into its private mount namespace, never over the
+host resolver. No network policy or unit is applied by preparation.
+Import the certified archive only after checking its checksum
 and image config/source labels; core uses `pull_policy: never` to prevent substitution.
 
 Communication matrix (all mandatory except the deliberately unused local TLS front):
@@ -93,8 +111,8 @@ Communication matrix (all mandatory except the deliberately unused local TLS fro
 | core | M2 database | Unix PostgreSQL socket | existing SCRAM/runtime roles |
 | core | approved certificate proxy | HTTP CONNECT | only www.googleapis.com:443; deny host/private destinations |
 
-No L2 identity, dedicated/static IP or VLAN is needed. Only core/proxy require the
-isolated lab bridge, with separately validated host denial. Existing host cloudflared
+No L2 identity, dedicated/static IP or VLAN is needed. Core/proxy share the internal
+lab bridge; only the proxy joins the separate egress bridge. Existing host cloudflared
 is reused as a binary in a NEW process; productive connectors are untouched. No
 additional credential is required on Android for Cloudflare. A signed native
 ClientSession remains necessary regardless of successful network reachability.
