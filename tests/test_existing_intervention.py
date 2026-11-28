@@ -130,6 +130,24 @@ def test_authority_runs_in_separate_fixed_process():
     assert all("postgresql" not in str(value) for value in args)
 
 
+def test_phase_children_do_not_dirty_the_verified_checkout(harness, monkeypatch, tmp_path):
+    import subprocess
+    import sys
+    directory, digest, _ = harness
+    source = tmp_path / "child_module.py"
+    source.write_text("VALUE = 1\n")
+    previous = ops.command
+    def child(args, env):
+        code = ("import importlib.util,sys; "
+                "s=importlib.util.spec_from_file_location('child',sys.argv[1]); "
+                "s.loader.exec_module(importlib.util.module_from_spec(s))")
+        subprocess.run([sys.executable, "-c", code, str(source)], env=env, check=True)
+        assert not (tmp_path / "__pycache__").exists()
+        return previous(args, env)
+    monkeypatch.setattr(ops, "command", child)
+    assert ops.execute(directory, "apply", digest)["status"] == "APPLIED"
+
+
 def test_subprocess_failure_does_not_expose_captured_diagnostics(monkeypatch):
     monkeypatch.setattr(ops.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout=b"private", stderr=b"private"))
     with pytest.raises(ValueError, match="^INTERVENTION_CHILD_REFUSED$"):

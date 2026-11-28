@@ -16,6 +16,10 @@ import runpy
 import subprocess
 import sys
 
+# The promotion gate requires a completely clean checkout, including ignored
+# files. Read-only module loading must not create bytecode in that checkout.
+sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "ops/context-canary"
 RUNTIME = runpy.run_path(str(OPS / "existing_runtime_release.py"))
@@ -267,7 +271,8 @@ def execute(directory, mode, authorization):
         manifest, configured = load(directory)
         manifest_hash = digest(directory / "manifest.json")
         require(authorization == manifest_hash, "EXPLICIT_MANIFEST_AUTHORIZATION_REQUIRED")
-        env = {"PATH": str(Path(manifest["python"]).parent) + ":/usr/bin:/bin", "PYTHONPATH": str(ROOT), "HOME": str(Path.home()), **configured}
+        env = {"PATH": str(Path(manifest["python"]).parent) + ":/usr/bin:/bin", "PYTHONPATH": str(ROOT),
+               "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(Path.home()), **configured}
         state_path = directory / "state.json"
         state = read(state_path) if state_path.exists() else new_state(manifest_hash)
         validate_journal(state, manifest_hash)
