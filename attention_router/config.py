@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     context_source_consent_api_enabled: bool = False
     context_epoch_authority_canary_enabled: bool = False
     staged_context_private_canary_enabled: bool = False
+    owner_direct_text_query_enabled: bool = False
+    owner_direct_text_start_at: datetime | None = None
     staged_context_canary_owner_id: str | None = None
     staged_context_canary_source_account: str | None = None
     client_session_challenge_ttl_seconds: int = 300

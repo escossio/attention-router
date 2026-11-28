@@ -26,6 +26,7 @@ class ClientContextScope:
     source_account: str
     start: datetime
     resource_id: str
+    purpose: str = "prospective_context"
 
 
 class ClientContextReader:

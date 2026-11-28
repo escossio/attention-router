@@ -2,13 +2,18 @@
 
 ## Owner direct text candidate · #479 · 2026-11-28
 
-V0 now has a read-only existing-archive retrieval operation for the explicitly
-requested latest own direct WhatsApp text. Eighteen targeted synthetic SQLite
-checks pass; this does not certify PostgreSQL locks or authenticated delivery.
-No API route, source grant, migration or operational activation was performed.
-Wiring remains blocked by an unresolved direct conversation binding and the
-old media-specific consent contract. G3 remains NO_GO; G6 pending. Existing lab
-artifacts, persistence and capture are preserved.
+The active OWNER self-chat binding is resolved. Its existing authenticated ingress
+receipts are the source; ordinary from_me observations and third-party chats are
+excluded. Typed `owner_direct_text` consent reuses existing scope/decision tables,
+ClientSession authority and the StagedDelivery final fence. No media artifacts,
+conversation segments or revisions are invented; source versions are content seals.
+
+The existing API has a default-OFF composition hook using its ClientSessionService.
+It preserves canary/schema/role/loopback guards and uses no embedding provider.
+Twenty-two short synthetic retrieval tests pass locally. New authenticated
+PostgreSQL enrollment/grant/query/revocation/edit cases await distributed CI for
+the new SHA. Production data, grants, services, M0 and history remain unchanged.
+G3 stays NO_GO; G6 pending. No route was activated and no app was installed.
 
 ## Pré-voo CI pós-merge · #428
 

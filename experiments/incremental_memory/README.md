@@ -7,40 +7,48 @@ Tracking: #479. No production activation; G3 NO_GO, G6 pending.
 The owner's subsequent decision stops parallel lab provisioning. Existing lab
 artifacts below are historical/reproducible evidence, not an active rollout plan.
 
-`owner_direct_text.py` adds only the requested last-own-direct-text retrieval.
-It reads existing `conversation_messages`, `conversation_threads` and
-`inbound_events`; it does not copy text into the synthetic information schema.
+`owner_direct_text.py` retrieves only the requested latest eligible own direct
+text from existing authenticated OWNER self-chat `inbound_events`. It excludes
+ordinary outbound observations, groups, media, other senders and scenario data.
+It never dispatches the stored text as a command or copies it into the V0 schema.
 Interpretation, retrieval, revalidation and presentation remain separate.
 
-The caller must resolve the exact tenant, source account, direct conversation,
-sender and capture window from authenticated authority, and supply only IDs
-already permitted by current source consent. Scope values are NOT capabilities.
-This module is deliberately not exposed by an API, CLI or startup hook. It is
-not safe to replace the final authority fence with its equality check: inserts,
-edits, revocations and delivery still require the existing coordinated guard.
+`context_owner_text.py` adapts existing source-consent tables under the explicit
+purpose `owner_direct_text`. The scope anchor and receipt/message IDs identify
+real ingress records. A content-derived 128-bit revision identifier and full
+256-bit seal bind consent to the actual record; neither is a fabricated historical
+revision. Enrollment grants nothing. Existing authenticated OWNER authorization
+is required to grant individual sources with bounded retention. A grant for the
+old media purpose cannot authorize text. Revocation and source changes invalidate
+the detached response before actual ASGI delivery.
 
-Contract `2` retains the V0 envelope and uses actual opaque source revisions
-instead of synthetic integer revision numbers. Evidence identifies the existing
-message and actual inbound event; no media receipt or conversation segment is
-fabricated. A timestamp tie abstains as AMBIGUOUS. A resolved scope with no
-permitted text returns INSUFFICIENT_EVIDENCE. An unresolved identity/scope or
-storage failure is not evidence of absence and must fail as unavailable.
+`install_owner_text_query` prepares `/api/v1/client/context/query` in the existing
+API, reusing its ClientSessionService. `OWNER_DIRECT_TEXT_QUERY_ENABLED` defaults
+OFF. The existing canary, database role/schema, epoch, fence and loopback guards
+remain mandatory. Writer configuration is separate and uses the existing source
+consent routes, only when explicitly enabled. `OWNER_DIRECT_TEXT_START_AT` fixes
+the authorized historical window; it does not grant sources. No configuration,
+credential, scope or grant is created by installing this candidate. No new model,
+server, network, migration or production resource is introduced.
 
-Blocked wiring: `PgSourceConsent` and `AuthenticatedOwnerScopeRegistry` currently
-require an artifact/media receipt. Plain text is captured with an inbound event.
-No media grant is synthesized and no guard is relaxed by this candidate. The
-existing StagedDelivery boundary and final ClientSession/OWNER revalidation
-must be retained when a legitimate text-source consent adapter is available.
-The normal API remains unchanged. G3/G6 are not waived.
+Contract `2` preserves the V0 answer envelope with opaque source revisions,
+actual evidence IDs and excerpts. Timestamp ties produce AMBIGUOUS. A valid
+scope without eligible permitted text produces INSUFFICIENT_EVIDENCE. Identity,
+scope, infrastructure or stale-evidence failures refuse delivery; they are not
+reported as absence of knowledge. Source body and private identifiers must never
+appear in public CI or GitHub evidence.
 
-Validation: `pytest -q tests/test_owner_direct_text_memory.py` covers persisted
-synthetic retrieval in a new session, tenant/account/author/thread isolation,
-voice/group exclusion, revoked/unselected sources, ties and stale revisions.
-SQLite tests do not certify PostgreSQL locking or operational delivery.
+Validation: `tests/test_owner_direct_text_memory.py` covers persisted retrieval
+in a new session, exact isolation, provenance, redaction, timestamp ties and edits.
+`tests/integration/test_postgres_owner_text_query.py` exercises real disposable
+ClientSession, enrollment, grant, HTTP response and last-mile revoke/edit refusal.
+The latter must run on distributed PostgreSQL workers. SQLite success alone does
+not certify locking, consent or authenticated delivery.
 
-Live continuity: capture, writers, source history and cursors are unchanged.
-Historical acceleration: only already persisted, explicitly permitted source
-IDs may be read; no import, extraction, backfill or migration is introduced.
+Live continuity: ingress, capture, writers, history and cursors are unchanged.
+Historical acceleration: read only existing explicitly permitted receipts; no
+import, extraction or backfill. Current application delivery remains blocked by
+operational gates; this preparation neither releases G3/G6 nor activates a route.
 
 Python 3.13 and PostgreSQL 16.15 images are digest-pinned in compose.yaml.
 Both containers use network_mode none; PostgreSQL listens only on the dedicated

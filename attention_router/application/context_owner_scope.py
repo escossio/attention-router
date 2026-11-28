@@ -29,12 +29,23 @@ def _deny():
 class AuthenticatedOwnerScopeRegistry:
     """An existing scope ID is a locator, never proof of authority by itself."""
 
-    def __init__(self, *, client_sessions, clock=None, auth_clock=None):
+    def __init__(self, *, client_sessions, clock=None, auth_clock=None, purpose=PURPOSE):
         if not callable(getattr(client_sessions, "authenticated_bootstrap", None)):
             raise ValueError("CONTEXT_SCOPE_AUTHORITY_REQUIRED")
         self._bootstrap = client_sessions.authenticated_bootstrap
         self._clock = clock or (lambda: datetime.now(UTC))
         self._auth_clock = auth_clock or self._clock
+        if purpose not in (PURPOSE, "owner_direct_text"):
+            raise ValueError("CONTEXT_SCOPE_PURPOSE_UNSUPPORTED")
+        self._purpose = purpose
+
+    def authenticated_owner(self, session, bearer):
+        identity = self._bootstrap(session, session_token=bearer, now=self._auth_clock())
+        if not identity.active_tenant_id or not identity.human_identity_id or not any(
+            m.tenant_id == identity.active_tenant_id and m.role.value == "OWNER" for m in identity.memberships
+        ):
+            _deny()
+        return identity
 
     def resolve(self, session, *, bearer: str, scope_ref: str) -> ClientContextScope:
         if not canary_configured():
@@ -58,7 +69,7 @@ class AuthenticatedOwnerScopeRegistry:
                 ContextConsentScopeRow.id == scope_ref[4:],
                 ContextConsentScopeRow.tenant_id == tenant_id,
                 ContextConsentScopeRow.owner_id == owner_id,
-                ContextConsentScopeRow.purpose == PURPOSE,
+                ContextConsentScopeRow.purpose == self._purpose,
             ).with_for_update(read=True).execution_options(populate_existing=True)
         )
         if row is None:
@@ -89,11 +100,11 @@ class AuthenticatedOwnerScopeRegistry:
             _deny()
 
         tenant = session.get(TenantRow, tenant_id, populate_existing=True)
-        resource = session.get(ResourceRow, row.resource_id, populate_existing=True)
+        resource = session.get(ResourceRow, row.resource_id, populate_existing=True) if self._purpose == PURPOSE else None
         if (
             tenant is None or tenant.status != "ACTIVE"
-            or resource is None or resource.tenant_id != tenant_id
-            or resource.status != "ACTIVE"
+            or (self._purpose == PURPOSE and (resource is None or resource.tenant_id != tenant_id
+                or resource.status != "ACTIVE"))
         ):
             _deny()
 
@@ -116,14 +127,19 @@ class AuthenticatedOwnerScopeRegistry:
         if actor_key != owners[0].actor_key:
             _deny()
 
-        return ClientContextScope(
+        scope = ClientContextScope(
             tenant_id=tenant_id,
             owner_id=owner_id,
             owner_binding_id=row.binding_id,
             source_account=row.source_account,
             start=start,
             resource_id=row.resource_id,
+            purpose=self._purpose,
         )
+        if self._purpose == "owner_direct_text":
+            from attention_router.application.context_owner_text import scope_details
+            scope_details(session, scope, owners[0], now=now)
+        return scope
 
     def enroll(self, session, *, bearer: str, message_id: str, capture_start: datetime) -> str:
         """Register a scope explicitly, without authorizing ANY source.
@@ -133,6 +149,9 @@ class AuthenticatedOwnerScopeRegistry:
         rows. A fixed server-side capture_start is mandatory; this method
         never chooses an earlier history window on the client's behalf.
         """
+        if self._purpose == "owner_direct_text":
+            from attention_router.application.context_owner_text import enroll_text
+            return enroll_text(self, session, bearer=bearer, message_id=message_id, capture_start=capture_start)
         from sqlalchemy.dialects.postgresql import insert
 
         from attention_router.infrastructure.artifact_models import ArtifactReceiptRow, ArtifactRow

@@ -47,8 +47,8 @@ class StagedContextEndpoint:
             await self._handle(scope, receive, send, correlation)
 
     async def _handle(self, scope, receive, send, correlation):
-        # This route is never mounted by the normal application. Production
-        # canary traffic is accepted only via a direct loopback socket.
+        # Both the private composition and the explicit existing-API cut retain
+        # the direct-loopback guard. Forwarded headers cannot grant admission.
         if settings.app_env != "test" and (
             not canary_configured()
             or (scope.get("client") or (None,))[0] not in ("127.0.0.1", "::1")

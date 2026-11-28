@@ -100,6 +100,9 @@ human_identity_service = HumanIdentityService(
 )
 device_bootstrap_service = DeviceBootstrapService(settings=settings)
 client_session_service = ClientSessionService(settings=settings)
+if settings.owner_direct_text_query_enabled:
+    from attention_router.web.private_context import install_owner_text_query
+    install_owner_text_query(app, client_session_service)
 client_location_service = ClientLocationService(
     settings=settings,
     session_service=client_session_service,
