@@ -1,5 +1,26 @@
 # Project status
 
+## M2 operational preparation — issue #479
+
+Separate branch `experiment/incremental-memory-v0-operational`, dependent on #482.
+Certified runtime/image SHA `75664b583283d4730b78c181506386da8ed989fb` stays frozen.
+Added private-material preparation (stable lab signer and independent secrets),
+an inert tunnel composition reusing the certified core/DB, source-blocked Cloudflare
+configuration and three bounded preparation tests. Preparation CI passed on df9e55f.
+Added a pinned certificate proxy, scoped inert nft table and dedicated connector
+unit. Worker run 46188452664 on 6534207 passed all three preparation tests, six
+proxy refusals and real TLS retrieval of public Google certificates. nft check,
+systemd unit parsing, Ruff and diff checks pass; evidence is recorded in #479. No endpoint,
+network, database or physical APK activation. External account administration is
+still required. G3 NO_GO; G6 pending. M0 and existing services remain untouched.
+Worker smoke identified the packaged Squid binary as `squid-gnutls`; entrypoint
+corrected from the upstream Canonical source. Removed an unsupported cloudflared
+configuration key detected by the installed binary's offline validator.
+Core DNS fallback to host resolvers is explicitly disabled; its internal proxy alias
+continues through Docker service discovery. Final certification covers this boundary.
+The tunnel entrypoint no longer inherits unused TLS variables through Compose
+extends; its four actual inputs are tested without dummy TLS configuration.
+
 ## Pré-voo CI pós-merge · #428
 
 Validação autenticada do App e do vínculo PR/commit nos dois publishers, com pré-voo somente leitura. Uma integração futura preserva a árvore do head certificado. Ativação requer novo pacote autorizado.

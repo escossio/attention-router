@@ -1,0 +1,106 @@
+# Inert alternative entrypoint for the existing certified image + host cloudflared.
+# Standalone declaration: Compose extends would evaluate unused TLS secrets too.
+name: andy-memory-m2
+services:
+  socket-init:
+    profiles: [authorized-device]
+    image: python@sha256:8d9d0b8bcf6506481eae4907c18f5e3e7902e629f5f6d684f9e7c32e85e3ddf0
+    network_mode: none
+    read_only: true
+    restart: "no"
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    command: [python, -c, "import os; os.chown('/socket',70,70); os.chmod('/socket',0o2770); os.chown('/http',10001,10001); os.chmod('/http',0o2770)"]
+    volumes:
+      - pgsocket:/socket
+      - type: bind
+        source: ${LAB_HTTP_DIRECTORY:?exclusive HTTP socket directory required}
+        target: /http
+        bind:
+          create_host_path: false
+  db:
+    profiles: [authorized-device]
+    image: postgres@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+    network_mode: none
+    depends_on:
+      socket-init:
+        condition: service_completed_successfully
+    command: [postgres, -c, listen_addresses=, -c, unix_socket_directories=/socket, -c, unix_socket_permissions=0770, -c, hba_file=/run/lab/pg_hba.conf, -c, shared_buffers=64MB, -c, max_connections=12]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/lab/db-password
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=reject
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - pgsocket:/socket
+      - ${LAB_DB_PASSWORD_FILE:?exclusive experimental secret required}:/run/lab/db-password:ro
+      - ./pg_hba.conf:/run/lab/pg_hba.conf:ro
+    mem_limit: 512m
+    cpus: 1
+    restart: "no"
+  core:
+    profiles: [authorized-device]
+    image: ${LAB_CORE_IMAGE:?exact certified local image ID required}
+    command: [uvicorn, experiments.incremental_memory.device.runtime:load_app, --factory, --uds, /http/app.sock, --no-access-log]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: "10001:10001"
+    group_add: ["70"]
+    depends_on:
+      socket-init:
+        condition: service_completed_successfully
+    mem_limit: 256m
+    cpus: 0.5
+    restart: "no"
+    networks: [lab]
+    tmpfs: [/tmp]
+    pull_policy: never
+    # Docker resolves the internal proxy alias; do not forward other DNS to host resolvers.
+    dns: [127.0.0.1]
+    environment:
+      ANDY_LAB_CONFIG: /run/lab/config.json
+      HTTPS_PROXY: http://certificate-proxy:3128
+      NO_PROXY: ""
+    volumes:
+      - ${LAB_PRIVATE_CONFIG:?protected experimental file required}:/run/lab/config.json:ro
+      - pgsocket:/socket
+      - type: bind
+        source: ${LAB_HTTP_DIRECTORY:?exclusive HTTP socket directory required}
+        target: /http
+        bind:
+          create_host_path: false
+  certificate-proxy:
+    profiles: [authorized-device]
+    # Canonical ubuntu/squid 7.2-26.04_stable, exact linux/amd64 manifest.
+    image: ubuntu/squid@sha256:c00d84ee3376797a1d7f709bd4d8de2903299dc859e0aa4026632d2c4fc3ed22
+    platform: linux/amd64
+    entrypoint: [/usr/sbin/squid-gnutls]
+    command: [-N, -f, /etc/squid/squid.conf]
+    user: "584792:584792"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    mem_limit: 128m
+    cpus: 0.25
+    tmpfs: [/tmp]
+    dns: [1.1.1.1]
+    sysctls:
+      net.ipv4.ip_forward: "0"
+      net.ipv6.conf.all.forwarding: "0"
+    volumes:
+      - ./certificates.squid.conf:/etc/squid/squid.conf:ro
+    networks: [lab, certificate-egress]
+networks:
+  lab:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-am2-core
+  certificate-egress:
+    driver_opts:
+      com.docker.network.bridge.name: br-am2-egress
+volumes:
+  pgdata: {}
+  pgsocket: {}

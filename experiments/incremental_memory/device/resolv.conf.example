@@ -1,0 +1,3 @@
+# Used only in the dedicated connector's mount namespace; never /etc/resolv.conf on host.
+nameserver 1.1.1.1
+options timeout:2 attempts:2

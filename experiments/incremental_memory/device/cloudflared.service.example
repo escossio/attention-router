@@ -1,0 +1,37 @@
+# Prepared only. Do not install/start without the operational window.
+# No [Install] section and no automatic restart.
+[Unit]
+Description=Andy M2 exclusive experimental tunnel
+ConditionPathExists=/etc/andy-memory-m2/tunnel-token
+ConditionPathExists=/run/andy-memory-m2/http/app.sock
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=10001
+LoadCredential=tunnel-token:/etc/andy-memory-m2/tunnel-token
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version 4 --protocol http2 --metrics 127.0.0.1:0 --loglevel error --management-diagnostics=false run --token-file %d/tunnel-token
+Restart=no
+MemoryMax=128M
+CPUQuota=25%
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/srv /opt /var/lib /var/log -/run/docker.sock -/run/postgresql -/etc/cloudflared
+ReadOnlyPaths=/run/andy-memory-m2/http
+BindReadOnlyPaths=/etc/andy-memory-m2/resolv.conf:/etc/resolv.conf
+# Per-unit cgroup restrictions; do not change the host-wide firewall for this.
+# Kernel BPF support and enforcement must be verified before activation.
+IPAddressDeny=any
+IPAddressAllow=198.41.192.0/24 198.41.200.0/24 1.1.1.1/32

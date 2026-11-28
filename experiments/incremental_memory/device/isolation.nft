@@ -1,0 +1,30 @@
+# PREPARED ONLY. Add this NEW table in an authorized window; never flush ruleset.
+# Bridge names belong exclusively to the new M2 Compose project. Check collisions.
+# This protects container egress/host access, not the separate host cloudflared.
+table inet andy_m2_lab {
+  set nonglobal4 {
+    type ipv4_addr
+    flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+      169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16,
+      224.0.0.0/4, 240.0.0.0/4 }
+  }
+  chain deny_host {
+    type filter hook input priority -10; policy accept;
+    iifname { "br-am2-core", "br-am2-egress" } drop
+  }
+  chain restrict_forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "br-am2-core" ct state established,related accept
+    iifname "br-am2-core" oifname "br-am2-core" tcp dport 3128 accept
+    iifname "br-am2-core" drop
+    iifname "br-am2-egress" ct state established,related accept
+    iifname "br-am2-egress" ip daddr @nonglobal4 drop
+    # Lab certificate egress is deliberately IPv4 only. IPv6 cannot bypass denial.
+    iifname "br-am2-egress" meta nfproto ipv6 drop
+    iifname "br-am2-egress" ip daddr 1.1.1.1 udp dport 53 accept
+    iifname "br-am2-egress" ip daddr 1.1.1.1 tcp dport 53 accept
+    iifname "br-am2-egress" tcp dport 443 accept
+    iifname "br-am2-egress" drop
+  }
+}
