@@ -11,10 +11,18 @@ conversation segments or revisions are invented; source versions are content sea
 The existing API has a default-OFF composition hook using its ClientSessionService.
 It preserves canary/schema/role/loopback guards and uses no embedding provider.
 Twenty-three short synthetic retrieval tests pass locally. Recognizable key
-material is refused without echo or substitution by older text. New authenticated
-PostgreSQL enrollment/grant/query/revocation/edit cases await distributed CI for
-the new SHA. Production data, grants, services, M0 and history remain unchanged.
-G3 stays NO_GO; G6 pending. No route was activated and no app was installed.
+material is refused without echo or substitution by older text. The disposable
+PostgreSQL round at bee8aa3 passed all 831 tests, including authenticated
+scope enrollment/grant/query and last-mile revocation/edit refusal. Its Python
+round exposed one missing-scope regression (3798 passed); the minimal fix restores
+the existing unavailable-scope guard before purpose validation. Certification of
+each subsequent exact SHA is tracked in draft PR #484 and issue #479; these
+historical results do not certify a newer commit or production operation.
+
+Production data, grants, services, M0 and history remain unchanged. G3 stays
+NO_GO; G6 pending. Operational consent/schema/fence prerequisites are unmet;
+no route was activated and no app was installed. The Android #104 candidate
+already reuses the existing app session/origin and accepts response contract 2.
 
 ## Pré-voo CI pós-merge · #428
 

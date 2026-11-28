@@ -131,9 +131,9 @@ class PgSourceConsent:
     """Bind a scoped permit predicate to the caller's held transaction."""
 
     def current(self, session, scope, expected_revision=None, *, batch=False):
+        authority = _lock_scope(session, scope)
         if scope.purpose != PURPOSE:
             raise ValueError("CONTEXT_CONSENT_PURPOSE_MISMATCH")
-        authority = _lock_scope(session, scope)
         revision = f"{authority.id}:{authority.incarnation}:{authority.revision}"
         if expected_revision is not None and expected_revision != revision:
             raise ValueError("CONTEXT_CONSENT_REVISION_STALE")

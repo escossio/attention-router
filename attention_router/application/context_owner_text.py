@@ -164,9 +164,9 @@ def enroll_text(registry, session, *, bearer, message_id, capture_start):
 
 class OwnerTextConsent(PgSourceConsent):
     def current(self, session, scope, expected_revision=None, *, batch=False):
+        authority = _lock_scope(session, scope)
         if scope.purpose != motor.PURPOSE:
             raise ValueError("OWNER_TEXT_PURPOSE_REQUIRED")
-        authority = _lock_scope(session, scope)
         revision = f"{authority.id}:{authority.incarnation}:{authority.revision}"
         if expected_revision is not None and revision != expected_revision:
             raise ValueError("CONTEXT_CONSENT_REVISION_STALE")
