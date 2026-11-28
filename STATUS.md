@@ -8,8 +8,9 @@ Added private-material preparation (stable lab signer and independent secrets),
 an inert tunnel composition reusing the certified core/DB, source-blocked Cloudflare
 configuration and three bounded preparation tests. Preparation CI passed on df9e55f.
 Added a pinned certificate proxy, scoped inert nft table and dedicated connector
-unit; new worker certification is required for these additions. Local tests (3/3),
-Ruff and diff checks pass; exact-SHA worker evidence will be recorded in #479. No endpoint,
+unit. Worker run 46188452664 on 6534207 passed all three preparation tests, six
+proxy refusals and real TLS retrieval of public Google certificates. nft check,
+systemd unit parsing, Ruff and diff checks pass; evidence is recorded in #479. No endpoint,
 network, database or physical APK activation. External account administration is
 still required. G3 NO_GO; G6 pending. M0 and existing services remain untouched.
 Worker smoke identified the packaged Squid binary as `squid-gnutls`; entrypoint

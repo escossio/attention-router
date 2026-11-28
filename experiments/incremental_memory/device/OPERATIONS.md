@@ -34,11 +34,24 @@ only the explicitly approved test account, and only existing identity scopes
 this proof. Create a **Web application** client for the server ID-token audience
 and an **Android** client for `io.github.escossio.andy.lab` + `signer_sha1` from the
 receipt. The Android client and web audience must belong to this same lab project.
-The native Android ID-token flow does not require a web redirect URI or a client
-secret on the app/server. Do not invent either. Keep client IDs in protected lab
-configuration, even though they are not secrets. The approved Google subject must
+The native Android flow uses the web client ID as audience, never its secret. For
+the one-time administrative admission of the test account BEFORE server startup,
+register `https://developers.google.com/oauthplayground` as the web client's only
+redirect URI; leave JavaScript origins empty. In Google's own OAuth Playground use
+this client's credentials, Google endpoints, access type **Online**, and only
+`openid email profile`. Sign in with the expressly approved test account. Store the
+short-lived ID token in a protected local file, never chat/Git/logs; no refresh token
+is needed. Verify its signature, Google issuer, dedicated audience, expiry and the
+approved account before placing only `sub` in `allowed_subjects`. This administrative
+approval creates no ClientSession, bootstrap grant or OWNER membership: the native
+signed-challenge/bootstrap flow remains mandatory and unchanged. The web secret is
+used only in that Google-hosted administrative tool, never in the APK/backend.
+See [Google's own-credentials instructions](https://developers.google.com/oauthplayground/).
+Keep client IDs in protected lab configuration. The approved Google subject must
 come from a cryptographically verified token for this audience; never infer it from
 email, decode an unverified token as authority or copy a productive binding.
+The backend subject allowlist remains mandatory; Google Testing/branding settings
+alone are not treated as an authorization boundary for identity-only scopes.
 
 ## Restricted Cloudflare connection
 
