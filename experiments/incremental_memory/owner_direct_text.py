@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
+import re
 
 from sqlalchemy import func, select
 
@@ -16,6 +17,9 @@ from attention_router.infrastructure.models import InboundEventRow as Inbound
 from experiments.incremental_memory.memory import normalize
 
 PURPOSE = "owner_direct_text"
+# The legacy redactor recognizes labels ("token", "senha"), not bare keys.
+# Refuse recognizable key material without logging or echoing its contents.
+_KEY_MATERIAL = re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}")
 
 
 @dataclass(frozen=True)
@@ -80,11 +84,17 @@ def record(event, scope, *, now):
         or meta.get("content_state") in ("DELETED", "REVOKED")
         or not isinstance(body, str)
         or not body.strip()
-        or _redact(body)[1] != "NORMAL"
         or stamp.utcoffset() is None
         or not scope.start <= stamp <= now
     ):
         return None
+    if (
+        _redact(body)[1] != "NORMAL"
+        or _KEY_MATERIAL.search(body)
+        or meta.get("sensitivity_class") == "SECRET"
+    ):
+        # Never silently substitute an older message for a blocked latest one.
+        raise ValueError("DIRECT_TEXT_SENSITIVE_SOURCE")
     if len(body.encode()) > 7000:
         raise ValueError("DIRECT_TEXT_SOURCE_TOO_LARGE")
     # A deterministic content version, not an invented historical revision.

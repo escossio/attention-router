@@ -35,7 +35,8 @@ Contract `2` preserves the V0 answer envelope with opaque source revisions,
 actual evidence IDs and excerpts. Timestamp ties produce AMBIGUOUS. A valid
 scope without eligible permitted text produces INSUFFICIENT_EVIDENCE. Identity,
 scope, infrastructure or stale-evidence failures refuse delivery; they are not
-reported as absence of knowledge. Source body and private identifiers must never
+reported as absence of knowledge. Recognizable bare keys and labelled secrets
+refuse retrieval without echo or substitution by an older message. Source body and private identifiers must never
 appear in public CI or GitHub evidence.
 
 Validation: `tests/test_owner_direct_text_memory.py` covers persisted retrieval

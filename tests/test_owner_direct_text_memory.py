@@ -118,7 +118,6 @@ def test_latest_is_from_persistence_in_an_independent_session(archive):
         {"metadata.has_media": True},
         {"metadata.context_evidence_withdrawn": True},
         {"content": ""},
-        {"content": "senha: synthetic-secret"},
         {"occurred_at": (NOW + timedelta(days=1)).isoformat()},
     ],
 )
@@ -126,6 +125,14 @@ def test_other_or_unproven_sources_never_replace_eligible_text(archive, patch):
     add(archive, "own", at=NOW - timedelta(minutes=5))
     add(archive, "new", patch=patch)
     assert read(archive, ("own", "new"))[0]["evidence_id"] == "own"
+
+
+@pytest.mark.parametrize("body", ["senha: synthetic-secret", "sk-" + "proj-" + "synthetic" * 8])
+def test_sensitive_text_is_refused_without_echo_or_older_substitution(archive, body):
+    add(archive, "old", at=NOW - timedelta(minutes=5))
+    add(archive, "new", body=body)
+    with pytest.raises(ValueError, match="^DIRECT_TEXT_SENSITIVE_SOURCE$"):
+        read(archive, ("old", "new"))
 
 
 @pytest.mark.parametrize(

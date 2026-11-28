@@ -10,7 +10,8 @@ conversation segments or revisions are invented; source versions are content sea
 
 The existing API has a default-OFF composition hook using its ClientSessionService.
 It preserves canary/schema/role/loopback guards and uses no embedding provider.
-Twenty-two short synthetic retrieval tests pass locally. New authenticated
+Twenty-three short synthetic retrieval tests pass locally. Recognizable key
+material is refused without echo or substitution by older text. New authenticated
 PostgreSQL enrollment/grant/query/revocation/edit cases await distributed CI for
 the new SHA. Production data, grants, services, M0 and history remain unchanged.
 G3 stays NO_GO; G6 pending. No route was activated and no app was installed.
