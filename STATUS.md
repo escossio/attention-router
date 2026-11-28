@@ -1,5 +1,16 @@
 # Project status
 
+## M2 operational preparation — issue #479
+
+Separate branch `experiment/incremental-memory-v0-operational`, dependent on #482.
+Certified runtime/image SHA `75664b583283d4730b78c181506386da8ed989fb` stays frozen.
+Added private-material preparation (stable lab signer and independent secrets),
+an inert tunnel composition reusing the certified core/DB, source-blocked Cloudflare
+configuration and three bounded preparation tests. Local tests (3/3), Ruff and
+diff checks pass; exact-SHA worker evidence will be recorded in #479. No endpoint,
+network, database or physical APK activation. External account administration is
+still required. G3 NO_GO; G6 pending. M0 and existing services remain untouched.
+
 ## Pré-voo CI pós-merge · #428
 
 Validação autenticada do App e do vínculo PR/commit nos dois publishers, com pré-voo somente leitura. Uma integração futura preserva a árvore do head certificado. Ativação requer novo pacote autorizado.

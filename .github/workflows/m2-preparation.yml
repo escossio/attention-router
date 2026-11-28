@@ -1,0 +1,33 @@
+name: M2 Operational Preparation
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [experiment/incremental-memory-v0-device]
+    paths:
+      - experiments/incremental_memory/device/prepare_private.py
+      - experiments/incremental_memory/device/compose.tunnel.yaml
+      - tests/test_memory_m2_private_preparation.py
+      - .github/workflows/m2-preparation.yml
+permissions:
+  contents: read
+jobs:
+  preparation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - name: Verify exact source and bounded preparation without activation
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          command -v keytool
+          docker compose version
+          python -m unittest discover -s tests -p test_memory_m2_private_preparation.py -v
+          git diff --exit-code

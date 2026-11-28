@@ -1,0 +1,35 @@
+# Inert alternative entrypoint for the existing certified image + host cloudflared.
+# DO NOT combine with compose.yaml through -f: extends reuses selected services.
+name: andy-memory-m2
+services:
+  socket-init:
+    extends:
+      file: compose.yaml
+      service: socket-init
+    volumes:
+      - type: bind
+        source: ${LAB_HTTP_DIRECTORY:?exclusive HTTP socket directory required}
+        target: /http
+        bind:
+          create_host_path: false
+  db:
+    extends:
+      file: compose.yaml
+      service: db
+  core:
+    extends:
+      file: compose.yaml
+      service: core
+    pull_policy: never
+    volumes:
+      - type: bind
+        source: ${LAB_HTTP_DIRECTORY:?exclusive HTTP socket directory required}
+        target: /http
+        bind:
+          create_host_path: false
+networks:
+  lab:
+    internal: true
+volumes:
+  pgdata: {}
+  pgsocket: {}
