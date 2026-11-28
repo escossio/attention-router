@@ -9,6 +9,8 @@ python_image='python@sha256:8d9d0b8bcf6506481eae4907c18f5e3e7902e629f5f6d684f9e7
 folder="$PWD/experiments/incremental_memory/device"
 made_internal=0; made_egress=0; made_proxy=0
 cleanup() {
+  code=$?
+  if test "$code" != 0 && test "$made_proxy" = 1; then docker logs --tail 20 "$name"; fi
   if test "$made_proxy" = 1; then docker rm -f "$name" >/dev/null; fi
   if test "$made_internal" = 1; then docker network rm "$name-internal" >/dev/null; fi
   if test "$made_egress" = 1; then docker network rm "$name-egress" >/dev/null; fi
@@ -17,7 +19,7 @@ trap cleanup EXIT
 docker pull "$proxy_image"
 docker pull "$python_image"
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --user 584792:584792 --tmpfs /tmp --entrypoint /usr/sbin/squid \
+  --user 584792:584792 --tmpfs /tmp --entrypoint /usr/sbin/squid-gnutls \
   -v "$folder/certificates.squid.conf:/etc/squid/squid.conf:ro" "$proxy_image" -k parse
 docker network create --internal "$name-internal" >/dev/null
 made_internal=1
@@ -25,7 +27,7 @@ docker network create "$name-egress" >/dev/null
 made_egress=1
 docker create --name "$name" --network "$name-egress" --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 584792:584792 --tmpfs /tmp \
-  --memory 128m --cpus 0.25 --entrypoint /usr/sbin/squid \
+  --memory 128m --cpus 0.25 --entrypoint /usr/sbin/squid-gnutls \
   -v "$folder/certificates.squid.conf:/etc/squid/squid.conf:ro" \
   "$proxy_image" -N -f /etc/squid/squid.conf >/dev/null
 made_proxy=1

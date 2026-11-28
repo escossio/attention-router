@@ -35,7 +35,7 @@ services:
     # Canonical ubuntu/squid 7.2-26.04_stable, exact linux/amd64 manifest.
     image: ubuntu/squid@sha256:c00d84ee3376797a1d7f709bd4d8de2903299dc859e0aa4026632d2c4fc3ed22
     platform: linux/amd64
-    entrypoint: [/usr/sbin/squid]
+    entrypoint: [/usr/sbin/squid-gnutls]
     command: [-N, -f, /etc/squid/squid.conf]
     user: "584792:584792"
     read_only: true

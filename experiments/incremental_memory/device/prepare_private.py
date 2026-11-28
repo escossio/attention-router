@@ -70,7 +70,6 @@ def prepare(destination, hostname):
                  "originRequest": {"connectTimeout": "3s", "httpHostHeader": hostname}},
                 {"service": "http_status:404"},
             ],
-            "warp-routing": {"enabled": False},
         }
         write_private(destination / "tunnel-routing.json", json.dumps(routing, indent=2) + "\n")
         # POST this ONE rule to the zone's custom-rules entrypoint. Never PUT a

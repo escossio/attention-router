@@ -12,6 +12,9 @@ unit; new worker certification is required for these additions. Local tests (3/3
 Ruff and diff checks pass; exact-SHA worker evidence will be recorded in #479. No endpoint,
 network, database or physical APK activation. External account administration is
 still required. G3 NO_GO; G6 pending. M0 and existing services remain untouched.
+Worker smoke identified the packaged Squid binary as `squid-gnutls`; entrypoint
+corrected from the upstream Canonical source. Removed an unsupported cloudflared
+configuration key detected by the installed binary's offline validator.
 
 ## Pré-voo CI pós-merge · #428
 
