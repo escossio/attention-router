@@ -8,12 +8,13 @@ receipt_id/message_id refer to the real ingress receipt, never a media artifact.
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import DateTime, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from attention_router.application.client_context import ClientContextScope
 from attention_router.application.client_context_staged import StagedClientContextAuthority
 from attention_router.application.context_canary_gate import canary_configured, canary_scope
+from attention_router.config import settings
 from attention_router.application.context_consent import RETENTION_LAYERS
 from attention_router.application.context_index_fence import fence_index
 from attention_router.application.context_pg_consent import (
@@ -42,8 +43,7 @@ def _event(session, scope, event_id):
             InboundEventRow.id == event_id,
             InboundEventRow.tenant_id == scope.tenant_id,
             InboundEventRow.source == "wwebjs",
-            InboundEventRow.payload["metadata"]["source_account"].as_string()
-            == scope.source_account,
+            motor.account_expression() == scope.source_account,
         )
         .with_for_update(read=True)
         .execution_options(populate_existing=True)
@@ -127,7 +127,7 @@ def enroll_text(registry, session, *, bearer, message_id, capture_start):
         .with_for_update(read=True)
         .execution_options(populate_existing=True)
     )
-    account = ((event.payload or {}).get("metadata") or {}).get("source_account") if event else None
+    account = motor.persisted_account(event.payload or {}) if event else None
     if (
         not account
         or account == "default"
@@ -160,6 +160,53 @@ def enroll_text(registry, session, *, bearer, message_id, capture_start):
     )
     registry.resolve(session, bearer=bearer, scope_ref="ctx_" + key)
     return "ctx_" + key
+
+
+def enroll_latest_text(registry, session, *, bearer, capture_start):
+    """Select one real OWNER receipt, never substitute for a protected latest row.
+
+    The phone does not enumerate messages or contain a preconfigured source ID.
+    Metadata selection precedes the existing enrollment checks and creates no
+    consent. The selected row's content still passes the unchanged secret guard.
+    """
+    if (not canary_configured() or registry._purpose != motor.PURPOSE
+            or not session.in_transaction() or session.get_bind().dialect.name != "postgresql"
+            or capture_start is None or capture_start.utcoffset() is None):
+        raise ValueError("OWNER_TEXT_ENROLLMENT_UNAVAILABLE")
+    identity = registry.authenticated_owner(session, bearer)
+    bindings = session.scalars(select(ActorBindingRow).where(
+        ActorBindingRow.tenant_id == identity.active_tenant_id,
+        ActorBindingRow.is_active.is_(True), ActorBindingRow.source == "wwebjs",
+        or_(ActorBindingRow.actor_category == "owner", ActorBindingRow.binding_metadata["owner"].as_boolean().is_(True)),
+    ).with_for_update(read=True).execution_options(populate_existing=True)).all()
+    account = settings.staged_context_canary_source_account
+    if (len(bindings) != 1 or not account or account == "default"
+            or not canary_scope(tenant_id=identity.active_tenant_id, owner_id=identity.human_identity_id,
+                                binding_id=bindings[0].id, source_account=account)):
+        raise ValueError("OWNER_TEXT_OWNER_UNAVAILABLE")
+    p = InboundEventRow.payload
+    m = p["metadata"]
+    stamp = cast(p["occurred_at"].as_string(), DateTime(timezone=True))
+    now = registry._clock()
+    # Only id/time metadata crosses the selection seam. Invalid stored timestamps
+    # fail the operation; they are never skipped in favor of an older message.
+    candidates = session.execute(select(InboundEventRow.id, stamp.label("sent_at")).where(
+        InboundEventRow.tenant_id == identity.active_tenant_id, InboundEventRow.source == "wwebjs",
+        InboundEventRow.event_type == "message", InboundEventRow.lineage_classification == "ORGANIC",
+        InboundEventRow.scenario_run_id.is_(None), InboundEventRow.scenario_step_run_id.is_(None),
+        p["actor_id"].as_string() == bindings[0].external_actor_id,
+        p["owner_authenticated"].as_boolean().is_(True), p["event_origin"].as_string() == "OWNER_COMMAND",
+        motor.account_expression() == account, m["owner_self_chat"].as_boolean().is_(True),
+        m["from_me"].as_boolean().is_(True), m["from_me_classification"].as_string() == "OWNER_COMMAND",
+        m["final_from_me_classification"].as_string() == "OWNER_COMMAND",
+        func.coalesce(m["is_group"].as_boolean(), False).is_(False), m["has_media"].as_boolean().is_(False),
+        m["message_type"].as_string().in_(("text", "chat")), stamp >= capture_start, stamp <= now,
+    ).order_by(stamp.desc(), InboundEventRow.id).limit(2).with_for_update(read=True)).all()
+    if not candidates or (len(candidates) == 2 and candidates[0].sent_at == candidates[1].sent_at):
+        raise ValueError("OWNER_TEXT_LATEST_UNAVAILABLE")
+    message_id = candidates[0].id
+    return {"scope_ref": enroll_text(registry, session, bearer=bearer, message_id=message_id,
+                                      capture_start=capture_start), "message_id": message_id}
 
 
 class OwnerTextConsent(PgSourceConsent):

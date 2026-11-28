@@ -103,6 +103,39 @@ def test_latest_is_from_persistence_in_an_independent_session(archive):
     assert len(item["revision"]) == 32 and item["fingerprint"].startswith(item["revision"])
 
 
+@pytest.mark.parametrize("label", [None, "default"])
+@pytest.mark.parametrize("identity", [SCOPE.sender, {"_serialized": SCOPE.sender}])
+def test_legacy_label_uses_persisted_authenticated_self_identity(archive, label, identity):
+    add(archive, "new", patch={"metadata.source_account": label,
+        "metadata.authenticated_owner": identity,
+        "metadata.authenticated_owner_self_chat_target": True})
+    scope = replace(SCOPE, account=SCOPE.sender)
+    assert read(archive, ("new",), scope)[0]["evidence_id"] == "new"
+    assert read(archive, ("new",)) == ()
+
+
+@pytest.mark.parametrize("patch", [
+    {"metadata.authenticated_owner": {"_serialized": "other-account"}},
+    {"metadata.authenticated_owner_self_chat_target": False},
+    {"metadata.source_account": "different-explicit-account"},
+    {"owner_authenticated": False}, {"metadata.from_me": False},
+    {"metadata.final_from_me_classification": "UNKNOWN_FROM_ME"},
+])
+def test_legacy_account_proof_cannot_alias_or_bypass_authority(archive, patch):
+    proof = {"metadata.source_account": "default", "metadata.authenticated_owner": {"_serialized": SCOPE.sender},
+             "metadata.authenticated_owner_self_chat_target": True}
+    add(archive, "new", patch=proof | patch)
+    assert read(archive, ("new",), replace(SCOPE, account=SCOPE.sender)) == ()
+
+
+def test_credential_is_still_refused_with_authenticated_legacy_account(archive):
+    add(archive, "new", body="sk-proj-" + "synthetic" * 8,
+        patch={"metadata.source_account": "default", "metadata.authenticated_owner": {"_serialized": SCOPE.sender},
+               "metadata.authenticated_owner_self_chat_target": True})
+    with pytest.raises(ValueError, match="^DIRECT_TEXT_SENSITIVE_SOURCE$"):
+        read(archive, ("new",), replace(SCOPE, account=SCOPE.sender))
+
+
 @pytest.mark.parametrize(
     "patch",
     [

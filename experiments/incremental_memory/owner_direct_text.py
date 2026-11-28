@@ -10,7 +10,7 @@ from hashlib import sha256
 import json
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 
 from attention_router.application.memory import _redact
 from attention_router.infrastructure.models import InboundEventRow as Inbound
@@ -47,6 +47,52 @@ def encode(value):
     ).encode()
 
 
+def persisted_account(payload):
+    """Resolve the existing transport's persisted authenticated self identity.
+
+    The legacy connector's `default` routing label is not an account proof.
+    Its authenticated WWebJS identity is a proof only for a verified self-chat;
+    no account alias, new metadata, historical rewrite or phone suffix is used.
+    Explicit non-default connector scopes retain their existing semantics.
+    """
+    meta = payload.get("metadata") or {}
+    configured = meta.get("source_account")
+    if isinstance(configured, str) and configured and configured != "default":
+        return configured
+    owner = meta.get("authenticated_owner")
+    owner = owner.get("_serialized") if isinstance(owner, dict) else owner
+    if (isinstance(owner, str) and owner and owner != "default"
+            and owner == payload.get("actor_id")
+            and payload.get("owner_authenticated") is True
+            and payload.get("event_origin") == "OWNER_COMMAND"
+            and meta.get("authenticated_owner_self_chat_target") is True
+            and meta.get("owner_self_chat") is True and meta.get("from_me") is True
+            and meta.get("from_me_classification") == "OWNER_COMMAND"
+            and meta.get("final_from_me_classification") == "OWNER_COMMAND"):
+        return owner
+    return None
+
+
+def account_expression():
+    """SQL equivalent over receipt metadata, before any body is selected."""
+    p, m = Inbound.payload, Inbound.payload["metadata"]
+    configured = m["source_account"].as_string()
+    owner = func.coalesce(m["authenticated_owner"]["_serialized"].as_string(),
+                          m["authenticated_owner"].as_string())
+    proven = and_(
+        or_(configured.is_(None), configured.in_(("", "default"))),
+        owner != "", owner != "default", owner == p["actor_id"].as_string(),
+        p["owner_authenticated"].as_boolean().is_(True),
+        p["event_origin"].as_string() == "OWNER_COMMAND",
+        m["authenticated_owner_self_chat_target"].as_boolean().is_(True),
+        m["owner_self_chat"].as_boolean().is_(True), m["from_me"].as_boolean().is_(True),
+        m["from_me_classification"].as_string() == "OWNER_COMMAND",
+        m["final_from_me_classification"].as_string() == "OWNER_COMMAND",
+    )
+    return case((and_(configured.is_not(None), configured.not_in(("", "default"))), configured),
+                (proven, owner), else_=None)
+
+
 def record(event, scope, *, now):
     """Validate persisted ingress proof, not just from_me or a phone suffix."""
     payload = event.payload or {}
@@ -78,7 +124,7 @@ def record(event, scope, *, now):
         or meta.get("is_group") is True
         or meta.get("has_media") is not False
         or meta.get("message_type") not in ("text", "chat")
-        or meta.get("source_account") != scope.account
+        or persisted_account(payload) != scope.account
         or meta.get("conversation_key") != scope.thread_key
         or any(meta.get(k) is True for k in ("deleted", "revoked", "context_evidence_withdrawn"))
         or meta.get("content_state") in ("DELETED", "REVOKED")
@@ -141,7 +187,7 @@ def source_query(scope, ids):
             p["actor_id"].as_string() == scope.sender,
             p["owner_authenticated"].as_boolean().is_(True),
             p["event_origin"].as_string() == "OWNER_COMMAND",
-            m["source_account"].as_string() == scope.account,
+            account_expression() == scope.account,
             m["conversation_key"].as_string() == scope.thread_key,
             m["owner_self_chat"].as_boolean().is_(True),
             m["from_me"].as_boolean().is_(True),

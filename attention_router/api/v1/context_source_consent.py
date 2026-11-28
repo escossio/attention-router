@@ -1,12 +1,13 @@
 """Explicit source decisions, mounted by the laboratory app factory only."""
 
 from datetime import datetime
-from typing import Annotated
+from collections.abc import Callable
+from typing import Annotated, Literal
 
 import anyio
 from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from starlette.requests import ClientDisconnect
 
 from attention_router.application.client_context import ClientContextReader, ClientContextScope
@@ -23,7 +24,14 @@ from attention_router.application.context_canary_gate import canary_configured
 
 class ScopeEnrollment(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    message_id: Annotated[str, Field(min_length=1, max_length=64)]
+    message_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    selection: Literal["latest_owner_direct_text"] | None = None
+
+    @model_validator(mode="after")
+    def one_selection(self):
+        if (self.message_id is None) == (self.selection is None):
+            raise ValueError("CONTEXT_SOURCE_SELECTION_REQUIRED")
+        return self
 
 
 class RevokeDecision(BaseModel):
@@ -49,6 +57,7 @@ def mount_context_source_consent_for_test(
     app: FastAPI, *, writer: PgSourceConsentWriter,
     owner_scope_registry: AuthenticatedOwnerScopeRegistry | None = None,
     capture_start: datetime | None = None,
+    admission: Callable | None = None,
 ) -> bool:
     """The production app has no dependency wiring for this authority."""
     if not _enabled() or not isinstance(writer, PgSourceConsentWriter):
@@ -76,10 +85,13 @@ def mount_context_source_consent_for_test(
 
         if not _enabled():
             return empty(404)
-        if settings.app_env != "test" and (
-            (request.scope.get("client") or (None,))[0] not in ("127.0.0.1", "::1")
-            or (request.scope.get("server") or (None,))[0] not in ("127.0.0.1", "::1")
-        ):
+        admitted = admission(request.scope) if admission is not None else (
+            settings.app_env == "test" or (
+                (request.scope.get("client") or (None,))[0] in ("127.0.0.1", "::1")
+                and (request.scope.get("server") or (None,))[0] in ("127.0.0.1", "::1")
+            )
+        )
+        if not admitted:
             return empty(404)
         scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not bearer or len(bearer) > 128:
@@ -97,7 +109,7 @@ def mount_context_source_consent_for_test(
             return empty(422)
 
         try:
-            result = await anyio.to_thread.run_sync(lambda: operation(bearer=bearer, **payload.model_dump()))
+            result = await anyio.to_thread.run_sync(lambda: operation(bearer=bearer, **payload.model_dump(exclude_none=True)))
         except ClientSessionUnauthenticated:
             return empty(401)
         except ClientSessionAuthorityRejected:
@@ -108,18 +120,27 @@ def mount_context_source_consent_for_test(
             # SQL errors can contain protected parameters.
             return empty(503)
         if returns_scope:
-            if not isinstance(result, str) or not result.startswith("ctx_") or len(result) != 68:
+            output = result if isinstance(result, dict) else {"scope_ref": result}
+            ref = output.get("scope_ref")
+            if (set(output) not in ({"scope_ref"}, {"scope_ref", "message_id"})
+                    or not isinstance(ref, str) or not ref.startswith("ctx_") or len(ref) != 68
+                    or ("message_id" in output and (not isinstance(output["message_id"], str)
+                        or not 0 < len(output["message_id"]) <= 64))):
                 return empty(503)
             return JSONResponse(
-                content={"scope_ref": result}, status_code=200,
+                content=output, status_code=200,
                 headers={"Cache-Control": "no-store"},
             )
         return empty(204)
 
     if owner_scope_registry is not None:
-        def enroll(*, bearer, message_id):
+        def enroll(*, bearer, message_id=None, selection=None):
             with reader._sessions.begin() as session:
                 require_context_database(session, reader_role=reader._role, require_pg_consent=True)
+                if selection == "latest_owner_direct_text":
+                    from attention_router.application.context_owner_text import enroll_latest_text
+                    return enroll_latest_text(owner_scope_registry, session, bearer=bearer,
+                                              capture_start=capture_start)
                 return owner_scope_registry.enroll(
                     session, bearer=bearer, message_id=message_id,
                     capture_start=capture_start,

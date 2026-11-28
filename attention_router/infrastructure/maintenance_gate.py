@@ -20,6 +20,7 @@ import time
 from uuid import uuid4
 
 ENV = "ANDY_MAINTENANCE_GATE_DIR"
+OWNER_ENV = "ANDY_MAINTENANCE_GATE_UID"
 MAX_ACTIVE = 1024
 MAX_BYTES = 1024 * 1024
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -43,34 +44,45 @@ def _token(value):
     return isinstance(value, str) and TOKEN.fullmatch(value) is not None
 
 
-def _private(info, kind, mode):
-    return kind(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
+def _private(info, kind, mode, owner_uid=None):
+    owner_uid = os.geteuid() if owner_uid is None else owner_uid
+    return kind(info.st_mode) and info.st_uid == owner_uid and stat.S_IMODE(info.st_mode) == mode
 
 
 class MaintenanceGate:
     """Persistent, same-host gate. All callers must use the same private directory."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, owner_uid=None):
         self.directory = Path(directory)
         require(self.directory.is_absolute(), "GATE_ABSOLUTE_PATH_REQUIRED")
+        self.owner_uid = os.geteuid() if owner_uid is None else owner_uid
+        require(type(self.owner_uid) is int and 0 <= self.owner_uid <= 2 ** 31 - 1,
+                "GATE_OWNER_INVALID")
+        # A same-host participant is either the filesystem owner or root.
+        # This permits the existing non-root writer without group/world access.
+        require(os.geteuid() in (0, self.owner_uid), "GATE_OWNER_MISMATCH")
 
     def _dir(self):
-        require(_private(self.directory.lstat(), stat.S_ISDIR, 0o700), "GATE_DIRECTORY_INVALID")
+        require(_private(self.directory.lstat(), stat.S_ISDIR, 0o700, self.owner_uid), "GATE_DIRECTORY_INVALID")
 
     @classmethod
-    def initialize(cls, directory, participants):
-        gate = cls(directory)
+    def initialize(cls, directory, participants, *, owner_uid=None):
+        gate = cls(directory, owner_uid=owner_uid)
         require(isinstance(participants, (tuple, list)) and 0 < len(participants) <= 32,
                 "GATE_PARTICIPANTS_INVALID")
         require(all(_name(p) for p in participants) and len(set(participants)) == len(participants),
                 "GATE_PARTICIPANTS_INVALID")
         # A restart must never initialize or reset an existing gate.
         gate.directory.mkdir(mode=0o700, exist_ok=False)
+        if gate.owner_uid != os.geteuid():
+            os.chown(gate.directory, gate.owner_uid, -1)
         identities = {}
         for name in ("control", "execution"):
             fd = os.open(gate.directory / (name + ".lock"),
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
+                if gate.owner_uid != os.geteuid():
+                    os.fchown(fd, gate.owner_uid, -1)
                 info = os.fstat(fd)
                 identities[name] = [info.st_dev, info.st_ino]
                 os.fsync(fd)
@@ -89,6 +101,8 @@ class MaintenanceGate:
         require(len(data) <= MAX_BYTES, "GATE_LEDGER_LIMIT")
         fd, name = tempfile.mkstemp(prefix=".state-", dir=self.directory)
         try:
+            if self.owner_uid != os.geteuid():
+                os.fchown(fd, self.owner_uid, -1)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 stream.flush()
@@ -105,7 +119,7 @@ class MaintenanceGate:
     def _load(self, lock_info):
         fd = os.open(self.directory / "state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         with os.fdopen(fd, "rb") as stream:
-            require(_private(os.fstat(stream.fileno()), stat.S_ISREG, 0o600), "GATE_STATE_FILE_INVALID")
+            require(_private(os.fstat(stream.fileno()), stat.S_ISREG, 0o600, self.owner_uid), "GATE_STATE_FILE_INVALID")
             raw = stream.read(MAX_BYTES + 1)
         require(len(raw) <= MAX_BYTES, "GATE_LEDGER_LIMIT")
 
@@ -165,7 +179,7 @@ class MaintenanceGate:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 info = os.fstat(fd)
-                require(_private(info, stat.S_ISREG, 0o600), "GATE_LOCK_INVALID")
+                require(_private(info, stat.S_ISREG, 0o600, self.owner_uid), "GATE_LOCK_INVALID")
                 deadline = time.monotonic() + 1.0
                 while True:
                     try:
@@ -266,7 +280,7 @@ class MaintenanceGate:
             raise GateError("GATE_EXECUTION_LOCK_UNAVAILABLE") from exc
         try:
             info = os.fstat(fd)
-            require(_private(info, stat.S_ISREG, 0o600), "GATE_EXECUTION_LOCK_INVALID")
+            require(_private(info, stat.S_ISREG, 0o600, self.owner_uid), "GATE_EXECUTION_LOCK_INVALID")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -280,7 +294,7 @@ class MaintenanceGate:
     def _verify_execution_lock(self, state, info):
         current = (self.directory / "execution.lock").lstat()
         identity = [info.st_dev, info.st_ino]
-        require(_private(current, stat.S_ISREG, 0o600)
+        require(_private(current, stat.S_ISREG, 0o600, self.owner_uid)
                 and [current.st_dev, current.st_ino] == identity
                 and state["execution_lock_identity"] == identity, "GATE_EXECUTION_LOCK_REPLACED")
 
@@ -294,6 +308,27 @@ class MaintenanceGate:
                 "GATE_BINDING_MISMATCH")
         require(MaintenanceGate._summary(state)["state"] == "DRAINED",
                 "GATE_NOT_DRAINED")
+
+    @contextmanager
+    def verify_maintenance_hold(self, binding):
+        """Hold the existing execution lock during a separately authorized rollout.
+
+        This verifies exclusion, not promotion authority. The caller owns its
+        immutable operation journal and approval checks. Inconclusive schema
+        execution must be reconciled first; no method here clears its receipt.
+        """
+        with self._execution_lock() as info:
+            def check():
+                with self._locked() as state:
+                    self._verify_execution_lock(state, info)
+                    self._verify_held(state, binding)
+                    require(state["execution"] is None
+                            or state["execution"]["status"] == "COMPLETED",
+                            "GATE_RECONCILIATION_REQUIRED")
+
+            check()
+            yield check
+            check()
 
     @contextmanager
     def execute_maintenance(self, binding, *, operation, approval_ref, comment_id):
@@ -411,7 +446,10 @@ def configured_gate():
     if ENV not in os.environ:
         return None
     # Empty, malformed or missing configured paths never mean disabled.
-    return MaintenanceGate(os.environ[ENV])
+    owner = os.environ.get(OWNER_ENV)
+    if owner is not None:
+        require(re.fullmatch(r"0|[1-9][0-9]{0,9}", owner) is not None, "GATE_OWNER_INVALID")
+    return MaintenanceGate(os.environ[ENV], owner_uid=int(owner) if owner is not None else None)
 
 
 @contextmanager

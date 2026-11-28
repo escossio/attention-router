@@ -163,7 +163,14 @@ def _prepare(*, owner_text=False, client_sessions=None, consent_writer=False):
         if not owner_text:
             raise ValueError("CONTEXT_WRITER_COMPOSITION_INVALID")
         role = role.replace("andy_ctx_rd_", "andy_ctx_wr_", 1)
-    url = _reader_url(_secret("context_consent_writer_dsn" if consent_writer else "context_reader_dsn"), role)
+    raw_url = _secret("context_consent_writer_dsn" if consent_writer else "context_reader_dsn")
+    admission = None
+    if owner_text and settings.owner_direct_text_ingress_profile == "existing_api":
+        from attention_router.web.context_existing_ingress import ExistingApiAdmission, existing_reader_url
+        admission = ExistingApiAdmission.load()
+        url = existing_reader_url(raw_url, role, settings.database_url)
+    else:
+        url = _reader_url(raw_url, role)
     authority_id = os.environ["CONTEXT_EPOCH_AUTHORITY_ID"]
     environment = os.environ["CONTEXT_EPOCH_ENVIRONMENT"]
     key = _secret("context_epoch_key")
@@ -191,7 +198,7 @@ def _prepare(*, owner_text=False, client_sessions=None, consent_writer=False):
         if owner_text:
             from attention_router.application.context_owner_text import OwnerTextDelivery
             registry = AuthenticatedOwnerScopeRegistry(client_sessions=sessions, purpose="owner_direct_text")
-            endpoint = StagedContextEndpoint(OwnerTextDelivery(original, registry=registry))
+            endpoint = StagedContextEndpoint(OwnerTextDelivery(original, registry=registry), admission=admission)
         else:
             endpoint = query_endpoint(original, provider, AuthenticatedOwnerScopeRegistry(client_sessions=sessions))
         return endpoint, ready, engine.dispose
@@ -211,7 +218,7 @@ def query_endpoint(original, provider, registry):
 
 
 def install_owner_text_query(app, client_sessions):
-    """Explicit cut in the existing API; all canary/loopback/DB guards remain.
+    """Explicit cut in the existing API; canary, hop and DB authority remain.
 
     OFF performs no DB/model/epoch initialization. No credentials, grants or
     infrastructure are created here. A remote ingress is not implicitly trusted.
@@ -234,6 +241,7 @@ def install_owner_text_query(app, client_sessions):
             if not mount_context_source_consent_for_test(
                 app, writer=writer, owner_scope_registry=delivery.registry,
                 capture_start=settings.owner_direct_text_start_at,
+                admission=writer_endpoint._admission,
             ):
                 raise ValueError("OWNER_TEXT_CONSENT_ROUTES_UNAVAILABLE")
         app.add_route(QUERY_PATH, endpoint, methods=["POST"])

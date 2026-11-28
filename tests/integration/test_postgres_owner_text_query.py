@@ -33,12 +33,34 @@ QUESTION = "Qual foi a última mensagem de texto que enviei diretamente à Andy 
 PATH = "/api/v1/client/context/query"
 
 
+@pytest.fixture
+def owner_text_identity(account_mode, monkeypatch):
+    # Establish native account identity before the independent epoch is created.
+    # Changing a binding afterwards correctly invalidates that authority.
+    if account_mode == "authenticated_legacy":
+        import test_postgres_cognitive_lab as fixtures
+        original = fixtures._seed_observation_owner
+
+        def seed(session, monkeypatch):
+            original(session, monkeypatch)
+            session.get(ActorBindingRow, "fixture-owner").external_actor_id = fixtures.ACCOUNT
+
+        monkeypatch.setattr(fixtures, "_seed_observation_owner", seed)
+
+
+@pytest.fixture
+def owner_text_clients(owner_text_identity, consent_clients):  # noqa: F811
+    return consent_clients
+
+
 @pytest.mark.parametrize("lab", ["client-query"], indirect=True)
 @pytest.mark.parametrize("interference", ["revoke", "edit"])
+@pytest.mark.parametrize("selection_mode", ["exact", "latest"])
+@pytest.mark.parametrize("account_mode", ["configured", "authenticated_legacy"])
 def test_text_receipt_session_consent_query_and_final_revalidation(
-    Session, consent_clients, monkeypatch, interference  # noqa: F811
+    Session, owner_text_clients, monkeypatch, interference, selection_mode, account_mode
 ):
-    args, previous_writer, staged, _, _ = consent_clients
+    args, previous_writer, staged, _, _ = owner_text_clients
     base = previous_writer._reader
     original = staged()._pipeline._authority._reader
     registry = AuthenticatedOwnerScopeRegistry(
@@ -73,6 +95,10 @@ def test_text_receipt_session_consent_query_and_final_revalidation(
                 has_media=False,
             ),
         )
+        if account_mode == "authenticated_legacy":
+            payload["metadata"].update(source_account="default",
+                authenticated_owner={"_serialized": binding.external_actor_id},
+                authenticated_owner_self_chat_target=True)
         for eid, body in ((mid, payload), (other, dict(payload, actor_id="third-party-synthetic"))):
             db.add(
                 InboundEventRow(
@@ -91,6 +117,7 @@ def test_text_receipt_session_consent_query_and_final_revalidation(
             )
     monkeypatch.setattr(settings, "client_session_enabled", True)
     monkeypatch.setattr(settings, "context_source_consent_api_enabled", True)
+    monkeypatch.setattr(settings, "staged_context_canary_source_account", scope.source_account)
     app = FastAPI()
     assert mount_context_source_consent_for_test(
         app, writer=writer, owner_scope_registry=registry, capture_start=scope.start
@@ -106,8 +133,11 @@ def test_text_receipt_session_consent_query_and_final_revalidation(
         assert client.post(prefix + "/scope/enroll", json={"message_id": mid}).status_code == 401
         refused = client.post(prefix + "/scope/enroll", headers=auth, json={"message_id": other})
         assert refused.status_code in (403, 409)
-        enrolled = client.post(prefix + "/scope/enroll", headers=auth, json={"message_id": mid})
+        enrollment = {"message_id": mid} if selection_mode == "exact" else {"selection": "latest_owner_direct_text"}
+        enrolled = client.post(prefix + "/scope/enroll", headers=auth, json=enrollment)
         assert enrolled.status_code == 200, enrolled.text
+        if selection_mode == "latest":
+            assert enrolled.json()["message_id"] == mid
         scope_ref = enrolled.json()["scope_ref"]
         query = dict(scope_ref=scope_ref, question=QUESTION)
         empty = client.post(PATH, headers=auth, json=query)
@@ -136,6 +166,26 @@ def test_text_receipt_session_consent_query_and_final_revalidation(
         assert answer.json()["evidence"][0]["inbound_event_id"] == mid
         assert "Registro sintético do proprietário." in answer.json()["answer"]
         assert answer.headers["cache-control"] == "no-store"
+        if selection_mode == "latest":
+            # A newer protected source must not fall back to the previously
+            # permitted harmless one. Equal timestamps must not use UUID order.
+            for protected in (True, False):
+                newest = uuid4().hex
+                sample = deepcopy(payload)
+                if protected:
+                    sample["content"] = "sk-proj-" + "s" * 32
+                    sample["occurred_at"] = (now - timedelta(milliseconds=500)).isoformat()
+                with Session.begin() as db:
+                    db.add(InboundEventRow(
+                        id=newest, tenant_id=scope.tenant_id, source="wwebjs", external_event_id=newest,
+                        event_type="message", payload=sample, payload_hash="synthetic-original-hash",
+                        received_at=now, status="RECEIVED", correlation_id="synthetic-text-negative",
+                        lineage_classification="ORGANIC",
+                    ))
+                refusal = client.post(prefix + "/scope/enroll", headers=auth, json=enrollment)
+                assert refusal.status_code == 409 and refusal.content == b""
+                with Session.begin() as db:
+                    db.delete(db.get(InboundEventRow, newest))
         assert client.post(PATH, json=query).status_code == 401
         assert (
             client.post(

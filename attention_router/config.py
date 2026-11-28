@@ -1,6 +1,7 @@
 import math
 import re
 from datetime import datetime
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -27,6 +28,7 @@ class Settings(BaseSettings):
     context_epoch_authority_canary_enabled: bool = False
     staged_context_private_canary_enabled: bool = False
     owner_direct_text_query_enabled: bool = False
+    owner_direct_text_ingress_profile: Literal["loopback", "existing_api"] = "loopback"
     owner_direct_text_start_at: datetime | None = None
     staged_context_canary_owner_id: str | None = None
     staged_context_canary_source_account: str | None = None

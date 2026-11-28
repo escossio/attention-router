@@ -75,7 +75,9 @@ def fetch_debs(*, root, sha, output):
             (output / name).hardlink_to(path)
 
 
-def inspect_image(archive, sha, *, with_config=False):
+def inspect_image(archive, sha, *, with_config=False, profile="private"):
+    if profile not in {"private", "existing-api"}:
+        raise ValueError("unexpected runtime profile")
     with tarfile.open(archive) as tar:
         def read(name):
             member = tar.getmember(name)
@@ -106,11 +108,26 @@ def inspect_image(archive, sha, *, with_config=False):
             descriptor, = json.load(index)["manifests"]
         manifest = blob(descriptor, metadata=True)
         image = blob(manifest["config"], metadata=True)
-        if not (image["os"] == "linux" and image["architecture"] == "amd64"
-                and image["config"]["Labels"]["org.opencontainers.image.revision"] == sha
-                and image["config"]["Entrypoint"] == ["python", "-m", "attention_router.private_context_entrypoint"]
-                and image["config"]["User"] == "65532:65532"
-                and "STAGED_CONTEXT_PRIVATE_CANARY_ENABLED=false" in image["config"]["Env"]):
+        cfg = image["config"]
+        valid = (image["os"] == "linux" and image["architecture"] == "amd64"
+                 and cfg["Labels"]["org.opencontainers.image.revision"] == sha)
+        if profile == "private":
+            valid = (valid
+                     and cfg["Entrypoint"] == ["python", "-m", "attention_router.private_context_entrypoint"]
+                     and cfg["User"] == "65532:65532"
+                     and "STAGED_CONTEXT_PRIVATE_CANARY_ENABLED=false" in cfg["Env"])
+        else:
+            # A different, explicit profile; never relax the private reader's
+            # entrypoint/user/socket contract by inferring a profile from input.
+            environment = dict(value.split("=", 1) for value in cfg.get("Env", []) if "=" in value)
+            valid = (valid and cfg["Labels"].get("io.andy.runtime.profile") == "existing-api"
+                     and cfg["Labels"].get("org.opencontainers.image.source")
+                     == "https://github.com/escossio/attention-router"
+                     and cfg.get("Entrypoint") in (None, [])
+                     and all(environment.get(key, "false").lower() == "false" for key in (
+                         "OWNER_DIRECT_TEXT_QUERY_ENABLED", "STAGED_CONTEXT_PRIVATE_CANARY_ENABLED",
+                         "CONTEXT_SOURCE_CONSENT_API_ENABLED")))
+        if not valid:
             raise ValueError("unexpected private runtime image")
         for layer in manifest["layers"]:
             blob(layer)

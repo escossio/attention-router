@@ -172,6 +172,14 @@ def vector_literal(value):
 
 
 
+def _owns_vector_claim(row, claimed):
+    return (
+        row is not None and row["status"] == "PROCESSING"
+        and all(row["payload"].get(key) == claimed.get(key)
+                for key in ("generation", "lease_until", "attempts"))
+    )
+
+
 def _retry_fence_contended_job(session_factory, job_id, claimed):
     """Release only our matching lease after an index-fence lock conflict.
 
@@ -185,12 +193,7 @@ def _retry_fence_contended_job(session_factory, job_id, claimed):
             session, "SELECT status,payload FROM queue WHERE id=:id FOR UPDATE",
             id=job_id,
         ).mappings().first()
-        if (
-            row is None or row["status"] != "PROCESSING"
-            or row["payload"].get("generation") != claimed.get("generation")
-            or row["payload"].get("lease_until") != claimed.get("lease_until")
-            or row["payload"].get("attempts") != claimed.get("attempts")
-        ):
+        if not _owns_vector_claim(row, claimed):
             session.rollback()
             return False
         payload = dict(row["payload"])
@@ -237,6 +240,7 @@ def cycle(session_factory, provider=None, batch_size=4):
             id=job["id"],
         )
         s.commit()
+    claimed = dict(payload)
     try:
         provider = provider or get_provider()
         if provider.dimensions != DIMENSIONS:
@@ -251,9 +255,9 @@ def cycle(session_factory, provider=None, batch_size=4):
             plans = segment_messages(rows, provider)
             # Generation lock follows source reads; a concurrently committed mutation wins.
             current = sql(
-                s, "SELECT payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
-            ).scalar()
-            if current["generation"] != generation:
+                s, "SELECT status,payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
+            ).mappings().first()
+            if not _owns_vector_claim(current, claimed):
                 s.rollback()
                 return 0
             ids = [p["id"] for p in plans]
@@ -348,11 +352,10 @@ def cycle(session_factory, provider=None, batch_size=4):
             scope(s, tenant, account)
             fence_index_writer_if_installed(s, tenant)
             current = sql(
-                s, "SELECT payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
-            ).scalar()
-            if current["generation"] != generation:
-                sql(s, "UPDATE queue SET status='PENDING' WHERE id=:id", id=job["id"])
-                s.commit()
+                s, "SELECT status,payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
+            ).mappings().first()
+            if not _owns_vector_claim(current, claimed):
+                s.rollback()
                 return 0
             for p, vec in zip(pending, vectors, strict=True):
                 sql(
@@ -404,16 +407,17 @@ def cycle(session_factory, provider=None, batch_size=4):
             # Index writes were rolled back. Requeue only our own still-current
             # job claim, keeping contention separate from actual worker failure.
             # The existing lease remains a bounded fallback if requeue fails.
-            _retry_fence_contended_job(session_factory, job["id"], payload)
+            _retry_fence_contended_job(session_factory, job["id"], claimed)
             return 0
+        payload = dict(claimed)
         with session_factory() as s:
             sql(s, "SET LOCAL lock_timeout='100ms'")
             if payload["attempts"] >= 5:
                 fence_index_writer_if_installed(s, payload["tenant_id"])
             current = sql(
-                s, "SELECT payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
-            ).scalar()
-            if current["generation"] == generation:
+                s, "SELECT status,payload FROM queue WHERE id=:id FOR UPDATE", id=job["id"]
+            ).mappings().first()
+            if _owns_vector_claim(current, claimed):
                 # Exception messages may contain content, URLs or credentials: retain only type.
                 payload.update(
                     error=type(exc).__name__,
