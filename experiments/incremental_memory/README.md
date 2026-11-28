@@ -2,6 +2,46 @@
 
 Tracking: #479. No production activation; G3 NO_GO, G6 pending.
 
+## Existing Andy: direct owner text preparation
+
+The owner's subsequent decision stops parallel lab provisioning. Existing lab
+artifacts below are historical/reproducible evidence, not an active rollout plan.
+
+`owner_direct_text.py` adds only the requested last-own-direct-text retrieval.
+It reads existing `conversation_messages`, `conversation_threads` and
+`inbound_events`; it does not copy text into the synthetic information schema.
+Interpretation, retrieval, revalidation and presentation remain separate.
+
+The caller must resolve the exact tenant, source account, direct conversation,
+sender and capture window from authenticated authority, and supply only IDs
+already permitted by current source consent. Scope values are NOT capabilities.
+This module is deliberately not exposed by an API, CLI or startup hook. It is
+not safe to replace the final authority fence with its equality check: inserts,
+edits, revocations and delivery still require the existing coordinated guard.
+
+Contract `2` retains the V0 envelope and uses actual opaque source revisions
+instead of synthetic integer revision numbers. Evidence identifies the existing
+message and actual inbound event; no media receipt or conversation segment is
+fabricated. A timestamp tie abstains as AMBIGUOUS. A resolved scope with no
+permitted text returns INSUFFICIENT_EVIDENCE. An unresolved identity/scope or
+storage failure is not evidence of absence and must fail as unavailable.
+
+Blocked wiring: `PgSourceConsent` and `AuthenticatedOwnerScopeRegistry` currently
+require an artifact/media receipt. Plain text is captured with an inbound event.
+No media grant is synthesized and no guard is relaxed by this candidate. The
+existing StagedDelivery boundary and final ClientSession/OWNER revalidation
+must be retained when a legitimate text-source consent adapter is available.
+The normal API remains unchanged. G3/G6 are not waived.
+
+Validation: `pytest -q tests/test_owner_direct_text_memory.py` covers persisted
+synthetic retrieval in a new session, tenant/account/author/thread isolation,
+voice/group exclusion, revoked/unselected sources, ties and stale revisions.
+SQLite tests do not certify PostgreSQL locking or operational delivery.
+
+Live continuity: capture, writers, source history and cursors are unchanged.
+Historical acceleration: only already persisted, explicitly permitted source
+IDs may be read; no import, extraction, backfill or migration is introduced.
+
 Python 3.13 and PostgreSQL 16.15 images are digest-pinned in compose.yaml.
 Both containers use network_mode none; PostgreSQL listens only on the dedicated
 Unix socket. No host ports, Docker socket, existing volumes or production secrets.

@@ -1,5 +1,15 @@
 # Project status
 
+## Owner direct text candidate · #479 · 2026-11-28
+
+V0 now has a read-only existing-archive retrieval operation for the explicitly
+requested latest own direct WhatsApp text. Eighteen targeted synthetic SQLite
+checks pass; this does not certify PostgreSQL locks or authenticated delivery.
+No API route, source grant, migration or operational activation was performed.
+Wiring remains blocked by an unresolved direct conversation binding and the
+old media-specific consent contract. G3 remains NO_GO; G6 pending. Existing lab
+artifacts, persistence and capture are preserved.
+
 ## Pré-voo CI pós-merge · #428
 
 Validação autenticada do App e do vínculo PR/commit nos dois publishers, com pré-voo somente leitura. Uma integração futura preserva a árvore do head certificado. Ativação requer novo pacote autorizado.
