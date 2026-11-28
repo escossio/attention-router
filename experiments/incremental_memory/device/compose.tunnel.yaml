@@ -21,6 +21,8 @@ services:
       file: compose.yaml
       service: core
     pull_policy: never
+    # Docker resolves the internal proxy alias; do not forward other DNS to host resolvers.
+    dns: [127.0.0.1]
     environment:
       HTTPS_PROXY: http://certificate-proxy:3128
       NO_PROXY: ""

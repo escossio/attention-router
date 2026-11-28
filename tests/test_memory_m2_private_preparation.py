@@ -84,6 +84,7 @@ class TunnelCompositionTest(unittest.TestCase):
         self.assertEqual(config["services"]["db"]["network_mode"], "none")
         self.assertTrue(config["networks"]["lab"]["internal"])
         self.assertEqual(set(config["services"]["core"]["networks"]), {"lab"})
+        self.assertEqual(config["services"]["core"]["dns"], ["127.0.0.1"])
         proxy = config["services"]["certificate-proxy"]
         self.assertEqual(proxy["sysctls"]["net.ipv4.ip_forward"], "0")
         for service in config["services"].values():

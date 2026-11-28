@@ -102,6 +102,8 @@ dedicated public DNS resolver. It does not flush or replace existing rules. The
 proxy ACL further restricts the HTTPS destination; CONNECT does not filter encrypted
 URL paths. Fixed bridge names are interface identifiers, not static IP assignments,
 and must pass collision checks before creation.
+Core DNS resolves only Docker's internal proxy alias; other names are sent to its
+own unused loopback resolver, preventing fallback to the host's production DNS.
 
 An internal bridge alone is not isolation evidence. Apply the prepared nft table
 BEFORE starting any M2 container and prove packet enforcement in the authorized

@@ -16,6 +16,8 @@ still required. G3 NO_GO; G6 pending. M0 and existing services remain untouched.
 Worker smoke identified the packaged Squid binary as `squid-gnutls`; entrypoint
 corrected from the upstream Canonical source. Removed an unsupported cloudflared
 configuration key detected by the installed binary's offline validator.
+Core DNS fallback to host resolvers is explicitly disabled; its internal proxy alias
+continues through Docker service discovery. Final certification covers this boundary.
 
 ## Pré-voo CI pós-merge · #428
 

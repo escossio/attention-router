@@ -33,7 +33,7 @@ docker create --name "$name" --network "$name-egress" --read-only --cap-drop ALL
 made_proxy=1
 docker network connect --alias certificate-proxy "$name-internal" "$name"
 docker start "$name" >/dev/null
-docker run --rm -i --network "$name-internal" --read-only --cap-drop ALL \
+docker run --rm -i --network "$name-internal" --dns 127.0.0.1 --read-only --cap-drop ALL \
   --security-opt no-new-privileges --memory 128m --cpus 0.5 \
   -e HTTPS_PROXY=http://certificate-proxy:3128 "$python_image" python - <<'PY'
 import http.client
