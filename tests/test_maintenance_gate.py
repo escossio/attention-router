@@ -347,8 +347,8 @@ def test_main_worker_closed_gate_never_probes_or_claims(tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker, "probe_transport_ready", unexpected)
     monkeypatch.setattr(worker, "SessionLocal", unexpected)
-    monkeypatch.setattr(voice_backfill, "start_voice_backfill", lambda: None)
-    monkeypatch.setattr(worker.time, "sleep", end_loop)
+    monkeypatch.setattr(voice_backfill, "start_voice_backfill", lambda shutdown: None)
+    monkeypatch.setattr(worker.WorkerShutdown, "wait", end_loop)
     with pytest.raises(EndLoop):
         worker.run_forever()
     assert gate.wait_drained(window, 0)["active"] == 0
@@ -403,7 +403,7 @@ def test_actual_vector_cycle_finishes_before_drain(tmp_path, monkeypatch):
 
 
 def test_actual_backfill_denied_before_session(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+    from attention_router.infrastructure.worker_shutdown import WorkerShutdown
     from attention_router.application import voice_backfill
     from attention_router.infrastructure import db
 
@@ -421,17 +421,11 @@ def test_actual_backfill_denied_before_session(tmp_path, monkeypatch):
     def end_loop(*args, **kwargs):
         raise EndLoop
 
-    class Thread:
-        def __init__(self, *, target, **kwargs):
-            targets.append(target)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(voice_backfill, "threading", SimpleNamespace(Thread=Thread))
+    shutdown = WorkerShutdown()
+    monkeypatch.setattr(shutdown, "start_thread", lambda target, name: targets.append(target))
     monkeypatch.setattr(db, "SessionLocal", unexpected)
-    monkeypatch.setattr(voice_backfill.time, "sleep", end_loop)
-    voice_backfill.start_voice_backfill()
+    monkeypatch.setattr(shutdown, "wait", end_loop)
+    voice_backfill.start_voice_backfill(shutdown)
     with pytest.raises(EndLoop):
         targets[0]()
     assert gate.wait_drained(window, 0)["active"] == 0

@@ -10,7 +10,8 @@ fresh custody proof. Future worker and generated overlays drain cooperatively
 on TERM, close new admission and join the optional backfill thread. Timeout,
 restart, identity drift, new claims and incomplete shutdown refuse promotion.
 
-111 directed regressions pass, including a red/green signal-during-wait-lock
+114 directed regressions pass (including existing closed-admission and disabled
+backfill fixtures adapted to the explicit shutdown controller), including a red/green signal-during-wait-lock
 regression: the shutdown condition uses an RLock to prevent handler reentry deadlock. CI01 Docker PID1 proofs for current source and
 actual sealed legacy overlay pass: TERM exit0, joined backfill, zero admissions
 with the gate closed, no restart or forced kill. Final SHA governance remains
