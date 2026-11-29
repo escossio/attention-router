@@ -22,7 +22,8 @@ INFRA = "attention_router/infrastructure/"
 WEB = "attention_router/web/"
 COMMON = (INFRA + "maintenance_gate.py", WEB + "maintenance_gate.py")
 VECTOR_MODULE = "attention_router/application/conversation_vectors.py"
-SUPPLEMENTS = {"vector": ("attention_router/application/context_index_fence.py",)}
+SUPPLEMENTS = {"vector": ("attention_router/application/context_index_fence.py",),
+               "worker": (INFRA + "worker_shutdown.py",)}
 COMPONENTS = {
     "worker": (INFRA + "worker.py", "attention_router/application/voice_backfill.py"),
     "api": (WEB + "app.py", INFRA + "google_contacts_runtime.py"),
@@ -109,6 +110,20 @@ def transform(path, source, root=ROOT):
         body = source[start + len("    while True:\n"):end]
         source = (source[:start] + '    while True:\n        with runtime_admission("worker") as admitted:\n'
                   + "            if admitted:\n" + indent(body, 8) + source[end:])
+        source = once(source, "    start_voice_backfill()", "    start_voice_backfill(shutdown)")
+        source = once(source, '    while True:\n        with runtime_admission("worker") as admitted:',
+                      '    while not shutdown.stopping:\n        with shutdown.admission("worker") as admitted:')
+        source = once(source, "        time.sleep(settings.worker_poll_interval_seconds)",
+                      "        shutdown.wait(settings.worker_poll_interval_seconds)")
+        node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "run_forever")
+        lines = source.splitlines(keepends=True)
+        lines[node.lineno - 1] = 'def _run_forever(shutdown):\n'
+        lines[node.lineno - 1:node.lineno - 1] = [
+            'def run_forever():\n',
+            '    from attention_router.infrastructure.worker_shutdown import WorkerShutdown\n',
+            '    with WorkerShutdown() as shutdown:\n',
+            '        _run_forever(shutdown)\n\n\n']
+        source = ''.join(lines)
     elif path == "attention_router/application/voice_backfill.py":
         source = once(source, "    from attention_router.infrastructure.db import SessionLocal\n",
                       '    from attention_router.infrastructure.db import SessionLocal\n'
@@ -118,6 +133,14 @@ def transform(path, source, root=ROOT):
                       '                with runtime_admission("voice-backfill") as admitted:\n'
                       '                    if admitted:\n                        with SessionLocal() as session:\n'
                       '                            cycle(session)')
+        source = once(source, "def start_voice_backfill():", "def start_voice_backfill(shutdown):")
+        source = once(source, "        while True:", "        while not shutdown.stopping:")
+        source = once(source, 'with runtime_admission("voice-backfill") as admitted:',
+                      'with shutdown.admission("voice-backfill") as admitted:')
+        source = once(source, "            time.sleep(history_interval_seconds())",
+                      "            shutdown.wait(history_interval_seconds())")
+        source = once(source, '    threading.Thread(target=run, name="voice-history", daemon=True).start()',
+                      '    return shutdown.start_thread(run, "voice-history")')
     elif path == WEB + "app.py":
         source = imports(source, web=True)
         source = once(source, 'app = FastAPI(title="Attention Router", version="0.1.0")\n',

@@ -1,5 +1,22 @@
 # Project status
 
+## Directed worker shutdown correction · #428 · 2026-11-29
+
+Based on main9547d89 and the completed legacy SIGINT proof (comment7248664912).
+An explicit, sealed legacy instance profile binds INT/exit130 to source, image,
+configuration, process lifetime, sent signal and authorized attempt. All writers
+freeze before custody; the worker stops first and peers remain frozen until a
+fresh custody proof. Future worker and generated overlays drain cooperatively
+on TERM, close new admission and join the optional backfill thread. Timeout,
+restart, identity drift, new claims and incomplete shutdown refuse promotion.
+
+110 directed regressions pass. CI01 Docker PID1 proofs for current source and
+actual sealed legacy overlay pass: TERM exit0, joined backfill, zero admissions
+with the gate closed, no restart or forced kill. Final SHA governance remains
+pending until the new PR checks finish. The previous FAILED/UNCERTAIN journal,
+completed quarantine and APK263322337 remain unchanged. No new operational
+intervention, database change, merge or APK publication is authorized here.
+
 ## Owner direct text candidate · #479 · 2026-11-28
 
 The active OWNER self-chat binding is resolved. Its existing authenticated ingress

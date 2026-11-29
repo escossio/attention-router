@@ -7,7 +7,6 @@ import os
 from attention_router.application.voice_identity import resolve
 from attention_router.application.voice_stt_fallback import transcribe_consensus
 from attention_router.application.speech_transcription import InternalSpeechTranscriber
-import threading
 import time
 from datetime import timedelta
 from urllib.parse import urlsplit, quote
@@ -367,23 +366,23 @@ def cycle(session):
         session.commit()
 
 
-def start_voice_backfill():
+def start_voice_backfill(shutdown):
     if os.environ.get("WHATSAPP_VOICE_BACKFILL_ENABLED") != "true":
         return
     from attention_router.infrastructure.db import SessionLocal
-    from attention_router.infrastructure.maintenance_gate import runtime_admission, observe_runtime
+    from attention_router.infrastructure.maintenance_gate import observe_runtime
 
     observe_runtime("voice-backfill")
 
     def run():
-        while True:
+        while not shutdown.stopping:
             try:
-                with runtime_admission("voice-backfill") as admitted:
+                with shutdown.admission("voice-backfill") as admitted:
                     if admitted:
                         with SessionLocal() as session:
                             cycle(session)
             except Exception:
                 LOG.warning("voice_history_cycle_failed")
-            time.sleep(history_interval_seconds())
+            shutdown.wait(history_interval_seconds())
 
-    threading.Thread(target=run, name="voice-history", daemon=True).start()
+    return shutdown.start_thread(run, "voice-history")
