@@ -23,9 +23,13 @@ def digest(value):
 
 
 def identity(row):
+    # Docker does not guarantee Mounts list order across inspect calls. Preserve
+    # every complete mount object (and multiplicity), canonicalizing order only.
+    configuration = {k: row[k] for k in ("Config", "HostConfig", "Mounts")}
+    configuration["Mounts"] = sorted(row["Mounts"], key=digest)
     return {"id": row["Id"], "image": row["Image"],
             "started_at": row["State"]["StartedAt"], "restart_count": row["RestartCount"],
-            "configuration_sha256": digest({k: row[k] for k in ("Config", "HostConfig", "Mounts")})}
+            "configuration_sha256": digest(configuration)}
 
 
 def legacy_profile(row, source_hash, explicit_id):
