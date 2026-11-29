@@ -21,6 +21,7 @@ import stat
 import subprocess
 import tempfile
 
+GATE_ACCESS = runpy.run_path(str(Path(__file__).with_name("existing_gate_access.py")))
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 FLAGS = {"OWNER_DIRECT_TEXT_QUERY_ENABLED", "STAGED_CONTEXT_PRIVATE_CANARY_ENABLED",
@@ -31,6 +32,7 @@ ENVIRONMENT = FLAGS | {
     "STAGED_CONTEXT_CANARY_OWNER_ID", "STAGED_CONTEXT_CANARY_SOURCE_ACCOUNT",
     "CONTEXT_EPOCH_AUTHORITY_ID", "CONTEXT_EPOCH_ENVIRONMENT", "OWNER_DIRECT_TEXT_START_AT",
     "ANDY_MAINTENANCE_GATE_DIR", "ANDY_MAINTENANCE_GATE_UID",
+    "ANDY_MAINTENANCE_GATE_GID", "ANDY_MAINTENANCE_GATE_ALLOWED_UIDS",
     "OWNER_DIRECT_TEXT_INGRESS_PROFILE",
 }
 STATES = {"runtime_apply": ({"PREPARED"}, "OFF", "off.json"),
@@ -155,6 +157,9 @@ def single_service(model, target, live):
     service.pop("env_file", None)
     service["container_name"] = live["Name"].lstrip("/")
     service["image"] = live["Image"]
+    # Pin the effective image identity too, so a replacement image cannot
+    # silently change the existing runtime UID through its Dockerfile default.
+    service["user"] = live["Config"].get("User") or "0"
     service["pull_policy"] = "never"
     result = {"services": {target: service}, "networks": {}, "volumes": {}}
     for key in service.get("networks", {}):
@@ -185,6 +190,21 @@ def overlay(before, changes, image):
     environment = service.setdefault("environment", {})
     # Existing authentication/identity/origin/transport settings are immutable.
     environment.update(changes["environment"])
+    gate_policy = None
+    if any(key in environment for key in (GATE_ACCESS["GID_ENV"], GATE_ACCESS["UIDS_ENV"])):
+        gate_policy = GATE_ACCESS["policy"](GATE_ACCESS["from_environment"](environment))
+        require(environment.get("ANDY_MAINTENANCE_GATE_DIR") == "/run/andy-maintenance", "GATE_PATH_INVALID")
+        old_env = next(iter(before["services"].values())).get("environment", {})
+        if GATE_ACCESS["GID_ENV"] in old_env:
+            require(all(environment.get(key) == old_env.get(key) for key in
+                        (GATE_ACCESS["OWNER_ENV"], GATE_ACCESS["GID_ENV"], GATE_ACCESS["UIDS_ENV"])),
+                    "GATE_POLICY_CHANGED")
+            require(gate_policy["group_gid"] in GATE_ACCESS["groups"](service.get("group_add", [])),
+                    "GATE_GROUP_NOT_INSTALLED")
+        else:
+            old_groups = GATE_ACCESS["groups"](service.get("group_add", []))
+            require(gate_policy["group_gid"] not in old_groups, "GATE_GROUP_COLLISION")
+            service["group_add"] = [str(gid) for gid in sorted([*old_groups, gate_policy["group_gid"]])]
     require(environment.get("APP_ENV") == "production"
             and str(environment.get("CLIENT_SESSION_ENABLED", "")).lower() == "true", "IDENTITY_NOT_ACTIVE")
     previous = {v["target"] for v in service.get("volumes", [])}
@@ -197,11 +217,14 @@ def overlay(before, changes, image):
         owner_uid = None
         if target == "/run/andy-maintenance":
             owner_uid = int(environment.get("ANDY_MAINTENANCE_GATE_UID", os.geteuid()))
-        source = private(mount["source"], directory=target in {"/run/context-epoch", "/run/andy-maintenance"}, owner_uid=owner_uid)
+        source = (GATE_ACCESS["validate_directory"](mount["source"], gate_policy)
+                  if target == "/run/andy-maintenance" and gate_policy is not None else
+                  private(mount["source"], directory=target in {"/run/context-epoch", "/run/andy-maintenance"}, owner_uid=owner_uid))
         require(not target.startswith("/run/secrets/") or mount["read_only"], "SECRET_MUST_BE_READ_ONLY")
         service.setdefault("volumes", []).append({"type": "bind", "source": str(source),
             "target": target, "read_only": mount["read_only"], "bind": {"create_host_path": False}})
         previous.add(target)
+    require(gate_policy is None or "/run/andy-maintenance" in previous, "GATE_MOUNT_REQUIRED")
     cmd = service.get("command")
     require(isinstance(cmd, list) and cmd[:2] == ["uvicorn", "attention_router.web.app:app"]
             and "--proxy-headers" not in cmd, "API_COMMAND_INVALID")
@@ -402,6 +425,13 @@ def verify_service(live, sealed, service_name):
     def unescape(value):
         return value.replace("$$", "$") if isinstance(value, str) else value
     expected = sealed["services"][service_name]
+    require(GATE_ACCESS["groups"](live["HostConfig"].get("GroupAdd") or [])
+            == GATE_ACCESS["groups"](expected.get("group_add", [])), "LIVE_SUPPLEMENTAL_GROUPS_CHANGED")
+    for source, target in (("cap_add", "CapAdd"), ("cap_drop", "CapDrop")):
+        require(sorted(live["HostConfig"].get(target) or []) == sorted(expected.get(source) or []),
+                "LIVE_CAPABILITIES_CHANGED")
+    if "user" in expected:
+        require((live["Config"].get("User") or "0") == str(expected["user"]), "LIVE_USER_CHANGED")
     current_env = dict(v.split("=", 1) for v in live["Config"].get("Env", []) if "=" in v)
     require(all(current_env.get(k) == unescape(str(v)) for k, v in expected.get("environment", {}).items()), "LIVE_ENVIRONMENT_CHANGED")
     require(live["Config"].get("Cmd") == [unescape(v) for v in expected.get("command", [])], "LIVE_COMMAND_CHANGED")
@@ -450,6 +480,20 @@ def authorization_ref(directory, operation, binding):
                             "maintenance": read(binding)})).hexdigest()
 
 
+def join_runtime_gate(package):
+    """Bind direct operational consumers to the same sealed host gate policy."""
+    if not package.get("maintenance"):
+        return
+    reference = package["maintenance"]
+    path = Path(reference["directory"]) / "package.json"
+    require(digest(private(path)) == reference["package_sha256"], "MAINTENANCE_PACKAGE_CHANGED")
+    maintenance = read(path)
+    if maintenance.get("gate_gid") is not None:
+        require(all(os.environ.get(key) == value for key, value in
+                    GATE_ACCESS["environment"](maintenance).items()), "OPERATOR_GATE_CONFIGURATION_CHANGED")
+        GATE_ACCESS["join_operator_group"](maintenance)
+
+
 def execute(operation, *, directory, root, comment_id, binding):
     require(operation in STATES, "OPERATION_INVALID")
     with locked(directory):
@@ -475,6 +519,7 @@ def execute(operation, *, directory, root, comment_id, binding):
                             archive=Path(package["archive"]), approval_ref=approval_ref,
                             return_record=True, runtime_profile="existing-api")
         require(verified["sha"] == package["sha"] and verified["oci_image_id"] == package["candidate_image"], "PROMOTION_MISMATCH")
+        join_runtime_gate(package)
         from attention_router.infrastructure.maintenance_gate import configured_gate
         gate = configured_gate()
         require(gate is not None, "MAINTENANCE_REQUIRED")

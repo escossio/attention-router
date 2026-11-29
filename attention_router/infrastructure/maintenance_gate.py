@@ -1,6 +1,7 @@
 """Cooperative local maintenance admission, independent of release authority.
 
-One private, host-local directory shared by explicitly enrolled participants.
+One host-local directory shared by explicitly enrolled participants, either
+owner-private or restricted to an explicit group and UID roster.
 Stable flock inode + atomic fsynced state. Never reap a reservation on timeout,
 PID death or restart: an abandoned cycle may have an unknown external effect.
 This is NOT a distributed lock, proof of an exhaustive writer roster, or
@@ -21,6 +22,8 @@ from uuid import uuid4
 
 ENV = "ANDY_MAINTENANCE_GATE_DIR"
 OWNER_ENV = "ANDY_MAINTENANCE_GATE_UID"
+GROUP_ENV = "ANDY_MAINTENANCE_GATE_GID"
+ALLOWED_UIDS_ENV = "ANDY_MAINTENANCE_GATE_ALLOWED_UIDS"
 MAX_ACTIVE = 1024
 MAX_BYTES = 1024 * 1024
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -50,40 +53,78 @@ def _private(info, kind, mode, owner_uid=None):
 
 
 class MaintenanceGate:
-    """Persistent, same-host gate. All callers must use the same private directory."""
+    """Persistent, same-host gate with an explicit, fail-closed storage policy."""
 
-    def __init__(self, directory, *, owner_uid=None):
+    def __init__(self, directory, *, owner_uid=None, group_gid=None, allowed_uids=None):
         self.directory = Path(directory)
         require(self.directory.is_absolute(), "GATE_ABSOLUTE_PATH_REQUIRED")
         self.owner_uid = os.geteuid() if owner_uid is None else owner_uid
         require(type(self.owner_uid) is int and 0 <= self.owner_uid <= 2 ** 31 - 1,
                 "GATE_OWNER_INVALID")
-        # A same-host participant is either the filesystem owner or root.
-        # This permits the existing non-root writer without group/world access.
-        require(os.geteuid() in (0, self.owner_uid), "GATE_OWNER_MISMATCH")
+        require((group_gid is None) == (allowed_uids is None), "GATE_GROUP_CONFIGURATION_INVALID")
+        self.group_gid = group_gid
+        self.allowed_uids = None
+        if group_gid is None:
+            # Preserve the original owner-only storage contract.
+            require(os.geteuid() in (0, self.owner_uid), "GATE_OWNER_MISMATCH")
+        else:
+            require(owner_uid is not None, "GATE_GROUP_OWNER_REQUIRED")
+            require(type(group_gid) is int and 0 <= group_gid <= 2 ** 31 - 1,
+                    "GATE_GROUP_INVALID")
+            require(isinstance(allowed_uids, (tuple, list)) and 0 < len(allowed_uids) <= 32
+                    and all(type(uid) is int and 0 <= uid <= 2 ** 31 - 1 for uid in allowed_uids)
+                    and list(allowed_uids) == sorted(set(allowed_uids))
+                    and self.owner_uid in allowed_uids, "GATE_ALLOWED_UIDS_INVALID")
+            self.allowed_uids = tuple(allowed_uids)
+            self._caller()
+
+    def _caller(self):
+        if self.group_gid is not None:
+            require(os.geteuid() in self.allowed_uids, "GATE_CALLER_UID_INVALID")
+            require(self.group_gid in {os.getegid(), *os.getgroups()}, "GATE_CALLER_GROUP_REQUIRED")
+
+    def _file(self, info, *, state=False):
+        if self.group_gid is None:
+            return _private(info, stat.S_ISREG, 0o600, self.owner_uid)
+        owners = self.allowed_uids if state else (self.owner_uid,)
+        return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o660
+                and info.st_uid in owners and info.st_gid == self.group_gid and info.st_nlink == 1)
 
     def _dir(self):
-        require(_private(self.directory.lstat(), stat.S_ISDIR, 0o700, self.owner_uid), "GATE_DIRECTORY_INVALID")
+        self._caller()
+        info = self.directory.lstat()
+        mode = 0o700 if self.group_gid is None else 0o2770
+        require(_private(info, stat.S_ISDIR, mode, self.owner_uid)
+                and (self.group_gid is None or info.st_gid == self.group_gid), "GATE_DIRECTORY_INVALID")
 
     @classmethod
-    def initialize(cls, directory, participants, *, owner_uid=None):
-        gate = cls(directory, owner_uid=owner_uid)
+    def initialize(cls, directory, participants, *, owner_uid=None, group_gid=None, allowed_uids=None):
+        gate = cls(directory, owner_uid=owner_uid, group_gid=group_gid, allowed_uids=allowed_uids)
         require(isinstance(participants, (tuple, list)) and 0 < len(participants) <= 32,
                 "GATE_PARTICIPANTS_INVALID")
         require(all(_name(p) for p in participants) and len(set(participants)) == len(participants),
                 "GATE_PARTICIPANTS_INVALID")
         # A restart must never initialize or reset an existing gate.
         gate.directory.mkdir(mode=0o700, exist_ok=False)
-        if gate.owner_uid != os.geteuid():
+        if gate.group_gid is not None:
+            # Setup alone establishes fixed ownership of directory and locks.
+            # Participants keep their UIDs and need no chown capability later.
+            os.chown(gate.directory, gate.owner_uid, gate.group_gid)
+            os.chmod(gate.directory, 0o2770)
+        elif gate.owner_uid != os.geteuid():
             os.chown(gate.directory, gate.owner_uid, -1)
         identities = {}
         for name in ("control", "execution"):
             fd = os.open(gate.directory / (name + ".lock"),
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                if gate.owner_uid != os.geteuid():
+                if gate.group_gid is not None:
+                    os.fchown(fd, gate.owner_uid, gate.group_gid)
+                    os.fchmod(fd, 0o660)
+                elif gate.owner_uid != os.geteuid():
                     os.fchown(fd, gate.owner_uid, -1)
                 info = os.fstat(fd)
+                require(gate._file(info), "GATE_LOCK_INVALID")
                 identities[name] = [info.st_dev, info.st_ino]
                 os.fsync(fd)
             finally:
@@ -101,9 +142,14 @@ class MaintenanceGate:
         require(len(data) <= MAX_BYTES, "GATE_LEDGER_LIMIT")
         fd, name = tempfile.mkstemp(prefix=".state-", dir=self.directory)
         try:
-            if self.owner_uid != os.geteuid():
-                os.fchown(fd, self.owner_uid, -1)
             with os.fdopen(fd, "wb") as stream:
+                if self.group_gid is not None:
+                    # SGID directory supplies the dedicated group; creator retains
+                    # ownership. Do not fchown to another UID (CAP_CHOWN is absent).
+                    os.fchmod(fd, 0o660)
+                    require(self._file(os.fstat(fd), state=True), "GATE_STATE_FILE_INVALID")
+                elif self.owner_uid != os.geteuid():
+                    os.fchown(fd, self.owner_uid, -1)
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -117,9 +163,9 @@ class MaintenanceGate:
             Path(name).unlink(missing_ok=True)
 
     def _load(self, lock_info):
-        fd = os.open(self.directory / "state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(self.directory / "state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
-            require(_private(os.fstat(stream.fileno()), stat.S_ISREG, 0o600, self.owner_uid), "GATE_STATE_FILE_INVALID")
+            require(self._file(os.fstat(stream.fileno()), state=True), "GATE_STATE_FILE_INVALID")
             raw = stream.read(MAX_BYTES + 1)
         require(len(raw) <= MAX_BYTES, "GATE_LEDGER_LIMIT")
 
@@ -176,10 +222,10 @@ class MaintenanceGate:
         try:
             self._dir()
             path = self.directory / "control.lock"
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             try:
                 info = os.fstat(fd)
-                require(_private(info, stat.S_ISREG, 0o600, self.owner_uid), "GATE_LOCK_INVALID")
+                require(self._file(info), "GATE_LOCK_INVALID")
                 deadline = time.monotonic() + 1.0
                 while True:
                     try:
@@ -189,7 +235,8 @@ class MaintenanceGate:
                         require(time.monotonic() < deadline, "GATE_LOCK_TIMEOUT")
                         time.sleep(0.005)
                 current = path.lstat()
-                require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
+                require(self._file(current)
+                        and (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
                         "GATE_LOCK_REPLACED")
                 state = self._load(info)
                 yield state
@@ -275,12 +322,12 @@ class MaintenanceGate:
         """
         try:
             self._dir()
-            fd = os.open(self.directory / "execution.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(self.directory / "execution.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as exc:
             raise GateError("GATE_EXECUTION_LOCK_UNAVAILABLE") from exc
         try:
             info = os.fstat(fd)
-            require(_private(info, stat.S_ISREG, 0o600, self.owner_uid), "GATE_EXECUTION_LOCK_INVALID")
+            require(self._file(info), "GATE_EXECUTION_LOCK_INVALID")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -294,7 +341,7 @@ class MaintenanceGate:
     def _verify_execution_lock(self, state, info):
         current = (self.directory / "execution.lock").lstat()
         identity = [info.st_dev, info.st_ino]
-        require(_private(current, stat.S_ISREG, 0o600, self.owner_uid)
+        require(self._file(current)
                 and [current.st_dev, current.st_ino] == identity
                 and state["execution_lock_identity"] == identity, "GATE_EXECUTION_LOCK_REPLACED")
 
@@ -444,12 +491,23 @@ class MaintenanceGate:
 
 def configured_gate():
     if ENV not in os.environ:
+        require(GROUP_ENV not in os.environ and ALLOWED_UIDS_ENV not in os.environ,
+                "GATE_GROUP_CONFIGURATION_INVALID")
         return None
     # Empty, malformed or missing configured paths never mean disabled.
     owner = os.environ.get(OWNER_ENV)
     if owner is not None:
         require(re.fullmatch(r"0|[1-9][0-9]{0,9}", owner) is not None, "GATE_OWNER_INVALID")
-    return MaintenanceGate(os.environ[ENV], owner_uid=int(owner) if owner is not None else None)
+    group = os.environ.get(GROUP_ENV)
+    uids = os.environ.get(ALLOWED_UIDS_ENV)
+    require((group is None) == (uids is None), "GATE_GROUP_CONFIGURATION_INVALID")
+    if group is not None:
+        require(re.fullmatch(r"0|[1-9][0-9]{0,9}", group) is not None, "GATE_GROUP_INVALID")
+        require(re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:,(?:0|[1-9][0-9]{0,9}))*", uids) is not None,
+                "GATE_ALLOWED_UIDS_INVALID")
+    return MaintenanceGate(os.environ[ENV], owner_uid=int(owner) if owner is not None else None,
+                           group_gid=int(group) if group is not None else None,
+                           allowed_uids=[int(uid) for uid in uids.split(",")] if uids is not None else None)
 
 
 @contextmanager

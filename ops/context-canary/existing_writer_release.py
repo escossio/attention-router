@@ -36,6 +36,7 @@ def load(name):
 runtime = load("existing_runtime_release")
 writers = load("existing_writers")
 worker_stop = load("existing_worker_stop")
+gate_access = load("existing_gate_access")
 require = runtime.require
 read, write, command = runtime.read, runtime.write, runtime.command
 GATE_TARGET = "/run/andy-maintenance"
@@ -117,12 +118,14 @@ def _maestro_config(config_files, live, folder):
         "-f", resolved, "config", "--format", "json"]))
 
 
-def prepare(*, root, inventory, gate_directory, output, database_container, legacy_worker_id=None):
+def prepare(*, root, inventory, gate_directory, output, database_container, legacy_worker_id=None, gate_gid=None):
     """Inventory is a private component→existing-container mapping, never printed."""
     require(set(inventory) == set(writers.COMPONENTS), "WRITER_INVENTORY_INCOMPLETE")
     require(len(set(inventory.values())) == len(inventory), "WRITER_INSTANCE_DUPLICATED")
     require(output.is_absolute() and not output.exists(), "NEW_PACKAGE_REQUIRED")
     require(gate_directory.is_absolute() and not gate_directory.exists(), "NEW_GATE_REQUIRED")
+    if gate_gid is not None:
+        gate_access.validate_allocation(gate_gid, command)
     output.mkdir(mode=0o700)
     sha = command(["git", "-C", root, "rev-parse", "HEAD"]).decode().strip()
     package = {"version": 1, "directory": str(output), "sha": sha,
@@ -199,10 +202,18 @@ def prepare(*, root, inventory, gate_directory, output, database_container, lega
     require(len(uids - {0}) <= 1, "SHARED_GATE_UID_UNSUPPORTED")
     package["gate_uid"] = next(iter(uids - {0}), 0)
     package["participants"] = sorted(set(package["participants"]))
+    if gate_gid is not None:
+        package.update(gate_gid=gate_gid, gate_allowed_uids=sorted(uids | {0}))
+    gate_environment = gate_access.environment(package, directory=GATE_TARGET)
     for item in package["components"]:
         path = output / item["component"] / "after.json"
         after = read(path)
-        after["services"][item["identity"]["service"]]["environment"]["ANDY_MAINTENANCE_GATE_UID"] = str(package["gate_uid"])
+        service = after["services"][item["identity"]["service"]]
+        service["environment"].update(gate_environment)
+        if gate_gid is not None:
+            current = gate_access.groups(service.get("group_add", []))
+            require(gate_gid not in current, "GATE_GROUP_ALREADY_ASSIGNED")
+            service["group_add"] = [str(gid) for gid in sorted([*current, gate_gid])]
         write(path, after)
     for path in sorted(output.rglob("*")):
         if path.is_file():
@@ -218,6 +229,7 @@ def check(directory):
     package, state = read(directory / "package.json"), read(directory / "state.json")
     require(package["version"] == 1 and package["directory"] == str(directory), "PACKAGE_INVALID")
     require(state["package_sha256"] == runtime.digest(directory / "package.json"), "PACKAGE_CHANGED")
+    gate_access.policy(package)
     database = runtime.inspect_container(package["database_container_id"])
     require(database["Id"] == package["database_container_id"], "DATABASE_IDENTITY_CHANGED")
     for name, expected in package["files"].items():
@@ -333,6 +345,11 @@ def execute(operation, *, directory, root, comment_id, custody_probe=custody,
             approval_ref=approval_ref(directory, operation), return_record=True)
         require(verified["sha"] == package["sha"] and source_digest(root) == package["source_digest"], "PROMOTION_MISMATCH")
         check(directory)
+        if operation == "maintenance_apply" and package.get("gate_gid") is not None:
+            gate_access.validate_allocation(package["gate_gid"], command)
+        # Prove process membership before freezing or stopping any writer. The
+        # unused-GID check must precede this process-local membership change.
+        gate_access.join_operator_group(package)
         package = {**package, "package_sha256": state["package_sha256"],
                    "current_instance_ids": {item["component"]:
                        runtime.inspect_container(item["identity"]["name"])["Id"]
@@ -361,10 +378,11 @@ def execute(operation, *, directory, root, comment_id, custody_probe=custody,
                     "POST_STOP_CUSTODY_REFUSED")
             write(directory / "stopped-custody-proof.json", proof)
             from attention_router.infrastructure.maintenance_gate import MaintenanceGate
-            gate = MaintenanceGate(package["gate_directory"], owner_uid=package["gate_uid"])
+            gate_policy = gate_access.policy(package)
+            gate = MaintenanceGate(package["gate_directory"], **gate_policy)
             if operation == "maintenance_apply":
                 gate = MaintenanceGate.initialize(package["gate_directory"], package["participants"],
-                                                  owner_uid=package["gate_uid"])
+                                                  **gate_policy)
                 # Closed BEFORE instrumented instances start. No new claim can
                 # be made while the remaining services are being replaced.
                 window = gate.request_drain()["window"]
@@ -416,6 +434,7 @@ def main():
     parser.add_argument("--gate-directory", type=Path)
     parser.add_argument("--database-container")
     parser.add_argument("--legacy-worker-id", help="Explicit sealed legacy instance for the certified INT transition")
+    parser.add_argument("--gate-gid", type=int, help="Explicit unused numeric group, sealed for all gate consumers")
     parser.add_argument("--github-comment-id", type=int)
     args = parser.parse_args()
     os.umask(0o077)
@@ -425,7 +444,8 @@ def main():
                     and args.database_container is not None, "PREPARE_INPUTS_REQUIRED")
             result = prepare(root=args.root, inventory=read(args.inventory),
                              gate_directory=args.gate_directory, output=args.package,
-                             database_container=args.database_container, legacy_worker_id=args.legacy_worker_id)
+                             database_container=args.database_container, legacy_worker_id=args.legacy_worker_id,
+                             gate_gid=args.gate_gid)
         elif args.action == "check":
             check(args.package)
             result = {"status": "CHECK_ONLY_NO_MUTATION"}

@@ -69,6 +69,35 @@ def test_apply_and_operational_rollback_order_preserve_schema_and_hooks(harness)
     assert all("schema_rollback" != phase and "maintenance_rollback" != phase for phase in seen)
 
 
+def test_roles_child_runs_under_parent_hold_with_group_policy(harness, monkeypatch):
+    directory, digest, _ = harness
+    original_load, original_gate, original_command = ops.load, ops.gate_for, ops.command
+    held = []
+    group_env = {"ANDY_MAINTENANCE_GATE_GID": "28428", "ANDY_MAINTENANCE_GATE_ALLOWED_UIDS": "0,10001"}
+    monkeypatch.setattr(ops, "load", lambda path: (original_load(path)[0], group_env))
+    @contextmanager
+    def hold(_):
+        held.append(True)
+        try:
+            yield lambda: None
+        finally:
+            held.pop()
+    def gate(manifest):
+        value = original_gate(manifest)
+        value.verify_maintenance_hold = hold
+        return value
+    monkeypatch.setattr(ops, "gate_for", gate)
+    def command(args, env):
+        if args[0] == "roles_apply":
+            assert held == [True]
+            assert all(env[key] == value for key, value in group_env.items())
+        if args[0] == "maintenance_apply":
+            assert not held
+        return original_command(args, env)
+    monkeypatch.setattr(ops, "command", command)
+    assert ops.execute(directory, "apply", digest)["status"] == "APPLIED"
+
+
 def test_missing_later_approval_stops_before_mutation_and_resumes_completed_prefix(harness, monkeypatch):
     directory, digest, seen = harness
     actual = ops.phase_input

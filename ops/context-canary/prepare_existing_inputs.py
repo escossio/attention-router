@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.engine import make_url
 
 ROOT = Path(__file__).resolve().parents[2]
+GATE_ACCESS = runpy.run_path(str(Path(__file__).with_name("existing_gate_access.py")))
 
 
 def require(value):
@@ -62,7 +63,7 @@ def restricted_dsns(database, scope):
 
 
 def prepare(*, scope_file, start_file, existing_api, gateway_apache, gate_directory, output,
-            runner=command, now=None):
+            runner=command, now=None, gate_uid=10001, gate_gid=None, gate_allowed_uids=None):
     scope = json.loads(private_read(scope_file))
     require(isinstance(scope, dict) and set(scope) == {"tenant", "owner", "binding", "account"}
             and all(isinstance(v, str) and 0 < len(v) <= 256 and not any(ord(c) < 32 for c in v)
@@ -73,9 +74,11 @@ def prepare(*, scope_file, start_file, existing_api, gateway_apache, gate_direct
     gate_directory, output, gateway_apache = map(Path, (gate_directory, output, gateway_apache))
     require(all(path.is_absolute() and path == path.resolve() for path in (gate_directory, output, gateway_apache)))
     require(not output.exists())
+    gate_package = {"gate_directory": str(gate_directory), "gate_uid": gate_uid,
+                    "gate_gid": gate_gid, "gate_allowed_uids": gate_allowed_uids}
+    gate_policy = GATE_ACCESS["policy"](gate_package)
     if gate_directory.exists():
-        info = gate_directory.stat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 10001 and stat.S_IMODE(info.st_mode) == 0o700)
+        GATE_ACCESS["validate_directory"](gate_directory, gate_policy)
     live, = json.loads(runner(["docker", "inspect", existing_api]))
     require(live["State"]["Running"] and not live["State"].get("Paused"))
     environment = dict(item.split("=", 1) for item in live["Config"]["Env"])
@@ -118,7 +121,7 @@ def prepare(*, scope_file, start_file, existing_api, gateway_apache, gate_direct
         "CONTEXT_EPOCH_AUTHORITY_ID": "andy-existing-api-" + token_hex(16),
         "CONTEXT_EPOCH_ENVIRONMENT": "production", "OWNER_DIRECT_TEXT_START_AT": start,
         "OWNER_DIRECT_TEXT_INGRESS_PROFILE": "existing_api",
-        "ANDY_MAINTENANCE_GATE_DIR": "/run/andy-maintenance", "ANDY_MAINTENANCE_GATE_UID": "10001",
+        **GATE_ACCESS["environment"](gate_package, directory="/run/andy-maintenance"),
         # Desired ON candidate only. The runtime packager separately seals OFF
         # with all flags false, and installs that before authorized activation.
         "OWNER_DIRECT_TEXT_QUERY_ENABLED": "true", "STAGED_CONTEXT_PRIVATE_CANARY_ENABLED": "true",
@@ -138,6 +141,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("scope-file", "start-file", "existing-api", "gateway-apache", "gate-directory", "output"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--gate-uid", type=int, default=10001)
+    parser.add_argument("--gate-gid", type=int)
+    parser.add_argument("--gate-allowed-uids", type=lambda value: [int(uid) for uid in value.split(",")])
     args = parser.parse_args()
     try:
         print(json.dumps(prepare(**vars(args)), sort_keys=True))
