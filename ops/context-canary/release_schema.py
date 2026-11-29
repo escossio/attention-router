@@ -64,6 +64,7 @@ FILES = (
     "ops/context-canary/existing_writer_release.py",
     "ops/context-canary/existing_writer_custody.py",
     "ops/context-canary/existing_worker_stop.py",
+    "ops/context-canary/existing_gate_access.py",
     "ops/context-canary/existing_runtime_release.py",
     "ops/context-canary/existing_context_authority.py",
     "ops/context-canary/existing_gateway.py",
@@ -333,6 +334,9 @@ def schema_maintenance(root, approval_path, record, operation, comment_id):
             root / "attention_router/infrastructure/maintenance_gate.py"):
         raise RuntimeError("RELEASE_MAINTENANCE_CHECKOUT_MISMATCH")
     try:
+        access = runpy.run_path(str(root / "ops/context-canary/existing_gate_access.py"))
+        if access["GID_ENV"] in os.environ or access["UIDS_ENV"] in os.environ:
+            access["join_operator_group"](access["from_environment"](os.environ))
         gate = configured_gate()
         if gate is None:
             raise RuntimeError("RELEASE_MAINTENANCE_GATE_REQUIRED")

@@ -41,11 +41,17 @@ def fixtures(tmp_path):
     return args, baseline, calls, live
 
 
-def test_preparation_preserves_existing_transport_and_emits_only_private_artifacts(tmp_path, capsys):
+@pytest.mark.parametrize("shared_group", [False, True])
+def test_preparation_preserves_existing_transport_and_emits_only_private_artifacts(tmp_path, capsys, shared_group):
     args, baseline, calls, _ = fixtures(tmp_path)
+    if shared_group:
+        args.update(gate_gid=28428, gate_allowed_uids=[0, 10001])
     result = module["prepare"](**args)
     output = args["output"]
     changes = json.loads((output / "changes.json").read_text())
+    if shared_group:
+        assert changes["environment"]["ANDY_MAINTENANCE_GATE_GID"] == "28428"
+        assert changes["environment"]["ANDY_MAINTENANCE_GATE_ALLOWED_UIDS"] == "0,10001"
     for name in ("context_reader_dsn", "context_consent_writer_dsn"):
         actual, before = make_url((output / name).read_text()), make_url(baseline)
         assert actual.set(username=before.username, password=before.password) == before

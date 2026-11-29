@@ -188,7 +188,8 @@ def test_package_refuses_tampering_and_live_recreation(package):
         release.check(directory)
 
 
-def test_prepared_runtime_binds_deterministic_maintenance_config_and_install_receipt(package, tmp_path):
+@pytest.mark.parametrize("shared_group", [False, True])
+def test_prepared_runtime_binds_deterministic_maintenance_config_and_install_receipt(package, tmp_path, shared_group):
     directory, container, _, _, _ = package
     original_manifest = release.read(directory / "package.json")
     maintenance = tmp_path / "maintenance"
@@ -198,6 +199,10 @@ def test_prepared_runtime_binds_deterministic_maintenance_config_and_install_rec
     after = json.loads(json.dumps(before))
     service = after["services"]["api"]
     service["environment"]["ANDY_MAINTENANCE_GATE_DIR"] = "/run/andy-maintenance"
+    if shared_group:
+        service["group_add"] = ["28428"]
+        service["environment"].update({"ANDY_MAINTENANCE_GATE_UID": "10001",
+            "ANDY_MAINTENANCE_GATE_GID": "28428", "ANDY_MAINTENANCE_GATE_ALLOWED_UIDS": "0,10001"})
     source = tmp_path / "maintenance-app.py"
     source.write_text("# synthetic old API with maintenance only\n")
     source.chmod(0o600)
@@ -223,6 +228,13 @@ def test_prepared_runtime_binds_deterministic_maintenance_config_and_install_rec
     target = release.read(second / "on.json")["services"]["api"]
     assert [v["target"] for v in target["volumes"]] == ["/run/andy-maintenance"]
     assert len(release.read(second / "before.json")["services"]["api"]["volumes"]) == 2
+    if shared_group:
+        for name in ("before.json", "off.json", "on.json"):
+            candidate = release.read(second / name)["services"]["api"]
+            assert candidate["group_add"] == ["28428"]
+            assert candidate["user"] == "0"
+            assert candidate["environment"]["ANDY_MAINTENANCE_GATE_GID"] == "28428"
+            assert candidate["environment"]["ANDY_MAINTENANCE_GATE_ALLOWED_UIDS"] == "0,10001"
     installed_id = "f" * 64
     receipt = {"version": 1, "package_sha256": maintenance_hash, "operation": "maintenance_apply",
                "comment_id": 8, "instances": {"api": {"id": installed_id, "image": OLD,
@@ -235,6 +247,10 @@ def test_prepared_runtime_binds_deterministic_maintenance_config_and_install_rec
         release.check(second)  # Never just accept arbitrary recreation.
     container["Id"] = installed_id
     container["Config"]["Env"].append("ANDY_MAINTENANCE_GATE_DIR=/run/andy-maintenance")
+    if shared_group:
+        container["HostConfig"]["GroupAdd"] = ["28428"]
+        container["Config"]["Env"] += [f"{key}={value}" for key, value in service["environment"].items()
+                                      if key.startswith("ANDY_MAINTENANCE_GATE_") and not key.endswith("DIR")]
     container["Mounts"] = [{"Destination": v["target"], "Type": "bind", "RW": not v["read_only"],
                             "Source": v["source"]} for v in service["volumes"]]
     release.check(second)

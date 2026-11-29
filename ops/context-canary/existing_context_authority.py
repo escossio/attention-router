@@ -135,6 +135,7 @@ def execute(operation, directory, comment_id, binding):
                      binding_id=settings.persistent_memory_canary_binding_id, account=settings.staged_context_canary_source_account,
                      start=env["OWNER_DIRECT_TEXT_START_AT"])
         mounts = {m["target"]: Path(m["source"].replace("$$", "$")) for m in config["volumes"] if m["type"] == "bind"}
+        runtime["join_runtime_gate"](package)
         gate = configured_gate()
         require(gate is not None, "MAINTENANCE_REQUIRED")
         with gate.verify_maintenance_hold(runtime["read"](binding)) as held:

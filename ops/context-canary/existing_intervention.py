@@ -30,7 +30,7 @@ SCRIPTS = ("existing_intervention.py", "existing_writer_release.py", "existing_r
            "existing_context_authority.py", "existing_operation_records.py", "prepare_existing_phase.py",
            "restore_existing_backup_worker.py", "execute_existing_window.py",
            "release_schema.py", "release_roles.py", "verify_github_promotion.py",
-           "existing_worker_stop.py", "existing_writer_custody.py", "existing_writers.py")
+           "existing_worker_stop.py", "existing_writer_custody.py", "existing_writers.py", "existing_gate_access.py")
 CODE = tuple("ops/context-canary/" + name for name in SCRIPTS) + (
     "attention_router/infrastructure/maintenance_gate.py", "attention_router/infrastructure/worker_shutdown.py",)
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -75,6 +75,9 @@ def load(directory):
     maintenance = read(Path(manifest["maintenance"]["directory"]) / "package.json")
     require(env.get("ANDY_MAINTENANCE_GATE_DIR") == maintenance["gate_directory"]
             and env.get("ANDY_MAINTENANCE_GATE_UID") == str(maintenance["gate_uid"]), "GATE_CONFIGURATION_MISMATCH")
+    gate_env = RUNTIME["GATE_ACCESS"]["environment"](maintenance)
+    for key in ("ANDY_MAINTENANCE_GATE_GID", "ANDY_MAINTENANCE_GATE_ALLOWED_UIDS"):
+        require(env.get(key) == gate_env.get(key), "GATE_CONFIGURATION_MISMATCH")
     return manifest, env
 
 
@@ -108,7 +111,11 @@ def command(args, env):
 def gate_for(manifest):
     module = runpy.run_path(str(ROOT / "attention_router/infrastructure/maintenance_gate.py"))
     package = read(Path(manifest["maintenance"]["directory"]) / "package.json")
-    return module["MaintenanceGate"](package["gate_directory"], owner_uid=package["gate_uid"])
+    require(digest(Path(manifest["maintenance"]["directory"]) / "package.json")
+            == manifest["maintenance"]["sha256"], "PACKAGE_CHANGED")
+    access = RUNTIME["GATE_ACCESS"]
+    access["join_operator_group"](package)
+    return module["MaintenanceGate"](package["gate_directory"], **access["policy"](package))
 
 
 def binding_path(directory, manifest, mode):

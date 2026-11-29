@@ -18,7 +18,8 @@ O operador provisiona a lista exata de participantes, o mesmo UID, montagem
 e inode estável de control.lock. Usar disco local; não afirmar equivalência
 com NFS, armazenamento distribuído ou diferentes hosts. A pasta/estado têm
 modo 0700/0600. A coordenação é cooperativa, não uma fronteira contra root
-ou um processo que deliberadamente ignore a barreira.
+ou um processo que deliberadamente ignore a barreira. O modo compartilhado
+descrito abaixo permite perfis com UIDs distintos sem adicionar capabilities.
 
 - RUNNING: a reserva de trabalho é persistida sob flock antes da execução.
 - DRAINING: geração nova, nenhuma admissão nova; ciclos já reservados
@@ -132,3 +133,38 @@ de outro host, não comprova a disponibilidade de todos os ingressos e
 não delega autoridade ao ledger local. O compartilhamento de processo com
 MAESTRO exige resolução independente antes de uma janela real. Sem
 autorização de publicação, instalação ou execução produtiva.
+
+## Acesso por grupo dedicado
+
+O modo privado permanece 0700/0600. O modo compartilhado é explícito:
+`ANDY_MAINTENANCE_GATE_UID` fixa o proprietário do diretório e dos locks;
+`ANDY_MAINTENANCE_GATE_GID` fixa um grupo dedicado; e
+`ANDY_MAINTENANCE_GATE_ALLOWED_UIDS` contém os UIDs autorizados, em lista
+numérica ordenada, sem duplicatas, separada por vírgulas. Configuração
+incompleta é recusada. Cada processo, inclusive UID0, precisa pertencer ao
+grupo e à lista de UIDs autorizados.
+
+O diretório usa 2770 (SGID), os locks e o estado usam 0660. O proprietário,
+grupo, tipo e inode dos locks continuam verificados. O estado pode pertencer
+somente a um UID autorizado e ao GID fixado. Cada gravação cria seu próprio
+temporário, herda o grupo, confere os metadados e faz fsync, replace atômico
+e fsync do diretório sob a trava. Não tenta transferir o temporário para um
+UID alheio. Não há permissões world, capabilities adicionais ou mudança do
+UID/GID primário dos serviços.
+
+O pacote sela o GID, sua disponibilidade, os UIDs e a inclusão exata em
+`group_add`. Os executores entram nesse grupo somente no próprio processo,
+após validar a configuração selada; não criam associação permanente no host.
+Overlays, API substituta, comandos de esquema/papéis/autoridade e reversão
+recebem a mesma configuração. A validação dos demais arquivos privados e
+mounts permanece estrita. Grupo compartilhado dá acesso cooperativo ao
+ledger; não substitui aprovação GitHub, custódia, backup ou autoridade do banco.
+
+Uma tentativa anterior não é convertida: seu gate e journal são preservados.
+Uma nova preparação usa caminho distinto e exige autorização própria. Antes
+da janela, o ensaio descartável no CI deve usar as imagens e perfis existentes,
+a imagem candidata da API e a composição de reversão. Deve provar registro,
+admissão concorrente, drenagem, hold durante execução, persistência atômica,
+liberação e recusa de identidades, grupos, modos, owners, links e inodes
+divergentes. Reinício e erro de thread não podem apagar reservas incertas.
+O ensaio não usa rede nem mounts produtivos, nem comprova efeitos no aplicativo.
