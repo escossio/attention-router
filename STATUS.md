@@ -615,3 +615,8 @@ Pacote integrado: executor de janela, manutenção, evidências reais G3/G4, reg
 ## Existing intervention integrity fix · 2026-11-28
 
 Final preflight reproduced a self-inflicted promotion refusal: Python phase children created ignored bytecode in the strictly verified checkout. The coordinator now suppresses bytecode in itself and its explicitly constructed child environments. The new regression failed before the fix; all 13 coordinator tests now pass. No checkout-integrity guard was weakened. The completed af26dd3 certification remains evidence for that SHA; the follow-up exact SHA awaits its own normal checks. Production, consent and distribution remain unchanged.
+
+
+## Worker stop identity ordering · 2026-11-29
+
+The authorized PR485 window passed frozen-writer custody but refused before any signal because Docker inspect reordered otherwise identical Mounts. All original instances were resumed with their identities/configurations preserved; schema remains0067, APKs unchanged, and both attempts retain their original journals. Identity hashing now sorts complete mount objects while retaining every field and duplicate. The ordering regression failed before the fix; 42 directed stop/release tests pass, including rejection of real mount changes, timeout, restart, new claims and incomplete shutdown. Final-SHA governance and a newly sealed review packet remain pending. No new operational execution is authorized by the prior manifest; evidence is recorded in #428.

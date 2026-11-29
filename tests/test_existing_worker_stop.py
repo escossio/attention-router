@@ -159,3 +159,71 @@ def test_final_custody_accepts_only_bound_legacy_exit_130(pool):
     del spec["stop_evidence"]
     with pytest.raises(ValueError, match="GRACEFUL_STOP_REQUIRED"):
         fn(spec, rows)
+
+
+def with_mounts(pool):
+    spec, rows = pool
+    for row in rows:
+        row["Mounts"] = [
+            {"Type": "bind", "Source": "/synthetic/a", "Destination": "/app/a", "RW": False},
+            {"Type": "bind", "Source": "/synthetic/b", "Destination": "/app/b", "RW": True},
+        ]
+    spec["legacy_worker_transition"] = stop["legacy_profile"](
+        rows[0], stop["LEGACY_SOURCE"], rows[0]["Id"])
+    return spec, rows
+
+
+def test_docker_mount_order_changes_across_inspections_and_exit_receipts(pool):
+    spec, rows = with_mounts(pool)
+    originals = deepcopy(rows)
+    commands, receipts = [], []
+    observations = 0
+    def inspect(ids):
+        nonlocal observations
+        observations += 1
+        result = deepcopy([row for row in rows if row["Id"] in ids])
+        if observations % 2:
+            for row in result:
+                row["Mounts"].reverse()
+        return result
+    def command(args):
+        commands.append(args)
+        row = next(row for row in rows if row["Id"] == args[-1])
+        row["State"].update(Running=False, Paused=False, ExitCode=130 if args[-2] == "INT" else 0,
+                            FinishedAt=(datetime.now(UTC)+timedelta(seconds=1)).isoformat())
+    stop["terminate"](spec, originals, command=command, inspect=inspect,
+        transition_probe=lambda *_: None, persist=lambda value: receipts.append(deepcopy(value)),
+        monotonic=lambda: 0, sleep=lambda _: None)
+    assert [args[-2] for args in commands] == ["INT", *["TERM"] * 6]
+    assert len(receipts) == 14
+    for row in rows:
+        row["Mounts"].reverse()
+        stop["stopped_identity"](spec, row)
+    assert originals[0]["Mounts"][0]["Source"] == "/synthetic/a"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("Source", "/synthetic/other"), ("Destination", "/app/other"),
+    ("Type", "volume"), ("RW", True), ("Propagation", "rshared"),
+])
+@pytest.mark.parametrize("index", [0, 3])
+def test_real_mount_change_still_refuses_before_any_signal(pool, field, value, index):
+    spec, rows = with_mounts(pool)
+    originals = deepcopy(rows)
+    rows[index]["Mounts"][0][field] = value
+    with pytest.raises(ValueError, match="INSTANCE_RESTARTED_OR_CHANGED"):
+        stop["terminate"](spec, originals, command=lambda _: pytest.fail("signal sent"),
+            inspect=lambda ids: deepcopy([row for row in rows if row["Id"] in ids]),
+            transition_probe=lambda *_: None, persist=lambda _: pytest.fail("attempt recorded"),
+            monotonic=lambda: 0, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate"])
+def test_mount_membership_is_not_hidden_by_order_normalization(pool, change):
+    spec, rows = with_mounts(pool)
+    original = deepcopy(rows[0])
+    if change == "missing":
+        rows[0]["Mounts"].pop()
+    else:
+        rows[0]["Mounts"].append(deepcopy(rows[0]["Mounts"][0]))
+    assert stop["identity"](rows[0]) != stop["identity"](original)
