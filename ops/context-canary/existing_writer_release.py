@@ -2,7 +2,7 @@
 
 Preparation is read-only against Docker and writes a sealed private package.
 Apply freezes the exact old instances before an independent custody probe,
-then uses TERM only and the same images/configuration with maintenance overlays.
+then uses bound graceful signals and the same images with maintenance overlays.
 No database mutation, kill fallback, lease reset, forced retry or new network.
 """
 
@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import runpy
 import time
+import uuid
 
 import yaml
 
@@ -34,6 +35,7 @@ def load(name):
 
 runtime = load("existing_runtime_release")
 writers = load("existing_writers")
+worker_stop = load("existing_worker_stop")
 require = runtime.require
 read, write, command = runtime.read, runtime.write, runtime.command
 GATE_TARGET = "/run/andy-maintenance"
@@ -115,7 +117,7 @@ def _maestro_config(config_files, live, folder):
         "-f", resolved, "config", "--format", "json"]))
 
 
-def prepare(*, root, inventory, gate_directory, output, database_container):
+def prepare(*, root, inventory, gate_directory, output, database_container, legacy_worker_id=None):
     """Inventory is a private component→existing-container mapping, never printed."""
     require(set(inventory) == set(writers.COMPONENTS), "WRITER_INVENTORY_INCOMPLETE")
     require(len(set(inventory.values())) == len(inventory), "WRITER_INSTANCE_DUPLICATED")
@@ -187,6 +189,9 @@ def prepare(*, root, inventory, gate_directory, output, database_container):
                 "baseline_image": live["Image"], "runtime_uid": uid,
                 "sources": hashes, "outputs": manifest["files"],
                 "compose_inputs": {name: runtime.digest(name) for name in config_files}}
+        if component == "worker" and legacy_worker_id is not None:
+            package["legacy_worker_transition"] = worker_stop.legacy_profile(
+                live, hashes[worker_stop.SOURCE], legacy_worker_id)
         package["components"].append(item)
         write(folder / "inspect-before.json", live)
         write(folder / "before.json", runtime.escape_interpolation(before))
@@ -233,6 +238,8 @@ def check(directory):
                 and live["Image"] == item["baseline_image"], "WRITER_IDENTITY_CHANGED")
         if state["state"] == "PREPARED":
             require(live["Id"] == item["baseline_id"], "WRITER_BASELINE_CHANGED")
+            if item["component"] == "worker" and package.get("legacy_worker_transition"):
+                worker_stop.validate_legacy(package, live)
             variant = "before"
         elif state["state"] == "APPLIED":
             require(live["Id"] == installed["instances"][item["component"]]["id"], "INSTALLED_INSTANCE_CHANGED")
@@ -300,22 +307,18 @@ def freeze_and_prove(package, *, custody_probe=custody):
         raise
 
 
-def _terminate_frozen(inspections, *, timeout=30):
-    # Moby killWithSignal queues the matching stop signal before resuming the
-    # frozen task. No explicit unpause gap and no SIGKILL/stop-timeout fallback.
-    # https://github.com/moby/moby/blob/v26.1.5/daemon/kill.go
-    for live in inspections:
-        require(live["Config"].get("StopSignal", "") in ("", "SIGTERM", "TERM", "15"),
-                "WRITER_STOP_SIGNAL_UNSUPPORTED")
-    for live in inspections:
-        command(["docker", "kill", "--signal", "TERM", live["Id"]])
-    deadline = time.monotonic() + timeout
-    while True:
-        states = [json.loads(command(["docker", "inspect", v["Id"]]))[0] for v in inspections]
-        if all(not v["State"]["Running"] for v in states):
-            return
-        require(time.monotonic() < deadline, "WRITER_GRACEFUL_STOP_TIMEOUT")
-        time.sleep(0.1)
+def _terminate_frozen(inspections, *, package, directory, comment_id, timeout=30):
+    probe = runpy.run_path(str(ROOT / "ops/context-canary/existing_writer_custody.py"))
+    path = directory / "stop-attempt.json"
+    require(not path.exists(), "STOP_ATTEMPT_ALREADY_EXISTS")
+    package["stop_authority"] = {"comment_id": comment_id, "attempt_id": str(uuid.uuid4())}
+    package["stop_evidence"] = {"package_sha256": package["package_sha256"],
+                                **package["stop_authority"], "signals": []}
+    def transition(spec, before, after):
+        write(directory / "worker-transition-custody.json", probe["probe_worker_stopped"](spec, before, after))
+    return worker_stop.terminate(package, inspections, command=command, inspect=probe["inspect"],
+        transition_probe=transition, persist=lambda receipt: write(path, receipt),
+        monotonic=time.monotonic, sleep=time.sleep, timeout=timeout)
 
 
 def execute(operation, *, directory, root, comment_id, custody_probe=custody,
@@ -350,7 +353,7 @@ def execute(operation, *, directory, root, comment_id, custody_probe=custody,
                 for live in inspections:
                     command(["docker", "unpause", live["Id"]])
                 raise ValueError("EXISTING_RUNTIME_MAINTENANCE_REQUIRES_BASELINE_SCHEMA")
-            _terminate_frozen(inspections)
+            _terminate_frozen(inspections, package=package, directory=directory, comment_id=comment_id)
             stopped = [json.loads(command(["docker", "inspect", v["Id"]]))[0] for v in inspections]
             proof = stopped_probe(package, stopped)
             require(proof.get("safe") is True and proof.get("package_sha256") == package["package_sha256"]
@@ -412,6 +415,7 @@ def main():
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--gate-directory", type=Path)
     parser.add_argument("--database-container")
+    parser.add_argument("--legacy-worker-id", help="Explicit sealed legacy instance for the certified INT transition")
     parser.add_argument("--github-comment-id", type=int)
     args = parser.parse_args()
     os.umask(0o077)
@@ -421,7 +425,7 @@ def main():
                     and args.database_container is not None, "PREPARE_INPUTS_REQUIRED")
             result = prepare(root=args.root, inventory=read(args.inventory),
                              gate_directory=args.gate_directory, output=args.package,
-                             database_container=args.database_container)
+                             database_container=args.database_container, legacy_worker_id=args.legacy_worker_id)
         elif args.action == "check":
             check(args.package)
             result = {"status": "CHECK_ONLY_NO_MUTATION"}

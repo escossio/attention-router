@@ -29,8 +29,10 @@ ROLLBACK = ("gate_hold", "canary_disable", "authority_disable", "runtime_rollbac
 SCRIPTS = ("existing_intervention.py", "existing_writer_release.py", "existing_runtime_release.py",
            "existing_context_authority.py", "existing_operation_records.py", "prepare_existing_phase.py",
            "restore_existing_backup_worker.py", "execute_existing_window.py",
-           "release_schema.py", "release_roles.py", "verify_github_promotion.py")
-CODE = tuple("ops/context-canary/" + name for name in SCRIPTS) + ("attention_router/infrastructure/maintenance_gate.py",)
+           "release_schema.py", "release_roles.py", "verify_github_promotion.py",
+           "existing_worker_stop.py", "existing_writer_custody.py", "existing_writers.py")
+CODE = tuple("ops/context-canary/" + name for name in SCRIPTS) + (
+    "attention_router/infrastructure/maintenance_gate.py", "attention_router/infrastructure/worker_shutdown.py",)
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 
 

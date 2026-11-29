@@ -55,7 +55,8 @@ from attention_router.application.platform.capability_pack import process_due_sc
 from attention_router.config import settings
 from attention_router.domain.models import new_id, now_utc
 from attention_router.infrastructure.db import SessionLocal
-from attention_router.infrastructure.maintenance_gate import runtime_admission, observe_runtime
+from attention_router.infrastructure.maintenance_gate import observe_runtime
+from attention_router.infrastructure.worker_shutdown import WorkerShutdown
 from attention_router.infrastructure.models import InboundEventRow, QueueRow
 from attention_router.infrastructure.repository import audit
 from attention_router.platform.meta_callback_reconciliation import (
@@ -465,6 +466,11 @@ def process_personal_context_materialization_runtime_if_due(
 
 
 def run_forever() -> None:
+    with WorkerShutdown() as shutdown:
+        _run_forever(shutdown)
+
+
+def _run_forever(shutdown) -> None:
     identity = f"{socket.gethostname()}:{new_id()}"
     last_personal_context_bootstrap_run_monotonic: float | None = None
     last_cognitive_runtime_run_monotonic: float | None = None
@@ -474,10 +480,10 @@ def run_forever() -> None:
     last_conversation_capture_reconcile_monotonic: float | None = None
     from attention_router.application.voice_backfill import start_voice_backfill
     observe_runtime("worker")
-    start_voice_backfill()
+    start_voice_backfill(shutdown)
     logger.info("worker started worker_id=%s", identity)
-    while True:
-        with runtime_admission("worker") as admitted:
+    while not shutdown.stopping:
+        with shutdown.admission("worker") as admitted:
             if admitted:
                 transport_ready = probe_transport_ready()
                 with SessionLocal() as session:
@@ -844,7 +850,7 @@ def run_forever() -> None:
                         meta_reconciliation.failed,
                         meta_inbox.correlated,
                     )
-        time.sleep(settings.worker_poll_interval_seconds)
+        shutdown.wait(settings.worker_poll_interval_seconds)
 
 
 if __name__ == "__main__":

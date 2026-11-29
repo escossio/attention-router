@@ -12,6 +12,10 @@ from ipaddress import ip_address
 import json
 import re
 import subprocess
+import runpy
+from pathlib import Path
+
+STOP = runpy.run_path(str(Path(__file__).with_name("existing_worker_stop.py")))
 
 COMPONENTS = {"worker", "api", "vector", "internal-ingress", "neutral-ingress",
               "maestro", "artifact-worker"}
@@ -201,8 +205,11 @@ def probe_stopped(spec, inspections):
         for row in rows:
             require(row["Image"] == expected[row["Id"]], "IMAGE_CHANGED")
             state = row["State"]
-            require(state.get("Running") is False and not state.get("Paused")
-                    and not state.get("OOMKilled") and state.get("ExitCode") in (0, 143), "GRACEFUL_STOP_REQUIRED")
+            if spec.get("stop_evidence") is not None:
+                STOP["stopped_identity"](spec, row)
+            else:
+                require(state.get("Running") is False and not state.get("Paused")
+                        and not state.get("OOMKilled") and state.get("ExitCode") in (0, 143), "GRACEFUL_STOP_REQUIRED")
             values.append({"id": row["Id"], "image": row["Image"], "exit_code": state["ExitCode"],
                            "finished_at": state.get("FinishedAt"), "restart_count": row.get("RestartCount")})
         return sorted(values, key=lambda row: row["id"])
@@ -226,3 +233,37 @@ def probe_stopped(spec, inspections):
             "database_container_id": spec["database_container_id"], "schema": final["revision"],
             "observed_at": datetime.now(UTC).isoformat(), "counts": final_counts,
             "scope": "STOPPED_INSTANCES_NO_DATABASE_CLIENTS"}
+
+
+def probe_worker_stopped(spec, frozen, inspections):
+    """The INT worker must release custody while every other writer stays frozen.
+
+    Reject even a transiently observed new claim or worker connection. This is
+    paired with the pinned default SIGINT handler and disabled legacy backfill;
+    it does not infer absence of external effects from exit 130 alone.
+    """
+    worker_id = spec["legacy_worker_transition"]["identity"]["id"]
+    expected = {row["Id"]: frozen_identity(row) for row in frozen}
+    require(len(expected) == len(COMPONENTS) and worker_id in expected, "COMPONENTS_INCOMPLETE")
+    def verify(rows):
+        require(sorted(row["Id"] for row in rows) == sorted(expected), "INSTANCE_CHANGED")
+        for row in rows:
+            if row["Id"] == worker_id:
+                STOP["stopped_identity"](spec, row)
+            else:
+                require(frozen_identity(row) == expected[row["Id"]], "FREEZE_CHANGED")
+    verify(inspections)
+    addresses = {a for key, row in expected.items() if key != worker_id for a in row["addresses"]}
+    revision = None
+    for _ in range(2):
+        verify(inspect(sorted(expected)))
+        snapshot = database_snapshot(spec["database_container_id"])
+        counts = evaluate(snapshot, addresses)
+        require(all(counts[key] == 0 for key in ("unknown_clients", "busy_clients", "background_writers", "active_claims")),
+                "WORKER_TRANSITION_CUSTODY_CHANGED")
+        require(revision in (None, snapshot["revision"]), "SCHEMA_CHANGED")
+        revision = snapshot["revision"]
+    verify(inspect(sorted(expected)))
+    return {"safe": True, "package_sha256": spec["package_sha256"], "counts": counts,
+            "stop_evidence_sha256": sha256(canonical(spec["stop_evidence"])).hexdigest(),
+            "schema": revision, "scope": "LEGACY_WORKER_STOPPED_PEERS_FROZEN"}

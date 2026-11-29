@@ -17,7 +17,8 @@ SPEC.loader.exec_module(release)
 
 def instance(name):
     return {"Id": name, "Name": "/" + name, "Image": "sha256:" + "b" * 64,
-            "State": {"Running": True, "Paused": False},
+            "State": {"Running": True, "Paused": False, "StartedAt": "synthetic"},
+            "RestartCount": 0, "Mounts": [],
             "Config": {"Labels": {"com.docker.compose.project": "synthetic",
                                    "com.docker.compose.service": name}},
             "HostConfig": {"NetworkMode": "existing"},
@@ -97,16 +98,23 @@ def test_term_is_sent_while_frozen_and_no_forced_kill_on_timeout(monkeypatch):
     for value in live.values():
         value["State"]["Paused"] = True
     with pytest.raises(ValueError, match="GRACEFUL_STOP_TIMEOUT"):
-        release._terminate_frozen(list(live.values()), timeout=0)
+        release.worker_stop.terminate({"stop_evidence": {"signals": []}}, list(live.values()),
+            command=release.command, inspect=lambda ids: [deepcopy(live[i]) for i in ids],
+            transition_probe=lambda *_: None, persist=lambda _: None,
+            monotonic=lambda: 0, sleep=lambda _: None, timeout=0)
     signals = [c for c in commands if c[:2] == ["docker", "kill"]]
-    assert signals == [["docker", "kill", "--signal", "TERM", "one"],
-                       ["docker", "kill", "--signal", "TERM", "two"]]
+    assert signals == [["docker", "kill", "--signal", "TERM", "one"]]
     assert not any(c[:2] in (["docker", "unpause"], ["docker", "stop"]) for c in commands)
 
 
 def test_unknown_stop_signal_refuses_before_any_signal(monkeypatch):
     live, commands, _ = fake_pool(monkeypatch)
+    for row in live.values():
+        row["State"]["Paused"] = True
     live["two"]["Config"]["StopSignal"] = "SIGUSR1"
     with pytest.raises(ValueError, match="STOP_SIGNAL_UNSUPPORTED"):
-        release._terminate_frozen(list(live.values()), timeout=0)
+        release.worker_stop.terminate({"stop_evidence": {"signals": []}}, list(live.values()),
+            command=release.command, inspect=lambda ids: [deepcopy(live[i]) for i in ids],
+            transition_probe=lambda *_: None, persist=lambda _: None,
+            monotonic=lambda: 0, sleep=lambda _: None, timeout=0)
     assert commands == []

@@ -634,5 +634,6 @@ def test_historical_voice_worker_disabled_by_default(monkeypatch):
     def unexpected_thread(*args, **kwargs):
         raise AssertionError("HISTORICAL_BACKFILL_THREAD_WOULD_START")
 
-    monkeypatch.setattr(history.threading, "Thread", unexpected_thread)
-    history.start_voice_backfill()
+    from types import SimpleNamespace
+    shutdown = SimpleNamespace(start_thread=unexpected_thread)
+    history.start_voice_backfill(shutdown)

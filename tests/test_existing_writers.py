@@ -154,8 +154,8 @@ def test_legacy_cycle_drains_before_claim_and_never_consumes_attempt(tmp_path, m
         value.request_drain()
         assert value.status()["active"] == 1
 
-    run = function(source, "run_forever", dict(
-        start_voice_backfill=lambda: None, logger=SimpleNamespace(info=lambda _: None),
+    run = function(source, "_run_forever", dict(
+        start_voice_backfill=lambda shutdown: None, logger=SimpleNamespace(info=lambda _: None),
         probe_transport_ready=lambda: actions.append("probe"), SessionLocal=session,
         claim=claim, dispatch=lambda _: actions.append("dispatch"),
         commit=lambda _: actions.append("commit"), observe_runtime=observe_runtime,
@@ -163,11 +163,11 @@ def test_legacy_cycle_drains_before_claim_and_never_consumes_attempt(tmp_path, m
         settings=SimpleNamespace(worker_poll_interval_seconds=1),
     ))
     with pytest.raises(EndCycle):
-        run()
+        run(SimpleNamespace(stopping=False, admission=runtime_admission, wait=stopped))
     assert actions == ["probe", "open", "claim", "dispatch", "commit", "closed"]
     assert value.status()["state"] == "DRAINED"
     with pytest.raises(EndCycle):
-        run()
+        run(SimpleNamespace(stopping=False, admission=runtime_admission, wait=stopped))
     assert actions == ["probe", "open", "claim", "dispatch", "commit", "closed"]
 
 
@@ -181,15 +181,15 @@ def test_failed_cycle_cannot_be_reaped_or_claimed_for_migration(tmp_path, monkey
     def unknown(_):
         raise OSError("synthetic lost delivery acknowledgement")
 
-    run = function(overlay.transform(overlay.INFRA + "worker.py", WORKER), "run_forever", dict(
-        start_voice_backfill=lambda: None, logger=SimpleNamespace(info=lambda _: None),
+    run = function(overlay.transform(overlay.INFRA + "worker.py", WORKER), "_run_forever", dict(
+        start_voice_backfill=lambda shutdown: None, logger=SimpleNamespace(info=lambda _: None),
         probe_transport_ready=lambda: True, SessionLocal=session, claim=lambda _: None,
         dispatch=unknown, commit=lambda _: pytest.fail("committed after failed effect"),
         observe_runtime=observe_runtime, runtime_admission=runtime_admission,
         time=SimpleNamespace(sleep=stopped), settings=SimpleNamespace(worker_poll_interval_seconds=1),
     ))
     with pytest.raises(OSError):
-        run()
+        run(SimpleNamespace(stopping=False, admission=runtime_admission, wait=stopped))
     window = value.request_drain()["window"]
     assert value.status()["uncertain"] == 1
     with pytest.raises(GateError, match="NOT_DRAINED"):

@@ -44,6 +44,7 @@ CONFIRM = {
 FILES = (
     "attention_router/config.py",
     "attention_router/infrastructure/maintenance_gate.py",
+    "attention_router/infrastructure/worker_shutdown.py",
     "alembic/env.py",
     "alembic/versions/0068_google_contacts_cache.py",
     "alembic/versions/0069_cognitive_revocation_v0.py",
@@ -62,6 +63,7 @@ FILES = (
     "ops/context-canary/existing_writers.py",
     "ops/context-canary/existing_writer_release.py",
     "ops/context-canary/existing_writer_custody.py",
+    "ops/context-canary/existing_worker_stop.py",
     "ops/context-canary/existing_runtime_release.py",
     "ops/context-canary/existing_context_authority.py",
     "ops/context-canary/existing_gateway.py",
