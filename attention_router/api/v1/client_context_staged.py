@@ -30,10 +30,11 @@ class StagedDelivery(Protocol):
 
 
 class StagedContextEndpoint:
-    def __init__(self, reader: StagedDelivery):
+    def __init__(self, reader: StagedDelivery, *, admission: Callable | None = None):
         if not canary_configured():
             raise ValueError("STAGED_CONTEXT_PILOT_ONLY")
         self._reader = reader
+        self._admission = admission
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         parent = None
@@ -47,13 +48,15 @@ class StagedContextEndpoint:
             await self._handle(scope, receive, send, correlation)
 
     async def _handle(self, scope, receive, send, correlation):
-        # This route is never mounted by the normal application. Production
-        # canary traffic is accepted only via a direct loopback socket.
-        if settings.app_env != "test" and (
-            not canary_configured()
-            or (scope.get("client") or (None,))[0] not in ("127.0.0.1", "::1")
-            or (scope.get("server") or (None,))[0] not in ("127.0.0.1", "::1")
-        ):
+        # Private composition remains loopback-only. The existing API can opt
+        # into a separately authenticated gateway hop, never forged loopback.
+        admitted = self._admission(scope) if self._admission is not None else (
+            settings.app_env == "test" or (
+                (scope.get("client") or (None,))[0] in ("127.0.0.1", "::1")
+                and (scope.get("server") or (None,))[0] in ("127.0.0.1", "::1")
+            )
+        )
+        if not canary_configured() or not admitted:
             result(Outcome.AUTHORITY)
             await send({
                 "type": "http.response.start", "status": 404,

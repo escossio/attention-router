@@ -16,6 +16,8 @@ ISSUE = 428
 IMAGE = f"ghcr.io/{REPO}"
 PUBLISH_WORKFLOW = f"{REPO}/.github/workflows/private-context-oci.yml"
 OPERATIONS = {
+    "maintenance_apply": "G3",
+    "maintenance_rollback": "G3",
     "schema_apply": "G3",
     "schema_rollback": "G3",
     "roles_apply": "G4",
@@ -24,6 +26,8 @@ OPERATIONS = {
     "runtime_rollback": "G5",
     "canary_enable": "G6",
     "canary_disable": "G6",
+    "authority_apply": "G6",
+    "authority_disable": "G6",
 }
 REQUIRED_CHECKS = {
     "python-tests", "transport-tests", "docker-build", "secret-scan",
@@ -389,7 +393,7 @@ def verify_checks(sha, checks, expected):
             verify_distributed_execution(name, sha, latest.get("output"))
 
 
-def verify_private_oci(root, archive, sha, digest):
+def verify_private_oci(root, archive, sha, digest, *, runtime_profile="private"):
     require(archive is not None, "arquivo OCI necessário para a atestação")
     path = Path(archive)
     require(path.is_file() and not path.is_symlink(), "arquivo OCI ausente ou inválido")
@@ -401,7 +405,8 @@ def verify_private_oci(root, archive, sha, digest):
         raise PromotionBlocked("atestado OCI ausente, divergente ou CLI incompatível") from exc
     inspect = runpy.run_path(str(root / "ops/context-canary/build_private_oci.py"))["inspect_image"]
     try:
-        manifest, image_id = inspect(path, sha, with_config=True)
+        kwargs = {} if runtime_profile == "private" else {"profile": runtime_profile}
+        manifest, image_id = inspect(path, sha, with_config=True, **kwargs)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise PromotionBlocked("conteúdo do arquivo OCI inválido") from exc
     require(manifest == f"sha256:{digest}", "manifesto OCI diverge da aprovação")
@@ -409,7 +414,8 @@ def verify_private_oci(root, archive, sha, digest):
 
 
 def verify(comment_id, operation, root, artifact, *, archive=None, approval_ref=None, fetch=github, now=None,
-           return_record=False):
+           return_record=False, runtime_profile="private"):
+    require(runtime_profile in {"private", "existing-api"}, "perfil de runtime inválido")
     comment = fetch(f"issues/comments/{comment_id}")
     record = approval_record(comment, operation, now or datetime.now(UTC))
     if approval_ref is not None:
@@ -467,7 +473,8 @@ def verify(comment_id, operation, root, artifact, *, archive=None, approval_ref=
         require(re.fullmatch(r"[0-9a-f]{64}", expected_digest)
                 and artifact == f"{IMAGE}@sha256:{expected_digest}",
                 "imagem OCI ausente ou digest divergente da aprovação")
-        image_id = verify_private_oci(root, archive, sha, expected_digest)
+        kwargs = {} if runtime_profile == "private" else {"runtime_profile": runtime_profile}
+        image_id = verify_private_oci(root, archive, sha, expected_digest, **kwargs)
     if single:
         # Recheck the two records and sole authority immediately before returning.
         # No approval is created here; a revoked/edited/deleted record fails closed.
@@ -519,10 +526,11 @@ def main():
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--artifact", help="digest do runner ou referência ao manifesto OCI aprovado")
     parser.add_argument("--archive", type=Path, help="arquivo OCI atestado pelo workflow privado")
+    parser.add_argument("--runtime-profile", choices=("private", "existing-api"), default="private")
     args = parser.parse_args()
     try:
         record = verify(args.comment_id, args.operation, args.root, args.artifact,
-                        archive=args.archive, return_record=True)
+                        archive=args.archive, return_record=True, runtime_profile=args.runtime_profile)
     except PromotionBlocked as exc:
         parser.exit(1, f"PROMOÇÃO BLOQUEADA: {exc}\n")
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):

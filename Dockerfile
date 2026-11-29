@@ -16,6 +16,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends curl ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml README.md /app/
 COPY attention_router /app/attention_router
+COPY experiments/incremental_memory/memory.py experiments/incremental_memory/owner_direct_text.py /app/experiments/incremental_memory/
 COPY alembic /app/alembic
 COPY tests /app/tests
 COPY scripts /app/scripts

@@ -155,22 +155,35 @@ def _reader_url(raw, role):
     return url
 
 
-def _prepare():
+def _prepare(*, owner_text=False, client_sessions=None, consent_writer=False):
     if settings.app_env != "production" or not canary_configured():
         raise ValueError("CONTEXT_PRIVATE_GATE_INCOMPLETE")
     role = _role()
-    url = _reader_url(_secret("context_reader_dsn"), role)
+    if consent_writer:
+        if not owner_text:
+            raise ValueError("CONTEXT_WRITER_COMPOSITION_INVALID")
+        role = role.replace("andy_ctx_rd_", "andy_ctx_wr_", 1)
+    raw_url = _secret("context_consent_writer_dsn" if consent_writer else "context_reader_dsn")
+    admission = None
+    if owner_text and settings.owner_direct_text_ingress_profile == "existing_api":
+        from attention_router.web.context_existing_ingress import ExistingApiAdmission, existing_reader_url
+        admission = ExistingApiAdmission.load()
+        url = existing_reader_url(raw_url, role, settings.database_url)
+    else:
+        url = _reader_url(raw_url, role)
     authority_id = os.environ["CONTEXT_EPOCH_AUTHORITY_ID"]
     environment = os.environ["CONTEXT_EPOCH_ENVIRONMENT"]
     key = _secret("context_epoch_key")
     authority = DurableEpochAuthority(Path("/run/context-epoch/anchor.sqlite"),
                                       authority_id=authority_id, key=key)
     epoch = ContextEpoch(authority, authority_id=authority_id, environment=environment, key=key)
-    model_root = Path("/opt/andy-embedding-model")
-    if json.loads((model_root / "manifest.json").read_bytes()) != json.loads(MODEL_MANIFEST.read_bytes()):
-        raise ValueError("CONTEXT_PRIVATE_MODEL_MANIFEST_INVALID")
-    provider = LocalEmbeddingProvider(model_root)
-    sessions = ClientSessionService(settings=settings)
+    provider = None
+    if not owner_text:
+        model_root = Path("/opt/andy-embedding-model")
+        if json.loads((model_root / "manifest.json").read_bytes()) != json.loads(MODEL_MANIFEST.read_bytes()):
+            raise ValueError("CONTEXT_PRIVATE_MODEL_MANIFEST_INVALID")
+        provider = LocalEmbeddingProvider(model_root)
+    sessions = client_sessions or ClientSessionService(settings=settings)
     engine = create_engine(url, hide_parameters=True, pool_size=2, max_overflow=0, pool_timeout=2,
                            connect_args={"connect_timeout": 3, "options": "-c statement_timeout=8000 -c lock_timeout=4000"})
     factory = sessionmaker(engine, autoflush=False, expire_on_commit=False)
@@ -182,7 +195,12 @@ def _prepare():
         ready()
         original = ClientContextReader(factory, role=role, client_sessions=sessions, scope_registry={},
                                        consent=None, epoch=epoch, read=None)
-        endpoint = query_endpoint(original, provider, AuthenticatedOwnerScopeRegistry(client_sessions=sessions))
+        if owner_text:
+            from attention_router.application.context_owner_text import OwnerTextDelivery
+            registry = AuthenticatedOwnerScopeRegistry(client_sessions=sessions, purpose="owner_direct_text")
+            endpoint = StagedContextEndpoint(OwnerTextDelivery(original, registry=registry), admission=admission)
+        else:
+            endpoint = query_endpoint(original, provider, AuthenticatedOwnerScopeRegistry(client_sessions=sessions))
         return endpoint, ready, engine.dispose
     except BaseException:
         engine.dispose()
@@ -197,6 +215,43 @@ def query_endpoint(original, provider, registry):
         owner_scope_registry=registry, pg_consent=PgSourceConsent(), render_packet=owner_answer,
     )
     return StagedContextEndpoint(reader)
+
+
+def install_owner_text_query(app, client_sessions):
+    """Explicit cut in the existing API; canary, hop and DB authority remain.
+
+    OFF performs no DB/model/epoch initialization. No credentials, grants or
+    infrastructure are created here. A remote ingress is not implicitly trusted.
+    """
+    if not settings.owner_direct_text_query_enabled:
+        return False
+    disposers = []
+    try:
+        endpoint, _, dispose = _prepare(owner_text=True, client_sessions=client_sessions)
+        disposers.append(dispose)
+        if settings.context_source_consent_api_enabled:
+            from attention_router.api.v1.context_source_consent import mount_context_source_consent_for_test
+            from attention_router.application.context_owner_text import OwnerTextConsentWriter
+            writer_endpoint, _, dispose_writer = _prepare(
+                owner_text=True, client_sessions=client_sessions, consent_writer=True,
+            )
+            disposers.append(dispose_writer)
+            delivery = writer_endpoint._reader
+            writer = OwnerTextConsentWriter(delivery.original, owner_scope_registry=delivery.registry)
+            if not mount_context_source_consent_for_test(
+                app, writer=writer, owner_scope_registry=delivery.registry,
+                capture_start=settings.owner_direct_text_start_at,
+                admission=writer_endpoint._admission,
+            ):
+                raise ValueError("OWNER_TEXT_CONSENT_ROUTES_UNAVAILABLE")
+        app.add_route(QUERY_PATH, endpoint, methods=["POST"])
+        for dispose in disposers:
+            app.add_event_handler("shutdown", dispose)
+        return True
+    except BaseException:
+        for dispose in disposers:
+            dispose()
+        raise
 
 
 def create_app():

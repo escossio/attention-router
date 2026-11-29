@@ -54,7 +54,7 @@ from attention_router.core.tenancy import DEFAULT_TENANT_ID
 from attention_router.config import settings
 from attention_router.adapters.synthetic_inbound import SyntheticInboundAdapter
 from attention_router.infrastructure.db import SessionLocal
-from attention_router.infrastructure.maintenance_gate import GateError, runtime_admission
+from attention_router.infrastructure.maintenance_gate import runtime_admission
 from attention_router.web.maintenance_gate import install_maintenance_middleware
 from attention_router.integrations.google_identity import GoogleIdentityVerifier
 from attention_router.integrations.whatsapp_history import WhatsAppHistoryAdapter
@@ -100,6 +100,9 @@ human_identity_service = HumanIdentityService(
 )
 device_bootstrap_service = DeviceBootstrapService(settings=settings)
 client_session_service = ClientSessionService(settings=settings)
+if settings.owner_direct_text_query_enabled:
+    from attention_router.web.private_context import install_owner_text_query
+    install_owner_text_query(app, client_session_service)
 client_location_service = ClientLocationService(
     settings=settings,
     session_service=client_session_service,
@@ -259,11 +262,14 @@ app.include_router(build_personal_context_bootstrap_router(
 @app.on_event("startup")
 def startup() -> None:
     with runtime_admission("api-http") as admitted:
-        if not admitted:
-            raise GateError("GATE_STARTUP_DRAINING")
-        with SessionLocal() as session:
-            seed_policies(session)
-            session.commit()
+        # A replacement may start inside the already-drained operator window.
+        # Existing schema/policies are checked by the release preflight. Do not
+        # seed or open the database while admission is closed; middleware keeps
+        # HTTP unavailable until the operator reconciles and resumes the gate.
+        if admitted:
+            with SessionLocal() as session:
+                seed_policies(session)
+                session.commit()
 
 
 @app.get("/health/live", tags=["health"])

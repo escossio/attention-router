@@ -119,6 +119,81 @@ def test_vector_worker_requeues_fence_contention_without_poisoning(Session, cons
         assert job.payload["lease_until"] == 0
         assert 0 < job.payload["next_at"] - time.time() <= 1.5
 
+
+@pytest.mark.parametrize("phase", ["index", "completion", "error"])
+@pytest.mark.parametrize("lab", ["client-query"], indirect=True)
+def test_vector_worker_cannot_overwrite_reclaimed_same_generation(
+    Session, consent_clients, monkeypatch, phase,  # noqa: F811
+):
+    """A stale worker cannot clear another lease or charge failure/cycle counters."""
+    import json
+
+    from attention_router.application import conversation_vectors as vectors
+
+    _, writer, _, decision, _ = consent_clients
+    scope = writer._reader._scopes["owner"]
+    item = decision("confirm")
+    queue_id = "vector:" + item["conversation_id"]
+    payload = dict(tenant_id=scope.tenant_id, source_account=scope.source_account,
+                   conversation_id=item["conversation_id"], generation=7, next_at=0, attempts=0)
+    with Session.begin() as setup:
+        setup.execute(text("DELETE FROM queue WHERE kind=:kind"), {"kind": vectors.KIND})
+        setup.execute(text(
+            "INSERT INTO queue(id,kind,status,payload,created_at) "
+            "VALUES(:id,:kind,'PENDING',CAST(:payload AS jsonb),now())"
+        ), {"id": queue_id, "kind": vectors.KIND, "payload": json.dumps(payload)})
+        stats = dict(setup.execute(text("SELECT name,value FROM conversation_vector_stats")).all())
+
+    replacement = {}
+
+    def reclaim():
+        with Session.begin() as other:
+            row = other.execute(text("SELECT payload FROM queue WHERE id=:id FOR UPDATE"),
+                                {"id": queue_id}).scalar_one()
+            replacement.update(row, lease_until=row["lease_until"] + 180,
+                               attempts=row["attempts"] + 1)
+            other.execute(text("UPDATE queue SET payload=CAST(:p AS jsonb) WHERE id=:id"),
+                          {"id": queue_id, "p": json.dumps(replacement)})
+
+    def sources(*args):
+        if phase == "index":
+            reclaim()
+        return []
+
+    def scope_at_completion(*args):
+        if phase == "completion":
+            reclaim()
+
+    class Provider:
+        @property
+        def dimensions(self):
+            if phase == "error":
+                reclaim()
+                raise RuntimeError("synthetic embedding failure")
+            return 384
+
+    monkeypatch.setattr(vectors, "sources", sources)
+    monkeypatch.setattr(vectors, "segment_messages", lambda *args: [])
+    monkeypatch.setattr(vectors, "scope", scope_at_completion)
+    if phase == "error":
+        with pytest.raises(RuntimeError, match="synthetic embedding failure"):
+            vectors.cycle(Session, Provider())
+    else:
+        assert vectors.cycle(Session, Provider()) == 0
+    with Session() as check:
+        row = check.execute(text("SELECT status,payload FROM queue WHERE id=:id"),
+                            {"id": queue_id}).mappings().one()
+        assert row["status"] == "PROCESSING"
+        assert row["payload"] == replacement
+        assert dict(check.execute(text("SELECT name,value FROM conversation_vector_stats")).all()) == stats
+    # Even the contention release path must not release the newer owner's claim.
+    stale = dict(replacement, lease_until=replacement["lease_until"] - 180,
+                 attempts=replacement["attempts"] - 1)
+    assert vectors._retry_fence_contended_job(Session, queue_id, stale) is False
+    with Session() as check:
+        assert check.execute(text("SELECT payload FROM queue WHERE id=:id"),
+                             {"id": queue_id}).scalar_one() == replacement
+
 def test_no_enrollment_preserves_legacy_writes_and_truncate(Session, request):
     enroll_fixture_fence(Session, request)
     with Session.begin() as admin:

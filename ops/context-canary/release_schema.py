@@ -59,6 +59,18 @@ FILES = (
     "ops/context-canary/audit_live_readonly.py",
     "ops/context-canary/preflight_review.py",
     "ops/context-canary/role_plan.py",
+    "ops/context-canary/existing_writers.py",
+    "ops/context-canary/existing_writer_release.py",
+    "ops/context-canary/existing_writer_custody.py",
+    "ops/context-canary/existing_runtime_release.py",
+    "ops/context-canary/existing_context_authority.py",
+    "ops/context-canary/existing_gateway.py",
+    "ops/context-canary/existing_intervention.py",
+    "ops/context-canary/existing_operation_records.py",
+    "ops/context-canary/prepare_existing_inputs.py",
+    "ops/context-canary/prepare_existing_phase.py",
+    "ops/context-canary/restore_existing_backup_worker.py",
+    "ops/context-canary/execute_existing_window.py",
 )
 
 

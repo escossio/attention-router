@@ -24,7 +24,7 @@ _BATCH_SIZE = 256
 def _scope_fields(scope):
     return dict(
         tenant_id=scope.tenant_id, owner_id=scope.owner_id, binding_id=scope.owner_binding_id,
-        source_account=scope.source_account, resource_id=scope.resource_id, purpose=PURPOSE,
+        source_account=scope.source_account, resource_id=scope.resource_id, purpose=scope.purpose,
         scope_start=scope.start,
     )
 
@@ -132,6 +132,8 @@ class PgSourceConsent:
 
     def current(self, session, scope, expected_revision=None, *, batch=False):
         authority = _lock_scope(session, scope)
+        if scope.purpose != PURPOSE:
+            raise ValueError("CONTEXT_CONSENT_PURPOSE_MISMATCH")
         revision = f"{authority.id}:{authority.incarnation}:{authority.revision}"
         if expected_revision is not None and expected_revision != revision:
             raise ValueError("CONTEXT_CONSENT_REVISION_STALE")

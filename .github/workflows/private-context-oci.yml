@@ -2,6 +2,13 @@ name: Private context OCI archive
 
 on:
   workflow_dispatch:
+    inputs:
+      runtime_profile:
+        description: Explicit target; existing-api replaces the current API only
+        type: choice
+        options: [private, existing-api]
+        default: private
+        required: true
 
 permissions:
   contents: read
@@ -23,17 +30,32 @@ jobs:
           version: v0.39.1
       - name: Fetch locked binary wheels and build for linux/amd64
         id: image
+        env:
+          RUNTIME_PROFILE: ${{ inputs.runtime_profile }}
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/private-output"
-          python3 ops/context-canary/build_private_oci.py fetch-wheels "$GITHUB_SHA" "$RUNNER_TEMP/wheels"
-          python3 ops/context-canary/build_private_oci.py fetch-debs "$GITHUB_SHA" "$RUNNER_TEMP/debs"
-          manifest=$(python3 ops/context-canary/build_private_oci.py build "$GITHUB_SHA" "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/private-output/private-context.oci.tar" --debs "$RUNNER_TEMP/debs")
+          case "$RUNTIME_PROFILE" in
+            private)
+              python3 ops/context-canary/build_private_oci.py fetch-wheels "$GITHUB_SHA" "$RUNNER_TEMP/wheels"
+              python3 ops/context-canary/build_private_oci.py fetch-debs "$GITHUB_SHA" "$RUNNER_TEMP/debs"
+              manifest=$(python3 ops/context-canary/build_private_oci.py build "$GITHUB_SHA" "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/private-output/private-context.oci.tar" --debs "$RUNNER_TEMP/debs")
+              rebuilt=$(python3 ops/context-canary/build_private_oci.py build "$GITHUB_SHA" "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/rebuilt.oci.tar" --debs "$RUNNER_TEMP/debs" --no-cache)
+              test "$manifest" = "$rebuilt"
+              ;;
+            existing-api)
+              docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+                --label io.andy.runtime.profile=existing-api \
+                --build-arg "ATTENTION_ROUTER_BUILD_SHA=$GITHUB_SHA" \
+                --output "type=oci,dest=$RUNNER_TEMP/private-output/private-context.oci.tar" .
+              manifest=$(python3 -c 'import runpy,sys; print(runpy.run_path("ops/context-canary/build_private_oci.py")["inspect_image"](sys.argv[1],sys.argv[2],profile="existing-api"))' "$RUNNER_TEMP/private-output/private-context.oci.tar" "$GITHUB_SHA")
+              ;;
+            *) exit 64 ;;
+          esac
           [[ "$manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          rebuilt=$(python3 ops/context-canary/build_private_oci.py build "$GITHUB_SHA" "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/rebuilt.oci.tar" --debs "$RUNNER_TEMP/debs" --no-cache)
-          test "$manifest" = "$rebuilt"
+          printf '%s\n' "$RUNTIME_PROFILE" > "$RUNNER_TEMP/private-output/runtime-profile.txt"
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$manifest" > "$RUNNER_TEMP/private-output/manifest.digest"
       - name: Generate SPDX from the built archive

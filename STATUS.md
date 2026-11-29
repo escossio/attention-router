@@ -1,5 +1,29 @@
 # Project status
 
+## Owner direct text candidate · #479 · 2026-11-28
+
+The active OWNER self-chat binding is resolved. Its existing authenticated ingress
+receipts are the source; ordinary from_me observations and third-party chats are
+excluded. Typed `owner_direct_text` consent reuses existing scope/decision tables,
+ClientSession authority and the StagedDelivery final fence. No media artifacts,
+conversation segments or revisions are invented; source versions are content seals.
+
+The existing API has a default-OFF composition hook using its ClientSessionService.
+It preserves canary/schema/role/loopback guards and uses no embedding provider.
+Twenty-three short synthetic retrieval tests pass locally. Recognizable key
+material is refused without echo or substitution by older text. The disposable
+PostgreSQL round at bee8aa3 passed all 831 tests, including authenticated
+scope enrollment/grant/query and last-mile revocation/edit refusal. Its Python
+round exposed one missing-scope regression (3798 passed); the minimal fix restores
+the existing unavailable-scope guard before purpose validation. Certification of
+each subsequent exact SHA is tracked in draft PR #484 and issue #479; these
+historical results do not certify a newer commit or production operation.
+
+Production data, grants, services, M0 and history remain unchanged. G3 stays
+NO_GO; G6 pending. Operational consent/schema/fence prerequisites are unmet;
+no route was activated and no app was installed. The Android #104 candidate
+already reuses the existing app session/origin and accepts response contract 2.
+
 ## Pré-voo CI pós-merge · #428
 
 Validação autenticada do App e do vínculo PR/commit nos dois publishers, com pré-voo somente leitura. Uma integração futura preserva a árvore do head certificado. Ativação requer novo pacote autorizado.
@@ -539,3 +563,36 @@ the assets and `docs/demo.md`.
 
 - Candidato `fix/first-contact-intro-audio-only-pass24` parte da main `aebeccfd7f9180bca1137629ada254ba1519c44b`. Somente `INTRODUCE` recebe marcador de áudio no texto; o seletor e a validação de saída exigem apresentação `CONFIRMED`, prova ACK >= 2, intent e hash vinculados. `CONTINUE`, conversas comuns e atores vinculados não geram complemento; recebimento/transcrição de áudio e resposta histórica somente em voz seguem independentes.
 - Testes locais sintéticos de First Contact e voz: 83 PASS, Ruff, compileall e diff-check PASS. PostgreSQL descartável e checks oficiais serão executados no SHA publicado; não houve migração 0061, reenfileiramento de históricos, mudança produtiva ou envio real.
+
+## M2-LAB candidate
+
+Experimental device onboarding composition prepared under #479, on the dedicated
+experiment/incremental-memory-v0-device branch. No listeners/deployment/real identity
+used. M0 and prior PR heads preserved. See experiments/incremental_memory/device/README.md.
+Exact-SHA test receipts and current certification state are recorded in #482/#479.
+Android remains blocked until legitimate #106 incorporation. No operational activation.
+
+Dedicated M2 image certification added to CI, with offline fail-closed smoke and
+discardable PostgreSQL onboarding/session/query checks. Inert HBA/socket preparation
+and protected OAuth/TLS/isolation preflight are versioned; no credentials/resources
+provisioned. Exact-SHA artifact receipts remain in #482/#479.
+First dedicated Python 3.13 build exposed the general package's psycopg-binary
+3.2.1 wheel incompatibility. M2 uses its own bounded dependency list (V0 psycopg
+3.2.13); productive dependency pins and services are unchanged.
+The image smoke then exposed inherited global Settings initialization. Runtime now
+reads protected experimental bootstrap secrets before those imports, retaining the
+existing guards; disposable certification generates test-only values without
+APP_ENV=test. No new authority token or productive route is introduced.
+Dedicated image d736a6b passed Python 3.13 smoke plus 23 M1/M2 cases in disposable
+PostgreSQL. Final certification locks all resolved wheel hashes and exercises
+load_app with protected configuration; see #482/#479 for the final immutable receipt.
+
+## Substituição operacional da Andy existente — implementação 2026-11-28
+
+Implementação no checkout andy-memory-owner-direct-text: manutenção dos sete escritores existentes, ingresso contextual autenticado pela API atual, transporte PostgreSQL restrito ao banco existente, promoção/reversão preservando o esquema 0072 e consentimento explícito no Android existente. Seleção limitada à nova mensagem direta não sensível enviada após o marco desta execução; credenciais continuam bloqueadas, sem fallback histórico. Migrações 0068–0072 e reversão operacional validadas no CI03 (2 casos); imagens antigas API/worker compatíveis com 139/136 mapeamentos e escritas sintéticas em 0072. Quatro fluxos OWNER e um caso de autoridade/fence aprovados. Android: 24 testes direcionados e assembleDebug aprovados. Integração do pacote e revisão final em andamento; nenhum merge, migração produtiva, deploy ou instalação executado. Evidências privadas preservadas fora do Git.
+
+Pacote integrado: executor de janela, manutenção, evidências reais G3/G4, registros V2 autorizados, substituição da API atual e reversão mantendo 0072. Fonte OWNER também aceita a identidade autenticada já persistida pelo transporte legado, somente com prova completa de self-chat; nenhum rótulo default concede acesso. Migrações e imagens antigas comprovadas em CI03; oito fluxos OWNER, SCRAM real, quatro disputas de fence/lease e restauração sintética integral passaram nos workers. Integração local: 169 testes direcionados PASS; nenhum teste pesado no control plane. APK Android e1a623a gerado pelo workflow existente com certificado estável; publicação Firebase desabilitada. Configuração candidata promove explicitamente APP_ENV private→production e preserva before.json para reversão. Nenhuma execução operacional realizada.
+
+## Existing intervention integrity fix · 2026-11-28
+
+Final preflight reproduced a self-inflicted promotion refusal: Python phase children created ignored bytecode in the strictly verified checkout. The coordinator now suppresses bytecode in itself and its explicitly constructed child environments. The new regression failed before the fix; all 13 coordinator tests now pass. No checkout-integrity guard was weakened. The completed af26dd3 certification remains evidence for that SHA; the follow-up exact SHA awaits its own normal checks. Production, consent and distribution remain unchanged.
