@@ -57,6 +57,26 @@ def test_signal_handlers_restored_after_draining():
     assert signal.getsignal(signal.SIGTERM) == previous
 
 
+def test_term_interrupting_the_wait_lock_cannot_deadlock(monkeypatch):
+    def interrupted_wait(_condition, timeout=None):
+        # Condition.wait is entered with its lock held. A real signal can
+        # arrive here, before the wait releases that lock.
+        os.kill(os.getpid(), signal.SIGTERM)
+        return True
+    def deadline(*_):
+        raise AssertionError("SIGNAL_HANDLER_DEADLOCK")
+    previous = signal.signal(signal.SIGALRM, deadline)
+    try:
+        with WorkerShutdown() as shutdown:
+            monkeypatch.setattr(threading.Condition, "wait", interrupted_wait)
+            signal.setitimer(signal.ITIMER_REAL, 0.2)
+            assert shutdown.wait(60)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def extracted(source, name, namespace):
     node = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == name)
     exec(compile(ast.Module(body=[node], type_ignores=[]), "<synthetic>", "exec"), namespace)

@@ -10,21 +10,28 @@ from attention_router.infrastructure.maintenance_gate import runtime_admission
 
 class WorkerShutdown:
     def __init__(self, *, join_timeout=20):
-        self._stop = threading.Event()
+        # A signal may interrupt the main thread while it owns the wait lock.
+        # Event uses a non-reentrant lock and set() would deadlock there.
+        self._condition = threading.Condition(threading.RLock())
+        self._stopping = False
         self._threads = []
         self._handlers = {}
         self._join_timeout = join_timeout
 
     @property
     def stopping(self):
-        return self._stop.is_set()
+        with self._condition:
+            return self._stopping
 
     def request_stop(self, *_args):
         # Never raise inside a transaction or a maintenance reservation.
-        self._stop.set()
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
 
     def wait(self, seconds):
-        return self._stop.wait(seconds)
+        with self._condition:
+            return self._condition.wait_for(lambda: self._stopping, timeout=seconds)
 
     @contextmanager
     def admission(self, participant):
