@@ -1,5 +1,24 @@
 # Project status
 
+## Lote B #428 · merge do PR #488 e handoff local · 2026-11-30
+
+Main integra `cc1f0c357ed7e14f704a5107e5d9e00cbe35bcac`, árvore
+`d2467a7a6bbc2107a422c986f6fc66d9bd8c17a3`. PostgreSQL oficial CI03
+843/843, Python oficial CI01 4196, Docker/Transporte CI02, Public CI e CodeQL
+PASS no SHA integrado. OCI `existing-api` construída, inspecionada, com SBOM
+e atestações; sem instalação ou deploy. A primeira falha PostgreSQL do head
+por deadlock legado permanece intermitência aberta.
+
+Diff candidato posterior ao merge: adoção da autoridade offline
+provisionada a partir de journal V2 produtivo, PostgreSQL/ACL/fence/epoch,
+identidade, pacote, custódia e hold verificados; runtime ON revalida o
+recibo. CI rehearsal é recusado, sem reprovisionamento ou marcador fabricado.
+Ruff e 137 testes dirigidos PASS no CI02; este diff não integra a main e requer
+certificação no próprio SHA. A ativação exige journal V2 produtivo real,
+executor operacional apropriado e prova permitida de custódia do Lote A.
+Lote A NO_GO/RC-001; Lote B operacional parcial; Lote C bloqueado.
+Evidências: `docs/operations/offline-lot-b-pr488-certification-20261130.md`.
+
 ## Lote A offline #428 · 2026-11-30
 
 NO_GO para validação operacional integrada: RC-001 continua impedindo o ensaio
@@ -765,3 +784,22 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+## Lote B offline #428 · PR #488, certificação do novo head
+
+O commit `32a6ac29e69d2f2d7e856b2f32120c4d133a1ef8` foi publicado apenas
+na branch `fix/maintenance-transition-evidence`; PR #488 aberto como draft.
+Main remota preservada em `fe3d7ea9aaf2f68581745e31d9cca5d82afc216f`.
+Auditoria dos sete blobs staged e dos 45 blobs acumulados do PR sem segredos
+ou inventário privado; secret-scan oficial PASS, sem deploy por push/PR.
+PostgreSQL manual CI03 843/843 PASS; Python CI01 4196 PASS/64 SKIP;
+Docker e Transporte CI02 PASS. Checks oficiais do head: CI, CodeQL e gates
+distribuídos PASS; `m2-image` SKIPPED por condição de branch. A primeira
+execução PostgreSQL oficial falhou por deadlock intermitente em teste legado
+concorrente não alterado; a segunda execução oficial passou 843/843. Ambos
+os recibos estão preservados. CI01/CI02/CI03 terminaram com locks livres.
+Revisão encontrou handoff da autoridade offline ao marcador de runtime
+ainda incompleto; API OFF/ON/reversão e custódia nativa não foram provadas.
+Lote A NO_GO/RC-001, Lote B operacional PARCIAL, Lote C bloqueado. Sem merge,
+V2 real, intervenção produtiva, migração do banco existente ou APK.
+Checkpoint pós-commit local: docs/operations/offline-lot-b-pr488-certification-20261130.md.
