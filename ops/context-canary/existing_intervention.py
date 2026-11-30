@@ -15,6 +15,7 @@ import re
 import runpy
 import subprocess
 import sys
+from uuid import uuid4
 
 # The promotion gate requires a completely clean checkout, including ignored
 # files. Read-only module loading must not create bytecode in that checkout.
@@ -23,6 +24,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "ops/context-canary"
 RUNTIME = runpy.run_path(str(OPS / "existing_runtime_release.py"))
+FAILURES = runpy.run_path(str(OPS / "existing_failure_receipt.py"))
 read, write, digest, private = (RUNTIME[n] for n in ("read", "write", "digest", "private"))
 APPLY = ("maintenance_apply", "schema_apply", "roles_apply", "runtime_apply", "authority_apply", "canary_enable", "gate_release")
 ROLLBACK = ("gate_hold", "canary_disable", "authority_disable", "runtime_rollback", "gate_release")
@@ -30,10 +32,16 @@ SCRIPTS = ("existing_intervention.py", "existing_writer_release.py", "existing_r
            "existing_context_authority.py", "existing_operation_records.py", "prepare_existing_phase.py",
            "restore_existing_backup_worker.py", "execute_existing_window.py",
            "release_schema.py", "release_roles.py", "verify_github_promotion.py",
-           "existing_worker_stop.py", "existing_writer_custody.py", "existing_writers.py", "existing_gate_access.py")
+           "existing_worker_stop.py", "existing_writer_custody.py", "existing_writers.py", "existing_gate_access.py",
+           "existing_failure_receipt.py")
 CODE = tuple("ops/context-canary/" + name for name in SCRIPTS) + (
     "attention_router/infrastructure/maintenance_gate.py", "attention_router/infrastructure/worker_shutdown.py",)
 HEX = re.compile(r"[0-9a-f]{64}\Z")
+LOCAL_FAILURES = {
+    "INTERVENTION_CHILD_RECEIPT_INVALID": "CHILD_RECEIPT_VALIDATION",
+    "INTERVENTION_PHASE_POSTCONDITION_INVALID": "PHASE_RESULT_VALIDATION",
+    "INTERVENTION_CHILD_FAILURE_RECEIPT_WITH_SUCCESS": "PHASE_RESULT_VALIDATION",
+}
 
 
 def require(value, reason):
@@ -97,15 +105,76 @@ def validate_journal(state, manifest_hash):
     require(not state["rollback"] or len(state["apply"]) == len(APPLY), "ROLLBACK_REQUIRES_COMPLETED_APPLY")
 
 
+class ChildRefused(ValueError):
+    """Bounded process outcome, never child output or arbitrary exception text."""
+
+    def __init__(self, returncode=None):
+        super().__init__("INTERVENTION_CHILD_REFUSED")
+        self.returncode = returncode
+
+
+class FailurePersistenceRefused(RuntimeError):
+    """No success may be emitted when the uncertain journal cannot persist."""
+
+
 def command(args, env):
-    completed = subprocess.run([str(v) for v in args], cwd=ROOT, env=env, capture_output=True, timeout=600)
-    require(completed.returncode == 0, "CHILD_REFUSED")
+    try:
+        completed = subprocess.run([str(v) for v in args], cwd=ROOT, env=env, capture_output=True, timeout=600)
+    except (subprocess.TimeoutExpired, OSError):
+        raise ChildRefused() from None
+    if completed.returncode != 0:
+        raise ChildRefused(completed.returncode)
     try:
         value = json.loads(completed.stdout)
     except (ValueError, UnicodeDecodeError):
         raise ValueError("INTERVENTION_CHILD_RECEIPT_INVALID") from None
     require(isinstance(value, dict), "CHILD_RECEIPT_INVALID")
     return value
+
+
+def verified_failure_reference(manifest, manifest_hash, row, approval):
+    """Read only the fixed origin file; never follow a reference from stdout."""
+    directory = Path(manifest["maintenance"]["directory"])
+    path = directory / "failure-reference.json"
+    require(path.lstat().st_nlink == 1, "FAILURE_REFERENCE_LINKED")
+    reference = read(path)
+    receipt = FAILURES["verify_reference"](reference,
+        expected_directory=directory, expected_phase=row["phase"],
+        expected_manifest_sha256=manifest_hash,
+        expected_package_sha256=manifest["maintenance"]["sha256"],
+        expected_comment_id=approval["comment_id"], expected_attempt_id=row["attempt_id"])
+    return reference, receipt
+
+
+def capture_failure(manifest, manifest_hash, row, approval, error, *, context_ready):
+    """Attach origin evidence without turning a failure into a success receipt."""
+    row["failure_status"] = "DIAGNOSTIC_UNAVAILABLE"
+    row["failure_code"] = "CONTEXT_PERSISTENCE_REFUSED" if not context_ready else "ORIGIN_RECEIPT_UNAVAILABLE"
+    # Only exact built-in errors with literal codes emitted by this module are
+    # eligible. Arbitrary text, subclasses and child diagnostics are excluded.
+    if type(error) is ValueError and str(error) in LOCAL_FAILURES:
+        row["local_failure_code"] = str(error)
+        row["local_failure_substep"] = LOCAL_FAILURES[str(error)]
+    if isinstance(error, ChildRefused) and type(error.returncode) is int and -255 <= error.returncode <= 255:
+        row["child_returncode"] = error.returncode
+        if error.returncode == FAILURES["PERSISTENCE_EXIT"]:
+            row["failure_code"] = "ORIGIN_PERSISTENCE_REFUSED"
+            row["persistence_code"] = "ORIGIN_PERSISTENCE_REFUSED"
+    if not context_ready:
+        return
+    try:
+        reference, receipt = verified_failure_reference(manifest, manifest_hash, row, approval)
+    except FileNotFoundError:
+        return
+    except Exception:
+        row["failure_code"] = "ORIGIN_RECEIPT_VERIFICATION_REFUSED"
+        return
+    row.update(failure_status="ORIGIN_RECEIPT_VERIFIED", failure_ref=reference,
+               failure_code=receipt["guard_code"], failure_substep=receipt["substep"])
+    if row.get("child_returncode") == FAILURES["PERSISTENCE_EXIT"]:
+        # A durable origin receipt does not assert that the writer journal also
+        # persisted. Keep the separately observed persistence refusal explicit.
+        row["failure_status"] = "ORIGIN_VERIFIED_PERSISTENCE_REFUSED"
 
 
 def gate_for(manifest):
@@ -274,12 +343,14 @@ def release_gate(manifest, state, mode, binding):
     return {"status": "RUNNING", "schema": "0072_context_index_fence", "history": "PRESERVED"}
 
 
-def execute(directory, mode, authorization):
+def execute(directory, mode, authorization, *, failure_attempt_id=None):
     require(mode in {"apply", "rollback"}, "MODE_INVALID")
     with RUNTIME["locked"](directory):
         manifest, configured = load(directory)
         manifest_hash = digest(directory / "manifest.json")
         require(authorization == manifest_hash, "EXPLICIT_MANIFEST_AUTHORIZATION_REQUIRED")
+        attempt_id = failure_attempt_id or uuid4().hex
+        require(isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f]{32}", attempt_id), "FAILURE_ATTEMPT_INVALID")
         env = {"PATH": str(Path(manifest["python"]).parent) + ":/usr/bin:/bin", "PYTHONPATH": str(ROOT),
                "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(Path.home()), **configured}
         state_path = directory / "state.json"
@@ -307,8 +378,14 @@ def execute(directory, mode, authorization):
                     require(read(Path(approval["inputs"]["approval"]["path"])).get("maintenance_gate") == read(binding), "SCHEMA_HOLD_MISMATCH")
             row = {"phase": phase, "status": "STARTED", "receipt": {},
                    "input_sha256": digest(directory / "approvals" / (phase + ".json")) if approval else None}
+            if phase == "maintenance_apply":
+                row["attempt_id"] = attempt_id
             state[mode].append(row)
-            write(state_path, state)
+            try:
+                write(state_path, state)
+            except BaseException:
+                raise FailurePersistenceRefused("INTERVENTION_START_JOURNAL_PERSISTENCE_REFUSED") from None
+            context_ready = False
             try:
                 if phase == "gate_hold":
                     gate = gate_for(manifest)
@@ -323,6 +400,13 @@ def execute(directory, mode, authorization):
                     receipt = release_gate(manifest, {**state, mode: state[mode][:-1]}, mode, binding)
                 else:
                     child_env = dict(env)
+                    if phase == "maintenance_apply":
+                        context = FAILURES["create_context"](Path(manifest["maintenance"]["directory"]),
+                            phase=phase, manifest_sha256=manifest_hash,
+                            package_sha256=manifest["maintenance"]["sha256"],
+                            comment_id=approval["comment_id"], attempt_id=attempt_id)
+                        context_ready = True
+                        child_env["ANDY_OPERATION_FAILURE_CONTEXT"] = str(context)
                     if phase == "schema_apply":
                         child_env["ANDY_SCHEMA_RELEASE_EXPLICIT"] = "SCHEMA_ONLY_NO_TENANT"
                     if phase == "roles_apply":
@@ -334,6 +418,10 @@ def execute(directory, mode, authorization):
                             held()
                     else:
                         receipt = command(arguments(manifest, phase, approval, binding), child_env)
+                    if phase == "maintenance_apply":
+                        failure_path = Path(manifest["maintenance"]["directory"]) / "failure-receipt.json"
+                        require(not failure_path.exists() and not failure_path.is_symlink(),
+                                "CHILD_FAILURE_RECEIPT_WITH_SUCCESS")
                     if phase == "schema_apply":
                         require(receipt.get("revision") == "0072_context_index_fence", "SCHEMA_POSTCONDITION_INVALID")
                     if phase == "roles_apply":
@@ -348,11 +436,63 @@ def execute(directory, mode, authorization):
                 require(receipt.get("status") == expected, "PHASE_POSTCONDITION_INVALID")
                 row.update(status="COMPLETED", receipt=receipt)
                 write(state_path, state)
-            except BaseException:
+            except BaseException as error:
                 row["status"] = "UNCERTAIN"
-                write(state_path, state)
+                if phase == "maintenance_apply":
+                    capture_failure(manifest, manifest_hash, row, approval, error, context_ready=context_ready)
+                try:
+                    write(state_path, state)
+                except BaseException:
+                    raise FailurePersistenceRefused("INTERVENTION_FAILURE_JOURNAL_PERSISTENCE_REFUSED") from None
                 raise
         return {"status": "APPLIED" if mode == "apply" else "ROLLED_BACK", "schema": "0072_context_index_fence", "history": "PRESERVED"}
+
+
+def execute_offline_database_fixture(directory, *, runtime_directory, control, target, approvals,
+                                     phase_approvals=None):
+    """Compose the fixed CI database path with the existing API handoff review.
+
+    This is not a CLI or production entrypoint. It neither stops nor starts
+    services, uses no real V2 authorization, and cannot replace the missing
+    native integrated proof. The underlying executor retains its CI guards.
+    """
+    import socket
+
+    require(socket.gethostname().split(".")[0] == "ci03", "OFFLINE_FIXTURE_REQUIRED")
+    from attention_router.config import settings
+
+    require(settings.app_env == "test", "OFFLINE_FIXTURE_REQUIRED")
+    directory = Path(directory)
+    executor = runpy.run_path(str(OPS / "execute_offline_database.py"))
+    result = executor["execute_canonical_fixture"](
+        directory, control=control, target=target, evidence=directory / "evidence.json",
+        approvals=approvals, runtime_directory=runtime_directory, phase_approvals=phase_approvals)
+    require(result["status"] == "REOPENED", "OFFLINE_DATABASE_NOT_REOPENED")
+    review = RUNTIME["review_offline_fixture_handoff"](
+        Path(runtime_directory), database_directory=directory, journal_sha256=result["journal_sha256"])
+    require(review["status"] == "OFFLINE_FIXTURE_PACKAGE_REVIEW_ONLY"
+            and review["runtime_authority_bound"] is True
+            and review["runtime_authorized"] is False
+            and review["production_authorization"] is False,
+            "OFFLINE_FIXTURE_HANDOFF_REFUSED")
+    if phase_approvals is not None:
+        require(review.get("phase_approval_mode") == "BOUND_CI_FIXTURE",
+                "OFFLINE_PHASE_APPROVAL_HANDOFF_REFUSED")
+    baseline = None
+    if review["boundary_status"] == "BACKUP_BOUNDARY_VERIFIED":
+        baseline = RUNTIME["review_offline_stopped_baseline"](
+            Path(runtime_directory), database_directory=directory, evidence_sha256=review["evidence_sha256"])
+        require(baseline["status"] == "STOPPED_BASELINE_REVIEW_ONLY"
+                and baseline["database_sha256"] == review["reopened_database_sha256"]
+                and baseline["stopped_inventory_sha256"] == review["stopped_inventory_sha256"]
+                and baseline["runtime_authorized"] is False
+                and baseline["production_authorization"] is False,
+                "OFFLINE_BASELINE_HANDOFF_MISMATCH")
+    else:
+        require(review["boundary_status"] == "SYNTHETIC_UNVERIFIED", "OFFLINE_BOUNDARY_UNKNOWN")
+    return {**review, "status": "OFFLINE_FIXTURE_DATABASE_HANDOFF_REVIEWED",
+            "stopped_baseline_review": baseline,
+            "next_operation": "runtime_apply", "next_operation_authorized": False}
 
 
 def plan(directory):
@@ -370,9 +510,14 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("plan", "check", "apply", "rollback"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--authorize-manifest")
+    parser.add_argument("--failure-attempt-id")
     args = parser.parse_args()
     try:
-        result = plan(args.directory) if args.action in {"plan", "check"} else execute(args.directory, args.action, args.authorize_manifest)
+        result = plan(args.directory) if args.action in {"plan", "check"} else execute(
+            args.directory, args.action, args.authorize_manifest, failure_attempt_id=args.failure_attempt_id)
         print(json.dumps(result, sort_keys=True))
+    except FailurePersistenceRefused:
+        print("EXISTING_INTERVENTION_FAILURE_PERSISTENCE_REFUSED", file=sys.stderr)
+        raise SystemExit(FAILURES["PERSISTENCE_EXIT"]) from None
     except BaseException:
         raise SystemExit("EXISTING_INTERVENTION_REFUSED") from None

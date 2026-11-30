@@ -95,12 +95,22 @@ def write(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
+class CommandRefused(ValueError):
+    """Keep the bounded process result without retaining arguments or streams."""
+
+    def __init__(self, returncode):
+        super().__init__("EXISTING_RUNTIME_COMMAND_REFUSED")
+        self.returncode = (returncode if type(returncode) is int
+                           and -255 <= returncode <= 255 else None)
+
+
 def command(arguments):
     # Capture both streams. Docker/Compose may include environment values on
     # failure; never pass their diagnostics through the operator CLI.
     result = subprocess.run([str(x) for x in arguments], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, check=False, timeout=180)
-    require(result.returncode == 0, "COMMAND_REFUSED")
+    if result.returncode != 0:
+        raise CommandRefused(result.returncode)
     return result.stdout
 
 
@@ -172,7 +182,9 @@ def single_service(model, target, live):
         if volume["type"] == "volume":
             source = volume["source"]
             name = model["volumes"][source]["name"]
-            require(any(m.get("Name") == name for m in live["Mounts"]), "VOLUME_MISMATCH")
+            matches = [m for m in live["Mounts"] if m.get("Destination") == volume["target"]]
+            require(len(matches) == 1 and matches[0].get("Type") == "volume"
+                    and matches[0].get("Name") == name, "VOLUME_MISMATCH")
             result["volumes"][source] = {"name": name, "external": True}
         elif volume["type"] == "bind":
             volume["bind"] = {**volume.get("bind", {}), "create_host_path": False}
@@ -355,7 +367,8 @@ def locked(directory):
         os.close(fd)
 
 
-def check(directory):
+def check_package(directory):
+    """Verify sealed runtime artifacts without inspecting or starting services."""
     private(directory, directory=True)
     package = read(directory / "package.json")
     state = read(directory / "state.json")
@@ -370,8 +383,96 @@ def check(directory):
     for name, expected in package["secrets"].items():
         require(digest(private(name)) == expected, "INPUT_CHANGED")
     require(digest(package["archive"]) == package["archive_sha256"], "ARCHIVE_CHANGED")
-    require(digest(package["gateway"]["source"]) in {
-        package["gateway"]["baseline_sha256"], package["gateway"]["candidate_sha256"]}, "GATEWAY_CHANGED")
+    gateway = package["gateway"]
+    gateway_hash = digest(gateway["source"])
+    require(gateway_hash in {gateway["baseline_sha256"], gateway["candidate_sha256"]}, "GATEWAY_CHANGED")
+    # A stable OFF/PREPARED/ROLLED_BACK state must not expose the candidate
+    # routes. FAILED remains ambiguous and is handled by the existing rollback.
+    expected_gateway = {"PREPARED": "baseline_sha256", "OFF": "baseline_sha256",
+                        "ROLLED_BACK": "baseline_sha256", "ON": "candidate_sha256"}.get(state["state"])
+    if expected_gateway is not None:
+        require(gateway_hash == gateway[expected_gateway], "GATEWAY_STATE_MISMATCH")
+    return package, state
+
+
+def review_offline_stopped_baseline(directory, *, database_directory, evidence_sha256):
+    """Observe the original stopped API and custody; never start a service.
+
+    The live container must be the exact instance from the sealed stop proof.
+    This review does not prove reopened PostgreSQL admission or authorize an
+    operation. The cooperative executor is intentionally unchanged.
+    """
+    root = Path(__file__).resolve().parents[2]
+    backup = runpy.run_path(str(root / "ops/context-canary/offline_backup_evidence.py"))
+    executor = runpy.run_path(str(root / "ops/context-canary/execute_offline_database.py"))
+    database_directory = executor["sealed"](database_directory, directory=True)
+    evidence = database_directory / "evidence.json"
+    require(executor["is_digest"](evidence_sha256) and executor["digest"](evidence) == evidence_sha256,
+            "OFFLINE_EVIDENCE_CHANGED")
+    package, state = check_package(directory)
+    require(package.get("maintenance") is None and state["state"] == "PREPARED"
+            and state["attempts"] == [], "OFFLINE_RUNTIME_NOT_PREPARED")
+    facts, before = backup["verify_bundle"](database_directory, helpers=executor)
+    require(json.loads(executor["private_bytes"](evidence), object_pairs_hook=executor["unique_pairs"]) == facts,
+            "OFFLINE_EVIDENCE_CHANGED")
+    spec = backup["read_json"](database_directory / "stop-spec.json", executor)
+    apis = [item for item in spec["components"] if item["component"] == "api"]
+    require(len(apis) == 1, "OFFLINE_API_NOT_IN_CUSTODY")
+    api = apis[0]
+    require(api["baseline_id"] == package["baseline_id"]
+            and api["baseline_image"] == package["baseline_image"]
+            and api["identity"] == package["identity"], "OFFLINE_API_BASELINE_CHANGED")
+    live, = backup["CUSTODY"]["inspect"]([api["baseline_id"]])
+    stopped = backup["STOP"]["stopped_identity"](spec, live)
+    require(live["Id"] == package["baseline_id"] and live["Image"] == package["baseline_image"]
+            and identity(live) == package["identity"], "OFFLINE_API_IDENTITY_CHANGED")
+    verify_service(live, read(directory / "before.json"), package["identity"]["service"])
+    require(backup["stopped_inventory"](spec) == before["stopped"], "OFFLINE_CUSTODY_CHANGED")
+    require(executor["digest"](evidence) == evidence_sha256
+            and executor["digest"](database_directory / "stop-spec.json") == facts["stop_spec_sha256"]
+            and executor["digest"](database_directory / "custody.json") == facts["custody_sha256"]
+            and check_package(directory) == (package, state), "OFFLINE_BASELINE_INPUT_CHANGED")
+    return {"status": "STOPPED_BASELINE_REVIEW_ONLY", "evidence_sha256": evidence_sha256,
+            "runtime_package_sha256": state["package_sha256"],
+            "stopped_api_sha256": backup["seal"](stopped),
+            "stopped_inventory_sha256": before["stopped"]["stopped_sha256"],
+            "database_sha256": backup["seal"](before["snapshot"]["database"]),
+            "live_admission_verified": False, "runtime_authorized": False,
+            "production_authorization": False}
+
+
+def review_offline_fixture_handoff(directory, *, database_directory, journal_sha256):
+    """Check the CI handoff against the prepared API package; no runtime action.
+
+    A complete fixture journal cannot replace a real maintenance hold,
+    operational authorization or a fresh observation of database admission.
+    """
+    root = Path(__file__).resolve().parents[2]
+    preflight = runpy.run_path(str(root / "ops/context-canary/offline_v2_preflight.py"))
+    executor = preflight["HELPERS"]
+    handoff = executor["inspect_fixture_handoff"](database_directory, journal_sha256=journal_sha256)
+    bound_runtime = "bound_runtime_inputs_sha256" in handoff
+    prepared = preflight["prepared_inputs"](database_directory, directory,
+                                            require_empty_anchor=not bound_runtime)
+    if bound_runtime:
+        require(handoff["bound_runtime_inputs_sha256"] == prepared["inputs_sha256"],
+                "OFFLINE_HANDOFF_RUNTIME_CHANGED")
+        authority = runpy.run_path(str(root / "ops/context-canary/existing_context_authority.py"))
+        package, _ = check_package(directory)
+        material = authority["authority_inputs"](globals(), directory, package)
+        anchor = executor["sealed"](material["anchor_path"])
+        require(digest(anchor) == handoff["anchor_sha256"], "OFFLINE_HANDOFF_ANCHOR_CHANGED")
+    require(handoff["database_inputs_sha256"] == prepared["database_inputs_sha256"],
+            "OFFLINE_HANDOFF_INPUTS_CHANGED")
+    return {**handoff, "status": "OFFLINE_FIXTURE_PACKAGE_REVIEW_ONLY",
+            "runtime_inputs_sha256": prepared["inputs_sha256"],
+            "source_sha": prepared["source_sha"], "artifact": prepared["artifact"],
+            "runtime_authority_bound": bound_runtime,
+            "runtime_authorized": False, "production_authorization": False}
+
+
+def check(directory):
+    package, state = check_package(directory)
     live = inspect_container(package["identity"]["name"])
     require(identity(live) == package["identity"], "LIVE_IDENTITY_CHANGED")
     require(live["Image"] in {package["baseline_image"], package["candidate_image"]}, "LIVE_IMAGE_CHANGED")
@@ -444,6 +545,11 @@ def verify_service(live, sealed, service_name):
                 and actual["RW"] is not bool(volume.get("read_only", False)), "LIVE_MOUNT_MODE_CHANGED")
         if volume["type"] == "bind":
             require(actual["Source"] == unescape(volume["source"]), "LIVE_MOUNT_SOURCE_CHANGED")
+        elif volume["type"] == "volume":
+            named = sealed.get("volumes", {}).get(volume["source"])
+            require(isinstance(named, dict) and named.get("external") is True
+                    and actual.get("Name") == unescape(named.get("name")),
+                    "LIVE_NAMED_VOLUME_CHANGED")
 
 
 def gateway_replace(package, name):
@@ -494,6 +600,21 @@ def join_runtime_gate(package):
         GATE_ACCESS["join_operator_group"](maintenance)
 
 
+def transition_inputs(directory, state, operation):
+    """Read the same state and authority prerequisites at both boundaries."""
+    allowed, completed, config = STATES[operation]
+    require(state["state"] in allowed, "STATE_REFUSED")
+    authority_path = directory / "authority-state.json"
+    authority = read(authority_path) if authority_path.exists() else None
+    if operation == "canary_enable":
+        require(authority is not None and authority.get("state") == "PROVISIONED"
+                and authority.get("package_sha256") == state["package_sha256"], "AUTHORITY_REQUIRED")
+    if operation == "runtime_rollback" and authority is not None:
+        require(authority.get("state") == "DISABLED"
+                and authority.get("package_sha256") == state["package_sha256"], "DISABLE_AUTHORITY_FIRST")
+    return completed, config, authority
+
+
 def execute(operation, *, directory, root, comment_id, binding):
     require(operation in STATES, "OPERATION_INVALID")
     with locked(directory):
@@ -501,18 +622,7 @@ def execute(operation, *, directory, root, comment_id, binding):
         if package.get("maintenance"):
             installed, _ = maintenance_receipt(package)
             require(installed["state"] == "APPLIED", "MAINTENANCE_NOT_INSTALLED")
-        allowed, completed, config = STATES[operation]
-        require(state["state"] in allowed, "STATE_REFUSED")
-        authority_path = directory / "authority-state.json"
-        if operation == "canary_enable":
-            require(authority_path.exists(), "AUTHORITY_REQUIRED")
-            authority = read(authority_path)
-            require(authority.get("state") == "PROVISIONED"
-                    and authority.get("package_sha256") == state["package_sha256"], "AUTHORITY_REQUIRED")
-        if operation == "runtime_rollback" and authority_path.exists():
-            authority = read(authority_path)
-            require(authority.get("state") == "DISABLED"
-                    and authority.get("package_sha256") == state["package_sha256"], "DISABLE_AUTHORITY_FIRST")
+        completed, config, authority_snapshot = transition_inputs(directory, state, operation)
         approval_ref = authorization_ref(directory, operation, binding)
         verifier = runpy.run_path(str(root / "ops/context-canary/verify_github_promotion.py"))["verify"]
         verified = verifier(comment_id, operation, root, package["artifact"],
@@ -526,7 +636,13 @@ def execute(operation, *, directory, root, comment_id, binding):
         with gate.verify_maintenance_hold(read(binding)) as held:
             held()
             # Refuse stale input even if GitHub verification took a long time.
-            check(directory)
+            current_package, current_state = check(directory)
+            require(current_package == package and current_state == state, "TRANSITION_INPUT_CHANGED")
+            require(transition_inputs(directory, current_state, operation) ==
+                    (completed, config, authority_snapshot), "TRANSITION_AUTHORITY_CHANGED")
+            require(authorization_ref(directory, operation, binding) == approval_ref,
+                    "TRANSITION_BINDING_CHANGED")
+            held()
             require(not any(a["comment_id"] == comment_id for a in state["attempts"]), "APPROVAL_ALREADY_USED")
             state["state"] = "IN_PROGRESS"
             state["attempts"].append({"operation": operation, "comment_id": comment_id,

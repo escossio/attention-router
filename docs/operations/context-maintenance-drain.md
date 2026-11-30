@@ -168,3 +168,9 @@ admissão concorrente, drenagem, hold durante execução, persistência atômica
 liberação e recusa de identidades, grupos, modos, owners, links e inodes
 divergentes. Reinício e erro de thread não podem apagar reservas incertas.
 O ensaio não usa rede nem mounts produtivos, nem comprova efeitos no aplicativo.
+
+Esse ensaio de componentes não é suficiente para aceitar outra janela. A decisão
+posterior da issue #428 exige a [transição integrada de manutenção](existing-maintenance-transition-proof.md),
+com os escritores correspondentes, conexões reais a PostgreSQL descartável e
+recusas diagnosticáveis desde o congelamento até a aquisição do hold. O ensaio
+integrado usa somente comunicação interna descartável no CI, sem rede produtiva.

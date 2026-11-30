@@ -92,6 +92,68 @@ def disable(session, *, tenant, held):
     return {"status": "DISABLED_HISTORY_PRESERVED"}
 
 
+def authority_inputs(runtime, directory, package, *, require_empty_anchor=False):
+    """Resolve the exact sealed runtime mounts without connecting or provisioning.
+
+    Return values are private process inputs: never serialize or log them.
+    The canonical existing transport verifier remains the only DSN validator.
+    """
+    from attention_router.web.context_existing_ingress import existing_reader_url
+
+    config = runtime["unescape_interpolation"](
+        runtime["read"](directory / "on.json"))["services"][package["identity"]["service"]]
+    env = config["environment"]
+    scope_fields = {
+        "tenant_id": "COGNITIVE_RUNTIME_CANARY_TENANT_ID",
+        "owner_id": "STAGED_CONTEXT_CANARY_OWNER_ID",
+        "binding_id": "PERSISTENT_MEMORY_CANARY_BINDING_ID",
+        "account": "STAGED_CONTEXT_CANARY_SOURCE_ACCOUNT",
+        "start": "OWNER_DIRECT_TEXT_START_AT",
+    }
+    needed = set(scope_fields.values()) | {"DATABASE_URL", "CONTEXT_EPOCH_AUTHORITY_ID",
+                                          "CONTEXT_EPOCH_ENVIRONMENT"}
+    require(needed <= set(env) and all(isinstance(env[k], str) and env[k] for k in needed),
+            "CONFIGURATION_INCOMPLETE")
+    scope = {field: env[name] for field, name in scope_fields.items()}
+    require(scope["account"] != "default" and datetime.fromisoformat(scope["start"]).utcoffset() is not None,
+            "SCOPE_INVALID")
+    targets = {"/run/secrets/context_reader_dsn", "/run/secrets/context_consent_writer_dsn",
+               "/run/secrets/context_epoch_key", "/run/context-epoch"}
+    mounts = {}
+    for mount in config.get("volumes", []):
+        target = mount.get("target")
+        if target in targets:
+            require(target not in mounts and mount.get("type") == "bind"
+                    and type(mount.get("read_only")) is bool
+                    and mount["read_only"] == target.startswith("/run/secrets/"),
+                    "AUTHORITY_MOUNT_INVALID")
+            mounts[target] = runtime["private"](mount["source"], directory=target == "/run/context-epoch")
+    require(set(mounts) == targets and len(set(mounts.values())) == len(targets),
+            "AUTHORITY_MOUNTS_REQUIRED")
+
+    def secret(name):
+        path = mounts["/run/secrets/" + name]
+        expected = package["secrets"].get(str(path))
+        with path.open("rb") as stream:
+            data = stream.read(65537)
+        require(expected == sha256(data).hexdigest() and len(data) <= 65536,
+                "AUTHORITY_SECRET_CHANGED")
+        return data
+
+    passwords = {}
+    for role, name in zip(role_names(scope), ("context_reader_dsn", "context_consent_writer_dsn"), strict=True):
+        url = existing_reader_url(secret(name), role, env["DATABASE_URL"])
+        require(len(url.password) >= 32, "ROLE_CREDENTIALS_INVALID")
+        passwords[role] = url.password
+    key = secret("context_epoch_key")
+    require(len(key) >= 32, "AUTHORITY_KEY_INVALID")
+    anchor_path = mounts["/run/context-epoch"] / "anchor.sqlite"
+    if require_empty_anchor:
+        require(not any(anchor_path.parent.iterdir()), "AUTHORITY_ANCHOR_NOT_PRISTINE")
+    return {"scope": scope, "anchor_path": anchor_path, "authority_id": env["CONTEXT_EPOCH_AUTHORITY_ID"],
+            "environment": env["CONTEXT_EPOCH_ENVIRONMENT"], "key": key, "passwords": passwords}
+
+
 def ref(runtime, directory, operation, binding):
     require(operation in OPS, "OPERATION_INVALID")
     return sha256(runtime["canonical"]({"package": runtime["digest"](directory / "package.json"),
@@ -112,8 +174,9 @@ def execute(operation, directory, comment_id, binding):
         require(marker["state"] == ("NEW" if operation == "authority_apply" else "PROVISIONED"), "STATE_REFUSED")
         require(not any(a["comment_id"] == comment_id for a in marker["attempts"]), "APPROVAL_ALREADY_USED")
         verifier = runpy.run_path(str(ROOT / "ops/context-canary/verify_github_promotion.py"))["verify"]
+        approval_ref = ref(runtime, directory, operation, binding)
         record = verifier(comment_id, operation, ROOT, package["artifact"], archive=Path(package["archive"]),
-                          approval_ref=ref(runtime, directory, operation, binding), return_record=True,
+                          approval_ref=approval_ref, return_record=True,
                           runtime_profile="existing-api")
         require(record["sha"] == package["sha"] and record["oci_image_id"] == package["candidate_image"], "PROMOTION_MISMATCH")
         config = runtime["read"](directory / "on.json")["services"][package["identity"]["service"]]
@@ -129,18 +192,26 @@ def execute(operation, directory, comment_id, binding):
         from attention_router.config import settings
         from attention_router.application.context_canary_gate import canary_configured
         from attention_router.infrastructure.maintenance_gate import configured_gate
-        from attention_router.web.context_existing_ingress import existing_reader_url
         require(settings.app_env == "production" and canary_configured(), "CANARY_CONFIGURATION_REQUIRED")
         scope = dict(tenant_id=settings.cognitive_runtime_canary_tenant_id, owner_id=settings.staged_context_canary_owner_id,
                      binding_id=settings.persistent_memory_canary_binding_id, account=settings.staged_context_canary_source_account,
                      start=env["OWNER_DIRECT_TEXT_START_AT"])
-        mounts = {m["target"]: Path(m["source"].replace("$$", "$")) for m in config["volumes"] if m["type"] == "bind"}
         runtime["join_runtime_gate"](package)
         gate = configured_gate()
         require(gate is not None, "MAINTENANCE_REQUIRED")
         with gate.verify_maintenance_hold(runtime["read"](binding)) as held:
             held()
-            runtime["check"](directory)
+            current_package, current_state = runtime["check"](directory)
+            require(current_package == package and current_state == state
+                    and ref(runtime, directory, operation, binding) == approval_ref,
+                    "AUTHORITY_INPUT_CHANGED")
+            current_marker = runtime["read"](marker_path) if marker_path.exists() else {
+                "state": "NEW", "attempts": [], "package_sha256": package_hash}
+            require(current_marker == marker, "AUTHORITY_MARKER_CHANGED")
+            if operation == "authority_apply":
+                inputs = authority_inputs(runtime, directory, package)
+                require(inputs["scope"] == scope, "AUTHORITY_SCOPE_CHANGED")
+            held()
             marker["state"] = "STARTED"
             marker["attempts"].append({"operation": operation, "comment_id": comment_id})
             runtime["write"](marker_path, marker)
@@ -148,15 +219,7 @@ def execute(operation, directory, comment_id, binding):
             try:
                 with Session(engine) as session, session.begin():
                     if operation == "authority_apply":
-                        passwords = {}
-                        for role, name in zip(role_names(scope), ("context_reader_dsn", "context_consent_writer_dsn"), strict=True):
-                            url = existing_reader_url(runtime["private"](mounts["/run/secrets/" + name]).read_bytes(),
-                                                      role, settings.database_url)
-                            passwords[role] = url.password
-                        result = provision(session, scope=scope, anchor_path=mounts["/run/context-epoch"] / "anchor.sqlite",
-                                           authority_id=env["CONTEXT_EPOCH_AUTHORITY_ID"], environment=env["CONTEXT_EPOCH_ENVIRONMENT"],
-                                           key=runtime["private"](mounts["/run/secrets/context_epoch_key"]).read_bytes(),
-                                           passwords=passwords, held=held)
+                        result = provision(session, **inputs, held=held)
                     else:
                         result = disable(session, tenant=scope["tenant_id"], held=held)
                     held()

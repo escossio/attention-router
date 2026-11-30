@@ -76,6 +76,33 @@ def _load_private_json(path: Path, *, release):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _execute_role_ddl(conn, *, ddl, names, plan, action):
+    """Execute reviewed canonical DDL in the caller's already-held transaction."""
+    if action not in ("apply", "rollback") or not conn.in_transaction():
+        raise RuntimeError("ROLES_RELEASE_TRANSACTION_REQUIRED")
+    conn.exec_driver_sql(
+        "LOCK TABLE public.andy_context_fenced_tenants, public.context_consent_scopes, "
+        "public.context_source_consents IN SHARE ROW EXCLUSIVE MODE"
+    )
+    _review_rollback_state(conn)
+    start = time.monotonic()
+    for statement in ddl.splitlines():
+        if statement and not statement.startswith("--") and statement not in ("BEGIN;", "COMMIT;"):
+            if time.monotonic() - start > 45:
+                raise RuntimeError("ROLES_RELEASE_TOTAL_DURATION_EXCEEDED")
+            conn.exec_driver_sql(statement)
+    if action == "apply":
+        for name in names:
+            flags = conn.execute(text(
+                "SELECT rolsuper,rolbypassrls,rolcanlogin "
+                "FROM pg_roles WHERE rolname=:role"
+            ), {"role": name}).one()
+            _verify_effective_privileges(conn, name, reader=name == names[0], plan=plan)
+            if flags != (False, False, True):
+                raise RuntimeError("ROLES_RELEASE_ROLE_FLAGS_WRONG")
+    return start
+
+
 def run(action, *, root: Path, acl_path: Path, catalog_path: Path,
         scope_path: Path, approval_path: Path | None, github_comment_id: int | None = None):
     if settings.app_env != "production":
@@ -156,33 +183,13 @@ def run(action, *, root: Path, acl_path: Path, catalog_path: Path,
                 if approved.get("scope_sha256") != release["digest"](scope_path):
                     raise RuntimeError("ROLES_RELEASE_SCOPE_ATTESTATION_MISMATCH")
                 release["_preflight_running_writers"](conn)
-                conn.exec_driver_sql(
-                    "LOCK TABLE public.andy_context_fenced_tenants, public.context_consent_scopes, "
-                    "public.context_source_consents IN SHARE ROW EXCLUSIVE MODE"
-                )
-                _review_rollback_state(conn)
-
                 ddl = forward if action == "apply" else inverse
-                start = time.monotonic()
-                for statement in ddl.splitlines():
-                    if statement and not statement.startswith("--") and statement not in ("BEGIN;", "COMMIT;"):
-                        if time.monotonic() - start > 45:
-                            raise RuntimeError("ROLES_RELEASE_TOTAL_DURATION_EXCEEDED")
-                        conn.exec_driver_sql(statement)
+                start = _execute_role_ddl(conn, ddl=ddl, names=names, plan=plan, action=action)
                 if action == "rollback":
                     release["verify_snapshot"](
                         conn, root=root, acl_path=acl_path, catalog_path=catalog_path,
                         revision=EXPECTED_REVISION,
                     )
-                else:
-                    for name in names:
-                        flags = conn.execute(text(
-                            "SELECT rolsuper,rolbypassrls,rolcanlogin "
-                            "FROM pg_roles WHERE rolname=:role"
-                        ), {"role": name}).one()
-                        _verify_effective_privileges(conn, name, reader=name == names[0], plan=plan)
-                        if flags != (False, False, True):
-                            raise RuntimeError("ROLES_RELEASE_ROLE_FLAGS_WRONG")
                 release["check_window"](record, approved)
                 if time.monotonic() - start > 45:
                     raise RuntimeError("ROLES_RELEASE_TOTAL_DURATION_EXCEEDED")

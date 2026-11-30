@@ -6,6 +6,8 @@ instances and current DB connections; its caller must preserve that exclusion
 until graceful termination and recheck before any schema work.
 """
 
+from contextvars import ContextVar
+from functools import wraps
 from datetime import UTC, datetime
 from hashlib import sha256
 from ipaddress import ip_address
@@ -14,6 +16,31 @@ import re
 import subprocess
 import runpy
 from pathlib import Path
+
+_RECORDER = ContextVar("custody_failure_recorder", default=None)
+
+
+def _with_receipt(function):
+    @wraps(function)
+    def wrapped(*args, recorder=None, **kwargs):
+        recorder = recorder if recorder is not None else _RECORDER.get()
+        token = _RECORDER.set(recorder)
+        try:
+            return function(*args, **kwargs)
+        except BaseException as exc:
+            if recorder is not None:
+                recorder.record(exc)
+            raise
+        finally:
+            _RECORDER.reset(token)
+    return wrapped
+
+
+def _observe(**kwargs):
+    recorder = _RECORDER.get()
+    if recorder is not None:
+        recorder.observe(**kwargs)
+
 
 STOP = runpy.run_path(str(Path(__file__).with_name("existing_worker_stop.py")))
 
@@ -71,17 +98,21 @@ def canonical(value):
 def run(args, *, input=None):
     completed = subprocess.run(args, input=input, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, timeout=12, check=False)
+    _observe(returncode=completed.returncode)
     require(completed.returncode == 0 and len(completed.stdout) <= 1024 * 1024,
             "READ_FAILED")
     return completed.stdout
 
 
+@_with_receipt
 def inspect(ids):
     require(ids and all(isinstance(value, str) and HEX.fullmatch(value) for value in ids)
             and len(set(ids)) == len(ids), "PINNED_IDS_REQUIRED")
     result = json.loads(run(["docker", "container", "inspect", *ids]))
     require(isinstance(result, list) and sorted(row["Id"] for row in result) == sorted(ids),
             "INSTANCE_CHANGED")
+    if len(result) > 1:
+        _observe(rows=result)
     return result
 
 
@@ -135,6 +166,7 @@ def evaluate(snapshot, addresses):
             "active_claims": sum(snapshot["claims"].values())}
 
 
+@_with_receipt
 def probe(spec, inspections):
     """Fail closed unless pinned frozen writers have no unresolved custody.
 
@@ -161,8 +193,10 @@ def probe(spec, inspections):
     require(len(addresses) == sum(len(row["addresses"]) for row in identities), "SHARED_NETWORK_IDENTITY")
     db_before, = inspect([spec["database_container_id"]])
     require(db_before["State"].get("Running") is True and not db_before["State"].get("Paused"), "DATABASE_UNAVAILABLE")
+    _observe(observation_index=1)
     snapshot = database_snapshot(spec["database_container_id"])
     counts = evaluate(snapshot, addresses)
+    _observe(counts=counts, observation_basis="DATABASE_SNAPSHOT", observation_index=1)
     require(counts["unknown_clients"] == 0, "UNKNOWN_DATABASE_CLIENT")
     require(counts["busy_clients"] == 0 and counts["background_writers"] == 0, "DATABASE_NOT_QUIESCENT")
     require(counts["active_claims"] == 0, "UNRESOLVED_DURABLE_CLAIM")
@@ -174,8 +208,10 @@ def probe(spec, inspections):
             and db_after["State"].get("Running") is True and not db_after["State"].get("Paused"), "DATABASE_CHANGED")
     # A second fresh READ COMMITTED snapshot catches connections/claims appearing
     # during the checks. Keep only counters in the returned private receipt.
+    _observe(observation_index=2)
     final = database_snapshot(spec["database_container_id"])
     final_counts = evaluate(final, addresses)
+    _observe(counts=final_counts, observation_basis="DATABASE_SNAPSHOT", observation_index=2)
     require(final["revision"] == snapshot["revision"] and all(final_counts[key] == 0 for key in
             ("unknown_clients", "busy_clients", "background_writers", "active_claims")), "CUSTODY_CHANGED")
     return {"version": 1, "safe": True, "package_sha256": spec["package_sha256"],
@@ -186,6 +222,7 @@ def probe(spec, inspections):
             "scope": "FROZEN_INSTANCES_CURRENT_CONNECTIONS_ONLY"}
 
 
+@_with_receipt
 def probe_stopped(spec, inspections):
     """Recheck after graceful TERM, before mounting overlays or opening schema work.
 
@@ -217,14 +254,18 @@ def probe_stopped(spec, inspections):
     original = stopped(inspections)
     before = stopped(inspect(sorted(expected)))
     require(original == before, "INSTANCE_CHANGED")
+    _observe(observation_index=1)
     snapshot = database_snapshot(spec["database_container_id"])
     counts = evaluate(snapshot, set())
+    _observe(counts=counts, observation_basis="DATABASE_SNAPSHOT", observation_index=1)
     require(counts["clients"] == 0 and counts["background_writers"] == 0
             and counts["active_claims"] == 0, "CUSTODY_NOT_RELEASED")
     after = stopped(inspect(sorted(expected)))
     require(after == before, "STOP_CHANGED")
+    _observe(observation_index=2)
     final = database_snapshot(spec["database_container_id"])
     final_counts = evaluate(final, set())
+    _observe(counts=final_counts, observation_basis="DATABASE_SNAPSHOT", observation_index=2)
     require(final["revision"] == snapshot["revision"] and final_counts["clients"] == 0
             and final_counts["background_writers"] == 0 and final_counts["active_claims"] == 0,
             "CUSTODY_CHANGED")
@@ -235,6 +276,7 @@ def probe_stopped(spec, inspections):
             "scope": "STOPPED_INSTANCES_NO_DATABASE_CLIENTS"}
 
 
+@_with_receipt
 def probe_worker_stopped(spec, frozen, inspections):
     """The INT worker must release custody while every other writer stays frozen.
 
@@ -246,6 +288,7 @@ def probe_worker_stopped(spec, frozen, inspections):
     expected = {row["Id"]: frozen_identity(row) for row in frozen}
     require(len(expected) == len(COMPONENTS) and worker_id in expected, "COMPONENTS_INCOMPLETE")
     def verify(rows):
+        _observe(rows=rows)
         require(sorted(row["Id"] for row in rows) == sorted(expected), "INSTANCE_CHANGED")
         for row in rows:
             if row["Id"] == worker_id:
@@ -255,10 +298,12 @@ def probe_worker_stopped(spec, frozen, inspections):
     verify(inspections)
     addresses = {a for key, row in expected.items() if key != worker_id for a in row["addresses"]}
     revision = None
-    for _ in range(2):
+    for observation_index in (1, 2):
         verify(inspect(sorted(expected)))
+        _observe(observation_index=observation_index)
         snapshot = database_snapshot(spec["database_container_id"])
         counts = evaluate(snapshot, addresses)
+        _observe(counts=counts, observation_basis="DATABASE_SNAPSHOT", observation_index=observation_index)
         require(all(counts[key] == 0 for key in ("unknown_clients", "busy_clients", "background_writers", "active_claims")),
                 "WORKER_TRANSITION_CUSTODY_CHANGED")
         require(revision in (None, snapshot["revision"]), "SCHEMA_CHANGED")
