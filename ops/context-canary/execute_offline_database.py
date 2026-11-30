@@ -451,6 +451,7 @@ def _execute(directory, *, control, target, evidence, approvals, phases,
         journal["phase_approval_mode"] = "BOUND_GITHUB_V2_CI_REHEARSAL"
         journal["plan_sha256"] = plan_sha256
         journal["phase_approvals"] = {}
+        journal["publication_events"] = {}
     used_ids = {r["comment_id"] for r in fixtures.values()}
 
     persisted = None
@@ -526,10 +527,43 @@ def _execute(directory, *, control, target, evidence, approvals, phases,
         journal["active_v2_context"] = context
         journal["active_v2_reference"] = ref
         save()  # Durable evidence precedes any GitHub request or phase mutation.
+        artifact = (plan["runner_sha256"] if phase != "authority_apply" else
+                    "ghcr.io/escossio/attention-router@sha256:" + plan["oci_manifest_sha256"])
+        phase_evidence = {"operation": phase, "approval_ref": ref, "artifact": artifact}
+
+        def publication_preflight():
+            verify_held()
+            verify_v2_inputs()
+            require(journal["active_v2_context"] == context
+                    and journal["active_v2_reference"] == ref
+                    and phase_custody() == observation, "V2_PUBLICATION_EVIDENCE_CHANGED")
+            return dict(phase_evidence)
+
+        def publication_journal(event):
+            require(isinstance(event, dict) and event.get("operation") == phase
+                    and event.get("state") in {"TECHNICAL_POST_STARTED", "TECHNICAL_POSTED",
+                                               "OPERATION_POST_STARTED", "OPERATION_POSTED", "VERIFIED"}
+                    and set(event) <= {"operation", "state", "comment_id"},
+                    "V2_PUBLICATION_EVENT_INVALID")
+            rows = journal["publication_events"].setdefault(phase, [])
+            order = ("TECHNICAL_POST_STARTED", "TECHNICAL_POSTED",
+                     "OPERATION_POST_STARTED", "OPERATION_POSTED", "VERIFIED")
+            require(len(rows) < len(order) and event["state"] == order[len(rows)]
+                    and ("comment_id" in event) == (event["state"] in
+                    {"TECHNICAL_POSTED", "OPERATION_POSTED", "VERIFIED"}),
+                    "V2_PUBLICATION_ORDER_INVALID")
+            if "comment_id" in event:
+                require(type(event["comment_id"]) is int and event["comment_id"] > 0,
+                        "V2_PUBLICATION_COMMENT_INVALID")
+            rows.append(dict(event))
+            save()
+
         # The reference is unknowable before the database is actually closed.
         # A separate owner-authorized publisher may supply an ID now; only the
         # canonical GitHub verifier can turn that ID into an accepted record.
-        comment_id = v2["approval_source"](phase, json.loads(canonical(context)), ref)
+        comment_id = v2["approval_source"](
+            phase, json.loads(canonical(context)), ref, publication_journal,
+            publication_preflight)
         require(type(comment_id) is int and comment_id > 0, "V2_COMMENT_REQUIRED")
         record = v2_gate["verify_operation_record"](
             gate, plan, phase, comment_id, root=Path(v2["root"]),
@@ -666,8 +700,10 @@ def _execute(directory, *, control, target, evidence, approvals, phases,
                 journal["completed"][-1]["phase_observation"] = journal.pop("active_phase_observation")
                 journal["completed"][-1]["completed_at"] = completed_at.isoformat()
             if v2 is not None:
+                context = journal.pop("active_v2_context")
+                journal["completed"][-1]["phase_context"] = context
                 journal["completed"][-1]["phase_context_sha256"] = sha256(
-                    canonical(journal.pop("active_v2_context"))).hexdigest()
+                    canonical(context)).hexdigest()
                 journal.pop("active_v2_reference")
             journal["status"] = "IN_PROGRESS"
             save()

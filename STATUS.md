@@ -736,3 +736,32 @@ GitHub por fase antes da transação, com reconferência antes da reabertura.
 PostgreSQL nativo e retomada da API não foram exercitados. Sem commit/push,
 publicação V2 ou operação produtiva. Lote A NO_GO/RC-001; Lote C bloqueado.
 Evidência e limites: docs/operations/offline-lot-b-pass8-20261130.md.
+
+## Lote B offline #428 · 2026-11-30 · certificação distribuída do SHA candidato
+
+Branch fix/maintenance-transition-evidence publicada em
+`1d469ef8328976ead77d36f9921ce5ca02a4e0e9`; main preservada em
+`fe3d7ea9aaf2f68581745e31d9cca5d82afc216f`. Auditoria pré-publicação
+dos 41 arquivos PASS, sem segredos/dados privados detectados; nenhum workflow
+de deploy acionado pelo push. PostgreSQL CI03 843/843 PASS, Python CI01
+4195 PASS/64 SKIP, Docker CI02 PASS e Transporte CI03 PASS. Os três workers
+terminaram READY com locks livres. Resultado PostgreSQL marcado degraded por
+espera inicial de capacidade, seguida de execução completa PASS. Sem prova
+V2 real, ciclo nativo do Lote A, API OFF/ON/reversão ou recuperação no app.
+Lote A NO_GO/RC-001, Lote B operacional PARCIAL, Lote C bloqueado. Este
+registro é local pós-commit e não integra o SHA certificado. Evidência:
+docs/operations/offline-lot-b-certification-20261130.md.
+
+## Lote B offline #428 · integração local posterior ao SHA certificado
+
+O SHA `1d469ef8328976ead77d36f9921ce5ca02a4e0e9` e seus quatro recibos
+distribuídos permanecem preservados. Diff local sem commit/push: ponte entre
+publicador V2, coordenador e executor descartável CI03, com pré-voo de
+integração à main, autorização específica, journal durável da publicação e
+referências por tentativa/fase. 110 testes curtos PASS, Ruff, compilação e
+diff-check PASS. CI01/CI02/CI03 responderam; nenhum job pesado foi repetido
+no SHA antigo porque não exercitaria o diff local. Sem V2 real, integração
+PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
+Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
+autorização produtiva foi inferida. Evidência e sequência:
+docs/operations/offline-lot-b-post-cert-integration-20261130.md.

@@ -495,6 +495,50 @@ def execute_offline_database_fixture(directory, *, runtime_directory, control, t
             "next_operation": "runtime_apply", "next_operation_authorized": False}
 
 
+def execute_offline_database_v2_rehearsal(directory, *, runtime_directory, control,
+                                         target, archive, authorization_path,
+                                         publish=False):
+    """Compose real V2 publication with the CI03-only disposable DB executor.
+
+    No production CLI uses this entrypoint. A dry run must stop before closing
+    admission because an unpublished approval cannot be consumed afterward.
+    """
+    import socket
+    from attention_router.config import settings
+
+    require(socket.gethostname().split(".")[0] == "ci03" and settings.app_env == "test",
+            "OFFLINE_V2_REHEARSAL_CI_ONLY")
+    require(publish is True, "OFFLINE_V2_PUBLICATION_AUTHORIZATION_REQUIRED")
+    directory, runtime_directory = Path(directory), Path(runtime_directory)
+    records = runpy.run_path(str(OPS / "existing_operation_records.py"))
+    offline_plan, _, _, _, _ = records["offline_database_preflight"](
+        directory, authorization_path, archive, runtime_directory)
+    baseline = RUNTIME["review_offline_stopped_baseline"](
+        runtime_directory, database_directory=directory,
+        evidence_sha256=offline_plan["evidence_sha256"])
+    require(baseline["status"] == "STOPPED_BASELINE_REVIEW_ONLY"
+            and baseline["database_sha256"] == offline_plan["database_sha256"]
+            and baseline["runtime_authorized"] is False,
+            "OFFLINE_V2_API_CUSTODY_CHANGED")
+
+    def approval_source(operation, context, approval_ref, journal, preflight):
+        result = records["offline_database_phase"](
+            directory=directory, runtime_directory=runtime_directory,
+            authorization_path=authorization_path, archive=archive,
+            operation=operation, context=context, approval_ref=approval_ref,
+            journal=journal, preflight=preflight, publish=True)
+        require(result["status"] == "VERIFIED", "OFFLINE_V2_PUBLICATION_UNCONFIRMED")
+        return result["comment_id"]
+
+    executor = runpy.run_path(str(OPS / "execute_offline_database.py"))
+    result = executor["execute_canonical_v2_rehearsal"](
+        directory, control=control, target=target, runtime_directory=runtime_directory,
+        archive=archive, approval_source=approval_source)
+    require(result["status"] == "REOPENED", "OFFLINE_V2_DATABASE_NOT_REOPENED")
+    return {**result, "next_operation": "runtime_apply",
+            "next_operation_authorized": False, "production_authorization": False}
+
+
 def plan(directory):
     manifest, _ = load(directory)
     hash_value = digest(directory / "manifest.json")

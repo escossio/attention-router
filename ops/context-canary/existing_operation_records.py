@@ -178,6 +178,61 @@ def materialize(*, root, plan, plan_sha256, authorization, phase, archive=None,
     return {"status": "VERIFIED", "comment_id": operation["id"], "technical_comment_id": technical["id"]}
 
 
+def offline_database_preflight(directory, authorization_path, archive, runtime_directory):
+    """Reject an unmerged or unauthorized offline attempt before DB closure."""
+    offline = runpy.run_path(str(ROOT / "ops/context-canary/offline_v2_preflight.py"))
+    helpers = offline["HELPERS"]
+    directory = helpers["sealed"](directory, directory=True)
+    plan_raw = helpers["private_bytes"](directory / "offline-plan.json")
+    offline_plan = json.loads(plan_raw, object_pairs_hook=helpers["unique_pairs"])
+    offline["validate_plan"](offline_plan)
+    plan_sha256 = sha256(plan_raw).hexdigest()
+    require(offline_plan["version"] == 2, "OFFLINE_BOUND_PLAN_REQUIRED")
+    authorization = json.loads(helpers["private_bytes"](authorization_path),
+                               object_pairs_hook=helpers["unique_pairs"])
+    operations = list(offline["PHASES"])
+    validate_authorization(authorization, plan_sha256=plan_sha256,
+                           operations=operations, now=datetime.now(UTC))
+    gate = offline["load_gate"](ROOT)
+    gate["verify_checkout"](ROOT, offline_plan["sha"], offline_plan["tree"])
+    require(offline["runner_digest"](ROOT) == offline_plan["runner_sha256"]
+            and offline["archive_digest"](archive) == offline_plan["oci_archive_sha256"],
+            "OFFLINE_ARTIFACT_CHANGED")
+    offline["verify_bound_inputs"](directory, runtime_directory, offline_plan)
+    pr = gate["github"](f"pulls/{offline_plan['pr']}")
+    require(pr.get("merged") is True and pr.get("merge_commit_sha") == offline_plan["sha"]
+            and pr.get("head", {}).get("sha") is not None,
+            "OFFLINE_MAIN_INTEGRATION_REQUIRED")
+    publication_plan = {"pr": offline_plan["pr"], "head": pr["head"]["sha"],
+                        "tree": offline_plan["tree"], "operations": operations}
+    return offline_plan, plan_sha256, authorization, publication_plan, gate
+
+
+def offline_database_phase(*, directory, runtime_directory, authorization_path, archive,
+                           operation, context, approval_ref, journal, preflight, publish=False):
+    """Bridge a closed CI03 phase to the unchanged V2 publisher.
+
+    Publication is an explicit call with a separate, bounded owner record.
+    This function does not infer permission from the offline plan, a fixture,
+    a dry run, or an already published comment ID.
+    """
+    offline_plan, plan_sha256, authorization, publication_plan, gate = (
+        offline_database_preflight(directory, authorization_path, archive, runtime_directory))
+    offline = runpy.run_path(str(ROOT / "ops/context-canary/offline_v2_preflight.py"))
+    require(operation in offline["PHASES"]
+            and context["attempt_id"] == offline_plan["attempt_id"]
+            and offline["database_phase_reference"](
+                offline_plan, plan_sha256, operation, context) == approval_ref,
+            "OFFLINE_PHASE_BINDING_INVALID")
+    artifact = (offline_plan["runner_sha256"] if operation != "authority_apply" else
+                gate["IMAGE"] + "@sha256:" + offline_plan["oci_manifest_sha256"])
+    phase = {"operation": operation, "approval_ref": approval_ref, "artifact": artifact}
+    require(preflight() == phase, "OFFLINE_LIVE_PHASE_CHANGED")
+    return materialize(root=ROOT, plan=publication_plan, plan_sha256=plan_sha256,
+        authorization=authorization, phase=phase, archive=Path(archive),
+        publish=publish, journal=journal, preflight=preflight)
+
+
 def run(directory, authorization_path, operation, *, publish=False):
     coordinator = runpy.run_path(str(ROOT / "ops/context-canary/existing_intervention.py"))
     runtime = coordinator["RUNTIME"]

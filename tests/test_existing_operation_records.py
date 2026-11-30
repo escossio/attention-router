@@ -96,3 +96,32 @@ def test_publication_timeout_leaves_started_journal_without_retry(publication):
     with pytest.raises(TimeoutError):
         invoke(publish=True, publish_comment=uncertain)
     assert posts == [] and journal == [{"state": "TECHNICAL_POST_STARTED", "operation": "schema_apply"}]
+
+
+def test_offline_phase_bridge_requires_attempt_and_live_reference(monkeypatch, tmp_path):
+    """A fixture checks the bridge only; it creates no operational authority."""
+    plan = {"attempt_id": "a" * 32, "runner_sha256": "b" * 64,
+            "oci_manifest_sha256": "c" * 64}
+    source = {"PHASES": ("schema_apply", "roles_apply", "authority_apply"),
+              "database_phase_reference": lambda *args: "d" * 64}
+    monkeypatch.setitem(module["offline_database_phase"].__globals__,
+                        "offline_database_preflight",
+                        lambda *args: (plan, "e" * 64, {}, {"operations": ["schema_apply"]},
+                                       {"IMAGE": "ghcr.io/example/image"}))
+    monkeypatch.setattr(module["runpy"], "run_path", lambda *args: source)
+    calls = []
+    monkeypatch.setitem(module["offline_database_phase"].__globals__,
+                        "materialize", lambda **kwargs: calls.append(kwargs) or {"status": "DRY_RUN_NO_PUBLICATION"})
+    args = {"directory": tmp_path, "runtime_directory": tmp_path,
+            "authorization_path": tmp_path, "archive": tmp_path,
+            "operation": "schema_apply", "context": {"attempt_id": "a" * 32},
+            "approval_ref": "d" * 64, "journal": lambda event: None,
+            "preflight": lambda: {"operation": "schema_apply", "approval_ref": "d" * 64,
+                                  "artifact": "b" * 64}}
+    assert module["offline_database_phase"](**args)["status"] == "DRY_RUN_NO_PUBLICATION"
+    assert calls[0]["publish"] is False
+    with pytest.raises(ValueError, match="OFFLINE_PHASE_BINDING_INVALID"):
+        module["offline_database_phase"](**{**args, "context": {"attempt_id": "f" * 32}})
+    with pytest.raises(ValueError, match="OFFLINE_LIVE_PHASE_CHANGED"):
+        module["offline_database_phase"](**{**args, "preflight": lambda: {}})
+    assert len(calls) == 1
