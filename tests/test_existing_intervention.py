@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 import importlib.util
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +22,9 @@ def harness(tmp_path, monkeypatch):
     (directory / "approvals").mkdir(mode=0o700)
     maintenance = tmp_path / "maintenance"
     maintenance.mkdir(mode=0o700)
-    manifest = {"python": "/usr/bin/python3", "maintenance": {"directory": str(maintenance)},
+    ops.write(maintenance / "package.json", {"synthetic": True})
+    manifest = {"python": "/usr/bin/python3", "maintenance": {"directory": str(maintenance),
+                "sha256": ops.digest(maintenance / "package.json")},
                 "runtime": {"directory": str(tmp_path / "runtime")}}
     ops.write(directory / "manifest.json", {"synthetic": True})
     manifest_hash = ops.digest(directory / "manifest.json")
@@ -32,6 +36,13 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(ops, "load", lambda _: (manifest, {}))
     monkeypatch.setattr(ops, "prove", lambda *a: None)
     monkeypatch.setattr(ops, "verify_ref", lambda *a: None)
+    # This harness replaces the operational child entirely. The real private
+    # root-owned receipt transport is exercised separately below and in CI.
+    def context(folder, **values):
+        path = folder / "failure-context.json"
+        ops.write(path, {"version": 1, **values})
+        return path
+    monkeypatch.setitem(ops.FAILURES, "create_context", context)
     def phase_input(directory, phase, manifest_hash, **kwargs):
         path = directory / "approvals" / (phase + ".json")
         ops.write(path, {"synthetic": phase})
@@ -252,3 +263,189 @@ def test_plan_binds_packages_code_and_protected_environment_without_execution(tm
     ops.write(runtime / "package.json", {"changed": True})
     with pytest.raises(ValueError, match="PACKAGE_CHANGED"):
         ops.plan(directory)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="Operational receipts are root-owned")
+@pytest.mark.parametrize("pretend_success", [False, True])
+def test_origin_refusal_reaches_uncertain_journal_without_leaking_or_retrying(harness, monkeypatch, pretend_success):
+    directory, manifest_hash, seen = harness
+    manifest, _ = ops.load(directory)
+    maintenance = Path(manifest["maintenance"]["directory"])
+    calls = []
+    def refused(args, env):
+        calls.append(args[0])
+        monkeypatch.setenv("ANDY_OPERATION_FAILURE_CONTEXT", env["ANDY_OPERATION_FAILURE_CONTEXT"])
+        recorder = ops.FAILURES["Recorder"].from_context(maintenance, phase="maintenance_apply",
+            package_sha256=manifest["maintenance"]["sha256"], comment_id=1)
+        recorder.enter("intermediate_custody", "worker")
+        recorder.observe(counts={"unknown_clients": 1}, observed_state="FROZEN")
+        recorder.record(ValueError("WRITER_CUSTODY_UNKNOWN_DATABASE_CLIENT"))
+        if pretend_success:
+            return {"status": "APPLIED"}
+        raise ops.ChildRefused(1)
+    monkeypatch.setattr(ops, "command", refused)
+    with pytest.raises(ValueError):
+        ops.execute(directory, "apply", manifest_hash, failure_attempt_id="b" * 32)
+    state = ops.read(directory / "state.json")
+    row, = state["apply"]
+    assert row["status"] == "UNCERTAIN" and row["receipt"] == {}
+    assert row["failure_code"] == "WRITER_CUSTODY_UNKNOWN_DATABASE_CLIENT"
+    assert row["failure_status"] == "ORIGIN_RECEIPT_VERIFIED"
+    assert row["failure_substep"] == "intermediate_custody"
+    assert row["failure_ref"]["sha256"] == ops.digest(maintenance / "failure-receipt.json")
+    if pretend_success:
+        assert row["local_failure_code"] == "INTERVENTION_CHILD_FAILURE_RECEIPT_WITH_SUCCESS"
+    before = (directory / "state.json").read_bytes()
+    with pytest.raises(ValueError, match="UNCERTAIN_PHASE"):
+        ops.execute(directory, "apply", manifest_hash)
+    assert (directory / "state.json").read_bytes() == before
+    assert calls == ["maintenance_apply"] and not seen
+
+
+@pytest.mark.parametrize("returncode", [1, 73])
+def test_missing_origin_receipt_records_unavailability_not_arbitrary_child_diagnostics(harness, monkeypatch, returncode):
+    directory, manifest_hash, _ = harness
+    monkeypatch.setattr(ops, "command", lambda *a: (_ for _ in ()).throw(ops.ChildRefused(returncode)))
+    with pytest.raises(ops.ChildRefused):
+        ops.execute(directory, "apply", manifest_hash)
+    row, = ops.read(directory / "state.json")["apply"]
+    assert row["status"] == "UNCERTAIN" and row["failure_status"] == "DIAGNOSTIC_UNAVAILABLE"
+    assert row["failure_code"] == ("ORIGIN_PERSISTENCE_REFUSED" if returncode == 73 else "ORIGIN_RECEIPT_UNAVAILABLE")
+    assert "failure_ref" not in row and row["child_returncode"] == returncode
+
+
+@pytest.mark.parametrize("stage", ["context", "started", "uncertain"])
+def test_failure_persistence_refuses_without_new_child_or_false_success(harness, monkeypatch, stage):
+    directory, manifest_hash, _ = harness
+    calls = []
+    actual_write = ops.write
+    def write(path, value):
+        if Path(path).name == "state.json" and value["apply"][-1]["status"] == stage.upper():
+            raise OSError("synthetic private storage details must not escape")
+        actual_write(path, value)
+    monkeypatch.setattr(ops, "write", write)
+    def child(*args):
+        calls.append("child")
+        raise ops.ChildRefused(1)
+    monkeypatch.setattr(ops, "command", child)
+    if stage == "context":
+        monkeypatch.setitem(ops.FAILURES, "create_context", lambda *a, **k: (_ for _ in ()).throw(OSError("synthetic storage")))
+    expected = OSError if stage == "context" else ops.FailurePersistenceRefused
+    with pytest.raises(expected):
+        ops.execute(directory, "apply", manifest_hash)
+    assert calls == (["child"] if stage == "uncertain" else [])
+    if stage == "context":
+        row, = ops.read(directory / "state.json")["apply"]
+        assert row["status"] == "UNCERTAIN" and row["failure_code"] == "CONTEXT_PERSISTENCE_REFUSED"
+    elif stage == "started":
+        assert not (directory / "state.json").exists()
+    else:
+        assert ops.read(directory / "state.json")["apply"][-1]["status"] == "STARTED"
+
+
+def test_local_parent_guard_is_recorded_separately_from_unavailable_origin(harness, monkeypatch):
+    directory, manifest_hash, _ = harness
+    monkeypatch.setattr(ops, "command", lambda *a: {"status": "UNEXPECTED"})
+    with pytest.raises(ValueError, match="PHASE_POSTCONDITION_INVALID"):
+        ops.execute(directory, "apply", manifest_hash)
+    row, = ops.read(directory / "state.json")["apply"]
+    assert row["status"] == "UNCERTAIN" and row["failure_status"] == "DIAGNOSTIC_UNAVAILABLE"
+    assert row["local_failure_code"] == "INTERVENTION_PHASE_POSTCONDITION_INVALID"
+    assert row["local_failure_substep"] == "PHASE_RESULT_VALIDATION"
+
+
+def test_failed_child_never_parses_or_exposes_output(monkeypatch):
+    monkeypatch.setattr(ops.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=73, stdout=b'{"status":"APPLIED","secret":"synthetic-private"}', stderr=b'synthetic-private'))
+    with pytest.raises(ops.ChildRefused) as error:
+        ops.command(["synthetic"], {})
+    assert str(error.value) == "INTERVENTION_CHILD_REFUSED" and error.value.returncode == 73
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="Operational receipts are root-owned")
+def test_origin_body_tampering_is_refused_against_durable_reference(harness, monkeypatch):
+    directory, manifest_hash, _ = harness
+    manifest, _ = ops.load(directory)
+    maintenance = Path(manifest["maintenance"]["directory"])
+    def refused(args, env):
+        monkeypatch.setenv("ANDY_OPERATION_FAILURE_CONTEXT", env["ANDY_OPERATION_FAILURE_CONTEXT"])
+        recorder = ops.FAILURES["Recorder"].from_context(maintenance, phase="maintenance_apply",
+            package_sha256=manifest["maintenance"]["sha256"], comment_id=1)
+        recorder.enter("intermediate_custody", "worker")
+        recorder.observe(counts={"unknown_clients": 1})
+        recorder.record(ValueError("WRITER_CUSTODY_UNKNOWN_DATABASE_CLIENT"))
+        # The altered value is still in the schema/allowlist. Only the origin's
+        # separately persisted digest can detect this modification.
+        value = ops.read(maintenance / "failure-receipt.json")
+        value["observations"]["counts"]["unknown_clients"] = 2
+        ops.write(maintenance / "failure-receipt.json", value)
+        raise ops.ChildRefused(1)
+    monkeypatch.setattr(ops, "command", refused)
+    with pytest.raises(ops.ChildRefused):
+        ops.execute(directory, "apply", manifest_hash)
+    row, = ops.read(directory / "state.json")["apply"]
+    assert row["status"] == "UNCERTAIN" and row["failure_status"] == "DIAGNOSTIC_UNAVAILABLE"
+    assert row["failure_code"] == "ORIGIN_RECEIPT_VERIFICATION_REFUSED" and "failure_ref" not in row
+
+
+def test_arbitrary_parent_exception_is_not_serialized(harness, monkeypatch):
+    directory, manifest_hash, _ = harness
+    monkeypatch.setattr(ops, "command", lambda *a: (_ for _ in ()).throw(ValueError("synthetic-private-do-not-log")))
+    with pytest.raises(ValueError):
+        ops.execute(directory, "apply", manifest_hash)
+    state = ops.read(directory / "state.json")
+    assert "synthetic-private-do-not-log" not in json.dumps(state)
+    assert "local_failure_code" not in state["apply"][-1]
+
+
+
+def test_offline_fixture_coordinator_refuses_agt_before_executor(tmp_path, monkeypatch):
+    import socket
+    monkeypatch.setattr(socket, "gethostname", lambda: "agt01")
+    with pytest.raises(ValueError, match="OFFLINE_FIXTURE_REQUIRED"):
+        ops.execute_offline_database_fixture(tmp_path, runtime_directory=tmp_path,
+                                             control=None, target=None, approvals=None)
+
+
+@pytest.mark.parametrize("boundary,drift", [("SYNTHETIC_UNVERIFIED", False),
+    ("BACKUP_BOUNDARY_VERIFIED", False), ("BACKUP_BOUNDARY_VERIFIED", True)])
+def test_offline_fixture_coordinator_sequences_only_database_and_review(tmp_path, monkeypatch, boundary, drift):
+    import socket
+    monkeypatch.setattr(socket, "gethostname", lambda: "ci03")
+    events = []
+    runtime = tmp_path / "runtime"
+    def execute(directory, **kwargs):
+        events.append("database")
+        assert kwargs["runtime_directory"] == runtime
+        assert kwargs["evidence"] == tmp_path / "evidence.json"
+        return {"status": "REOPENED", "journal_sha256": "a" * 64}
+    monkeypatch.setattr(ops, "runpy", SimpleNamespace(
+        run_path=lambda _: {"execute_canonical_fixture": execute}))
+    def handoff(directory, **kwargs):
+        events.append("handoff")
+        assert kwargs["journal_sha256"] == "a" * 64
+        return {"status": "OFFLINE_FIXTURE_PACKAGE_REVIEW_ONLY", "runtime_authority_bound": True,
+                "runtime_authorized": False, "production_authorization": False,
+                "boundary_status": boundary, "evidence_sha256": "b" * 64,
+                "reopened_database_sha256": "c" * 64, "stopped_inventory_sha256": "d" * 64}
+    def baseline(directory, **kwargs):
+        events.append("baseline")
+        assert kwargs["evidence_sha256"] == "b" * 64
+        return {"status": "STOPPED_BASELINE_REVIEW_ONLY",
+                "database_sha256": ("e" if drift else "c") * 64,
+                "stopped_inventory_sha256": "d" * 64, "runtime_authorized": False,
+                "production_authorization": False}
+    monkeypatch.setitem(ops.RUNTIME, "review_offline_fixture_handoff", handoff)
+    monkeypatch.setitem(ops.RUNTIME, "review_offline_stopped_baseline", baseline)
+    def run():
+        return ops.execute_offline_database_fixture(tmp_path, runtime_directory=runtime,
+                                                    control=None, target=None, approvals=None)
+    if drift:
+        with pytest.raises(ValueError, match="BASELINE_HANDOFF_MISMATCH"):
+            run()
+    else:
+        result = run()
+        assert result["next_operation"] == "runtime_apply"
+        assert result["next_operation_authorized"] is False
+    assert events == (["database", "handoff", "baseline"] if boundary == "BACKUP_BOUNDARY_VERIFIED"
+                      else ["database", "handoff"])

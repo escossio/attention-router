@@ -34,6 +34,25 @@ def command(args, *, data=None, env=None):
     return result.stdout
 
 
+# The official image starts a temporary Unix-socket-only server for initdb.
+# Wait for the final postgres PID 1 and an authenticated query against the
+# actual control database. Both checks remain inside the isolated container.
+FINAL_SERVER_READY = """for n in $(seq 1 60); do
+    if [ "$(cat /proc/1/comm)" = postgres ] &&
+        PGCONNECT_TIMEOUT=2 PGOPTIONS='-c statement_timeout=2000' PGPASSWORD="$POSTGRES_PASSWORD" \\
+        psql -X -w -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \\
+        -Atqc 'SELECT 1' >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 1
+done
+exit 1"""
+
+
+def wait_for_final_server(identifier):
+    command(["docker", "exec", identifier, "sh", "-c", FINAL_SERVER_READY])
+
+
 def restore(directory):
     require(socket.gethostname().split(".")[0] in {"ci01", "ci02", "ci03"}
             and not Path("/usr/local/bin/andy-ci-distributed").exists())
@@ -62,9 +81,9 @@ def restore(directory):
                 "--name", name, "--label", "andy.existing-backup=" + token, "--cpus", "2",
                 "--memory", "6g", "--memory-swap", "6g", "-e", "POSTGRES_USER", "-e", "POSTGRES_PASSWORD",
                 "-e", "POSTGRES_DB", PG_IMAGE], env=env).decode().strip()
-            # Poll inside the fixture; no listener, production DSN or host port.
-            command(["docker", "exec", identifier, "sh", "-c",
-                'for n in $(seq 1 60); do pg_isready -U "$POSTGRES_USER" >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'])
+            # Poll inside the network-none fixture; no external listener,
+            # production DSN or host port.
+            wait_for_final_server(identifier)
             command(["docker", "exec", "-i", identifier, "psql", "-X", "-v", "ON_ERROR_STOP=1",
                      "-U", user, "-d", "andy_restore_control"], data=(directory / "roles.sql").read_bytes())
             # Stream the archive: never load a potentially large production dump in RAM.

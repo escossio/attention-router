@@ -364,3 +364,154 @@ def test_existing_api_oci_profile_is_explicit_and_keeps_private_default(tmp_path
 def test_maintenance_operations_reuse_schema_authority_contract():
     operations = runpy.run_path(str(ROOT / "ops/context-canary/verify_github_promotion.py"))["OPERATIONS"]
     assert operations["maintenance_apply"] == operations["maintenance_rollback"] == "G3"
+
+
+def test_static_package_check_never_inspects_runtime(package):
+    directory, _, operations, _, _ = package
+    operations.clear()
+    metadata, state = release.check_package(directory)
+    assert state["state"] == "PREPARED"
+    assert metadata["maintenance"] is None
+    assert operations == []
+    (directory / "off.json").write_text("{}")
+    with pytest.raises(ValueError, match="FILE_CHANGED"):
+        release.check_package(directory)
+    assert operations == []
+
+
+@pytest.mark.parametrize("kind", ["state", "binding", "authority"])
+def test_runtime_refuses_input_drift_between_v2_verification_and_hold(monkeypatch, package, kind):
+    directory, _, operations, _, binding = package
+    from attention_router.infrastructure import maintenance_gate
+
+    class Gate:
+        @contextmanager
+        def verify_maintenance_hold(self, value):
+            if kind == "state":
+                state = release.read(directory / "state.json")
+                state["attempts"].append({"operation": "runtime_apply", "comment_id": 999,
+                                          "status": "STARTED"})
+                save(directory / "state.json", state)
+            elif kind == "binding":
+                save(binding, {"gate_id": "e" * 32})
+            else:
+                save(directory / "authority-state.json", {"state": "PROVISIONED",
+                     "package_sha256": release.digest(directory / "package.json")})
+            yield lambda: None
+
+    monkeypatch.setattr(maintenance_gate, "configured_gate", lambda: Gate())
+    with pytest.raises(ValueError, match="TRANSITION_"):
+        release.execute("runtime_apply", directory=directory, root=ROOT, comment_id=1, binding=binding)
+    assert not any("up" in args or "graceful" in args for args in operations)
+    assert release.read(directory / "state.json")["state"] == "PREPARED"
+
+
+def test_static_package_refuses_gateway_inconsistent_with_stable_state(package):
+    directory, _, operations, _, _ = package
+    metadata, _ = release.check_package(directory)
+    Path(metadata["gateway"]["source"]).write_bytes((directory / "gateway-on.conf").read_bytes())
+    operations.clear()
+    with pytest.raises(ValueError, match="GATEWAY_STATE_MISMATCH"):
+        release.check_package(directory)
+    assert operations == []
+
+
+@pytest.mark.parametrize("drift", [None, "running", "configuration", "package_identity"])
+def test_offline_stopped_baseline_uses_original_stop_proof(package, tmp_path, monkeypatch, drift):
+    from datetime import UTC, datetime, timedelta
+
+    directory, container, operations, _, _ = package
+    database_dir = tmp_path / "offline"
+    database_dir.mkdir(mode=0o700)
+    backup = runpy.run_path(str(ROOT / "ops/context-canary/offline_backup_evidence.py"))
+    executor = runpy.run_path(str(ROOT / "ops/context-canary/execute_offline_database.py"))
+    now = datetime.now(UTC)
+    container["State"].update(Running=False, StartedAt=(now - timedelta(hours=1)).isoformat(),
+                              FinishedAt=now.isoformat(), ExitCode=0)
+    container["RestartCount"] = 0
+    db = live()
+    db["Id"] = "d" * 64
+    db["State"]["StartedAt"] = (now - timedelta(hours=1)).isoformat()
+    db["RestartCount"] = 0
+    inspected = {container["Id"]: container, db["Id"]: db}
+    calls = []
+    def inspect(ids):
+        calls.append(list(ids))
+        return [inspected[key] for key in ids]
+    monkeypatch.setitem(backup["CUSTODY"], "inspect", inspect)
+    metadata, _ = release.check_package(directory)
+    spec = {"package_sha256": "a" * 64, "database_container_id": db["Id"],
+            "components": [{"component": "api", "baseline_id": metadata["baseline_id"],
+                            "baseline_image": metadata["baseline_image"], "identity": metadata["identity"]}],
+            "stop_authority": {"comment_id": 1, "attempt_id": "b" * 32},
+            "stop_evidence": {"package_sha256": "a" * 64, "comment_id": 1, "attempt_id": "b" * 32,
+                              "signals": [{"identity": backup["STOP"]["identity"](container),
+                                           "signal": "TERM", "status": "SENT",
+                                           "sent_at": (now - timedelta(seconds=1)).isoformat()}]}}
+    if drift == "package_identity":
+        spec["components"][0]["identity"] = {**metadata["identity"], "service": "other"}
+    stopped = backup["stopped_inventory"](spec)
+    snapshot = {"database": {"system_id": "123", "database": "fixture", "oid": 42},
+                "revision": "0067_vector_lock_order", "admission_open": True,
+                "snapshot": "500:500:", "claims": dict.fromkeys(backup["CLAIMS"], 0),
+                "counts_sql": "SELECT 'fixture'", "counts": '{"fixture":1}'}
+    save(database_dir / "stop-spec.json", spec)
+    save(database_dir / "custody.json", {"version": 1, "stopped": stopped, "snapshot": snapshot})
+    for name in ("backup.dump", "roles.sql"):
+        path = database_dir / name
+        path.write_bytes(b"synthetic")
+        path.chmod(0o600)
+    hashes = {"backup_sha256": release.digest(database_dir / "backup.dump"),
+              "roles_sha256": release.digest(database_dir / "roles.sql")}
+    save(database_dir / "expected.json", {**hashes, "database": "fixture",
+        "revision": snapshot["revision"], "counts_sql": snapshot["counts_sql"], "counts": snapshot["counts"]})
+    save(database_dir / "restore-receipt.json", {**hashes, "status": "RESTORE_VERIFIED",
+        "revision": snapshot["revision"], "verified_at_utc": datetime.now(UTC).isoformat()})
+    facts, _ = backup["verify_artifacts"](database_dir, helpers=executor)
+    save(database_dir / "evidence.json", facts)
+    monkeypatch.setattr(release, "runpy", SimpleNamespace(run_path=lambda path:
+        backup if str(path).endswith("offline_backup_evidence.py") else executor))
+    if drift == "running":
+        container["State"]["Running"] = True
+    elif drift == "configuration":
+        container["Config"]["Cmd"] = ["changed"]
+    operations.clear()
+    def review():
+        return release.review_offline_stopped_baseline(directory, database_directory=database_dir,
+            evidence_sha256=release.digest(database_dir / "evidence.json"))
+    if drift is None:
+        result = review()
+        assert result["status"] == "STOPPED_BASELINE_REVIEW_ONLY"
+        assert result["stopped_inventory_sha256"] == stopped["stopped_sha256"]
+        assert result["live_admission_verified"] is False
+        assert result["production_authorization"] is False
+        assert result["runtime_authorized"] is False
+        assert [container["Id"]] in calls
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            review()
+    assert not operations
+    assert release.read(directory / "state.json")["state"] == "PREPARED"
+
+
+def test_named_volumes_must_match_exact_destinations_during_prepare_and_review():
+    model = config()
+    model["services"]["api"]["volumes"] = [
+        {"type": "volume", "source": "history", "target": "/history"},
+        {"type": "volume", "source": "state", "target": "/state"},
+    ]
+    model["volumes"] = {"history": {"name": "existing_history"},
+                        "state": {"name": "existing_state"}}
+    container = live(model)
+    container["Mounts"] = [
+        {"Type": "volume", "Name": "existing_history", "Destination": "/history", "RW": True},
+        {"Type": "volume", "Name": "existing_state", "Destination": "/state", "RW": True},
+    ]
+    sealed = release.single_service(model, "api", container)
+    release.verify_service(container, release.escape_interpolation(sealed), "api")
+    container["Mounts"][0]["Name"], container["Mounts"][1]["Name"] = (
+        container["Mounts"][1]["Name"], container["Mounts"][0]["Name"])
+    with pytest.raises(ValueError, match="VOLUME_MISMATCH"):
+        release.single_service(model, "api", container)
+    with pytest.raises(ValueError, match="LIVE_NAMED_VOLUME_CHANGED"):
+        release.verify_service(container, release.escape_interpolation(sealed), "api")

@@ -84,7 +84,19 @@ def stopped_identity(spec, row):
 
 
 def terminate(spec, inspections, *, command, inspect, transition_probe, persist,
-              monotonic, sleep, timeout=30):
+              monotonic, sleep, timeout=30, recorder=None):
+    try:
+        return _terminate(spec, inspections, command=command, inspect=inspect,
+            transition_probe=transition_probe, persist=persist, monotonic=monotonic,
+            sleep=sleep, timeout=timeout, recorder=recorder)
+    except BaseException as exc:
+        if recorder is not None:
+            recorder.record(exc)
+        raise
+
+
+def _terminate(spec, inspections, *, command, inspect, transition_probe, persist,
+               monotonic, sleep, timeout, recorder):
     """Worker first, all peers remain frozen until its custody recheck passes."""
     originals = {row["Id"]: row for row in inspections}
     for row in inspections:
@@ -100,8 +112,13 @@ def terminate(spec, inspections, *, command, inspect, transition_probe, persist,
     require(proof["signals"] == [], "SIGNAL_ATTEMPT_ALREADY_STARTED")
     order = sorted(originals, key=lambda value: (value != worker_id, value))
     for container in order:
+        if recorder is not None:
+            recorder.enter("legacy_stop" if container == worker_id else "peer_stop")
         # Reinspect ALL peers at each boundary, including already stopped ones.
-        for row in inspect(order):
+        observed = inspect(order)
+        if recorder is not None:
+            recorder.observe(rows=observed)
+        for row in observed:
             require(identity(row) == identity(originals[row["Id"]]), "INSTANCE_RESTARTED_OR_CHANGED")
             if any(x["identity"]["id"] == row["Id"] for x in proof["signals"]):
                 stopped_identity(spec, row)
@@ -110,14 +127,21 @@ def terminate(spec, inspections, *, command, inspect, transition_probe, persist,
         signal = "INT" if container == worker_id else "TERM"
         sent = {"identity": identity(originals[container]), "signal": signal,
                 "sent_at": datetime.now(UTC).isoformat(), "status": "STARTED"}
+        if recorder is not None:
+            recorder.observe(signal=signal, signal_sent_at=sent["sent_at"], signal_status=sent["status"])
         proof["signals"].append(sent)
         persist(proof)
         command(["docker", "kill", "--signal", signal, container])
         sent["status"] = "SENT"
+        if recorder is not None:
+            recorder.observe(signal_status="SENT")
         persist(proof)
         deadline = monotonic() + timeout
         while True:
             row, = inspect([container])
+            if recorder is not None:
+                recorder.observe(rows=[row], observed_state="FROZEN" if row["State"].get("Paused") else
+                                 "RUNNING" if row["State"].get("Running") else "STOPPED")
             require(identity(row) == sent["identity"], "INSTANCE_RESTARTED_OR_CHANGED")
             if not row["State"]["Running"]:
                 stopped_identity(spec, row)
@@ -128,5 +152,8 @@ def terminate(spec, inspections, *, command, inspect, transition_probe, persist,
             # Allow Docker's restart path to become visible before any peer is
             # resumed. The legacy microproof used the same bounded observation.
             sleep(2)
+            if recorder is not None:
+                recorder.enter("intermediate_custody")
+                recorder.observe(signal=signal, signal_sent_at=sent["sent_at"], signal_status=sent["status"])
             transition_probe(spec, inspections, inspect(order))
     return proof

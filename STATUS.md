@@ -1,5 +1,33 @@
 # Project status
 
+## Lote A offline #428 · 2026-11-30
+
+NO_GO para validação operacional integrada: RC-001 continua impedindo o ensaio
+nativo integral de parada e retomada neste canal; não houve tentativa de
+reproduzir ou redirecionar a chamada recusada. Checkpoints CI02/CI03 de backup,
+Worker, Vector, ingresso e composição de banco preservados sem repetição.
+Checkout/base, hashes, desenho do ensaio independente, resultados, limpeza e
+pendências no [manifesto](docs/operations/offline-lot-a-evidence-20261130.md).
+Nenhuma mutação produtiva, de CI ou configuração PostgreSQL; alterações
+concorrentes e checkpoints anteriores preservados. Certificação GitHub-first
+depende de prova integral permitida e executor offline completo.
+
+## Retomada offline #428 · 2026-11-29
+
+A decisão 7257812771 aceita indisponibilidade planejada e retira MAESTRO do
+critério funcional. A prova CI03 7257918331 confirmou exclusividade do banco,
+0067→0072, papéis/RLS, autoridade e recuperação explícita apenas em fixture.
+O contrato e a sequência pendente estão em
+`docs/operations/existing-offline-transition.md`. Primeira versão do núcleo
+executável CI03 em `ops/context-canary/execute_offline_database.py` reutiliza a
+primitiva comprovada, journal fsync, preflight V2 e fases ordenadas; quatro
+testes dirigidos PASS no CI03. O adaptador de custódia/backup e o verificador
+GitHub V2 ainda precisam vincular evidência real ao núcleo; a interface de
+callbacks sintéticos não constitui autorização produtiva. Executor offline integrado,
+custódia dos escritores, retomada dos contêineres/API e compatibilidade real
+com APK permanecem sem prova. As 17 alterações anteriores, quatro journals,
+quarentena e APKs foram preservados; nenhuma operação produtiva ocorreu.
+
 ## Directed worker shutdown correction · #428 · 2026-11-29
 
 Based on main9547d89 and the completed legacy SIGINT proof (comment7248664912).
@@ -98,7 +126,7 @@ Validação autenticada do App e do vínculo PR/commit nos dois publishers, com 
 - Fechamento do diagnóstico: duas respostas vinculadas adicionais em26/set confirmam recuperação parcial anterior ao Android; readiness local READY em18/out09:52Z sem provider chamado. Relatório A–J e pacote revisados independentemente. Os checks e o SHA certificado são mantidos no ledger da PR #380/issue #376; não confundir aprovação do pacote offline com promoção operacional.
 - Gate Transport encontrou falha independente no parser npm pack do teste SDK TypeScript. Reaproveitado o commit7d412ff da PR #360 (ainda draft), somente installed-package.mjs; suporta array/keyed-object preservando validações. Syntax/diff PASS, certificação distribuída exigida no novo SHA. Nenhuma mudança funcional da Andy nem SDK runtime.
 
-- 2026-10-07: Andy Ops container observability corrigida em PR #308 (`fix/andy-ops-container-whatsapp-observability-v1`). Runtime live mudou somente em `transport_observability.py`, `app.js`, `index.html`, com backup `/root/andy-ops-panel-backup-20261007-container-observability`; reiniciado somente `andy-ops-panel.service`. API live: Browser container healthy/página 1, Transport READY/CONNECTED/página 1, Observer READY/página 1, `severity=OK`, divergências vazias; UI estática servida atualizada, HTTPS gestão exige autenticação (401 sem credenciais). Containers WhatsApp mantiveram IDs e health. 11 checks verdes no commit de código `95a1c96`; registro documental aguarda checks próprios. Boot/AppArmor permanece follow-up separado.
+- 2026-10-07: Andy Ops container observability corrigida em PR #308 (`fix/andy-ops-container-whatsapp-observability-v1`). Runtime live mudou somente em `transport_observability.py`, `app.js`, `index.html`, com backup privado fora do Git; reiniciado somente `andy-ops-panel.service`. API live: Browser container healthy/página 1, Transport READY/CONNECTED/página 1, Observer READY/página 1, `severity=OK`, divergências vazias; UI estática servida atualizada, HTTPS gestão exige autenticação (401 sem credenciais). Containers WhatsApp mantiveram IDs e health. 11 checks verdes no commit de código `95a1c96`; registro documental aguarda checks próprios. Boot/AppArmor permanece follow-up separado.
 
 ## WhatsApp container runtime — second cutover PASS, reboot pending
 
@@ -135,7 +163,7 @@ Validação autenticada do App e do vínculo PR/commit nos dois publishers, com 
 - An isolated August 8 Chromium/LocalAuth pairing lab had a Compose image and QR, but no authenticated production Transport, ingress or outbound; its `--no-sandbox` flag was documented as unsuitable for production. Stage 3.5 proved post-auth attach to official Chrome; Stage 3.8 deliberately promoted host systemd supervision and retired the earlier HA transport. The sanitized public baseline retained the three functional host units. No complete prior Browser + Transport Compose stack has been identified.
 - Current AGT Browser, Transport, Xvfb, observer, CDP proxies and network namespace units remain active. The authenticated profile and transport spool are live; the profile must have a single writer. A root-only configuration and metadata checkpoint exists outside Git. No live unit, network, profile, spool, session or provider path has been changed.
 - [PR #302](https://github.com/escossio/attention-router/pull/302) stages Browser + Xvfb, Transport and observer containers with private runtime addresses supplied outside Git. The old unit/namespace definitions moved under `RETIRED_HISTORICAL`; a CI guardrail rejects renewed operational references. Static Compose, shell/Python syntax and 14 synthetic observer tests pass locally. A versioned rollback dry-run passed against the private backup and installed units; no rollback action ran. GitHub image builds pass. Offline Chrome startup initially exposed blocked namespace creation under default Docker seccomp, then blocked `chroot`; the candidate uses the Docker 26.1.5 default profile plus allowances for `clone`, `setns`, `unshare` and `chroot`, with no `--no-sandbox`, `SYS_ADMIN` or `seccomp=unconfined`. A disposable CI comparison without seccomp and Chrome sandbox still lacked CDP, so neither restriction alone explained the later startup stall. Adding the standard first-run suppression flags opened CDP and advanced the smoke to Transport. The old offline `/live` assertion was invalid for `about:blank`, which intentionally has no WhatsApp page; it now checks Transport liveness and local CDP proxy without weakening production `/ready`. The distributed Python gate found five old tests pointing at the moved historical package; those contracts now target the historical location and assert the new Compose placement (seven focused tests pass locally). The synthetic offline Browser/CDP, Transport proxy and observer fail-closed smoke passes on the current PR head. IPAM reconciliation, four root-owned profile files, authenticated-profile compatibility and controlled cutover remain pending. This section describes the target, not current production.
-- Read-only network audit confirmed Browser VLAN 210 uses `10.77.10.2/29` with gateway `.1`, while Transport VLAN 211 uses `10.77.10.10/29` with gateway `.9`; their current namespace links have distinct VLAN/macvlan shapes. Their host units also mount different private resolver files. The candidate Compose now requires separate private DNS addresses and documents the Docker MAC/link change as a physical acceptance gate. No Docker network, interface or route was created.
+- Read-only network audit confirmed Browser and Transport use distinct private VLAN addresses, namespace links and resolver files. The candidate Compose requires separate private DNS addresses and documents the Docker MAC/link change as a physical acceptance gate. No Docker network, interface or route was created.
 
 Updated: 2026-10-07
 
@@ -532,7 +560,7 @@ the assets and `docs/demo.md`.
 - Current AGT01 observation: native webhook, PostgreSQL and shadow publisher units active; pilot OCI webhook healthy on loopback; public Cloudflare hook still points to native 18104. WhatsApp Browser, Transport and Observer healthy.
 - Read-only SQLite audit: 28691 deliveries, both publisher cursors 28691, no PENDING; historical RUNNING jobs 261 (PR #206, PostgreSQL) and 554/555 (PR #303, transport/docker) predate the current daemons. PR #206 is merged; its remote `distributed-postgres` check ID 111063041596 remains in progress. PR #303 is open on the same SHA, but its transport/docker check names are absent from that SHA. No production row or check was changed.
 - Added a read-only queue metadata diagnostic, three synthetic tests, and a coordinated cutover/rollback runbook. Targeted tests 3/3 and Ruff passed in the existing virtualenv; direct read-only production audit returned `needs_review=true`. First test attempt under system Python could not run because `pytest` was absent.
-- Cutover gate remains NO-GO: job dispositions need idempotent review; durable ingress buffering/replay, complete publisher cycle and rollback have not been certified. No native unit, Cloudflare route, live SQLite, credentials or worker was changed. Backup of this STATUS before the update: `/root/attention-router-github-ci-recovery-20261014/STATUS.before.md`.
+- Cutover gate remains NO-GO: job dispositions need idempotent review; durable ingress buffering/replay, complete publisher cycle and rollback have not been certified. No native unit, Cloudflare route, live SQLite, credentials or worker was changed. Backup of this STATUS before the update was retained privately outside Git.
 
 ## WhatsApp group contextual presence — isolated candidate (2026-10-15)
 
@@ -625,3 +653,115 @@ The authorized PR485 window passed frozen-writer custody but refused before any 
 ## Shared maintenance gate group · 2026-11-29
 
 Starting from main0d8083 and issue428/comment7250978491, the gate now supports an explicit dedicated GID and UID roster while retaining private0700/0600 compatibility. Shared2770/0660 storage preserves fixed lock ownership/inodes and permits atomic state replacement by authorized UIDs without foreign chown. All seven writer profiles, operational executors, replacement API and rollback receive the sealed group policy; original UIDs, capabilities, isolation and unrelated private mounts remain unchanged. GID exclusivity and operator membership are checked before any writer freeze. Integrated short validation:177 tests plus6 schema-runner tests PASS; independent review corrected pre-freeze group entry and negative hold assertions. Full real-profile CI lifecycle and exact-head governance remain required before sealing the next review packet. Three historical journals, quarantine and candidate APK are preserved; no new operational intervention or authorization is implied.
+
+
+## Integrated maintenance transition evidence · #428 · 2026-11-29
+
+The new acceptance boundary starts at mainfe3d7ea and issue428/comment7255499137. Four prior attempts remain sealed and reconciled; the fourth refusal has no persisted exact cause, so residual PostgreSQL connections remain a hypothesis only. Implementation now preserves private, allowlisted failure evidence at its origin and propagates verified references through the intervention/window executors without changing FAILED/UNCERTAIN semantics. Acceptance requires one real CI transition from frozen writers through initial/intermediate/final custody, legacy INT, remaining TERM, real connection closure, generated overlays, participant registration, drain and hold, plus diagnosed negative paths. Component proofs alone do not certify this transition. No new productive window is authorized; exact-SHA certification and integrated execution evidence remain required.
+
+
+## Lote B offline #428 · 2026-11-30 · PARCIAL
+
+Pré-voo V2 com pins de catálogo/ACL/OWNER e pacote runtime, vinculação
+de evidências pós-parada, journal canônico CI-only com digest dos insumos e
+reuso de check_package estático. 327 testes locais PASS (18 novos casos),
+Ruff e diff-check PASS. Sem aprovação V2 real aceita pelo executor,
+sem prova nativa, sem publicação ou intervenção. Lote A NO_GO, Lote C
+bloqueado. Detalhes, hashes e gates: docs/operations/offline-lot-b-progress-20261130.md.
+
+
+## Lote B offline #428 · 2026-11-30 · segunda passada PARCIAL
+
+Cadeia de recibos canônicos CI, preservação de conflito de journal,
+verificação V2 individual, revisão estática do handoff e rechecagem
+do runtime/gateway. 584 testes locais PASS, 22 novos casos, Ruff/diff-check
+PASS. Sem executor offline operacional, sem prova nativa, sem promoção.
+Lote A NO_GO, Lote C bloqueado. Evidência, hashes e continuidade:
+docs/operations/offline-lot-b-pass2-20261130.md.
+
+
+## Lote B offline #428 · 2026-11-30 · terceira passada PARCIAL
+
+Resolver comum dos insumos da autoridade, vinculação do pacote de fixture
+ao executor canônico CI-only e revisão do handoff pelo hash do anchor.
+608 testes locais PASS, 7 novos casos, Ruff/diff-check PASS. Novo caminho
+sem ensaio PostgreSQL real/nativo; coordenador operacional ainda parcial.
+Lote A NO_GO, Lote C bloqueado. Sem publicação ou intervenção.
+Evidência: docs/operations/offline-lot-b-pass3-20261130.md.
+
+
+## Lote B offline #428 · 2026-11-30 · quarta passada PARCIAL
+
+Validação semântica dos artefatos no pré-voo, observação de reabertura
+vinculada ao banco, revisão de custódia/API parada e composição CI-only
+do coordenador com handoff. 628 testes locais PASS, 20 novos casos;
+Ruff/diff-check PASS. Sem executor offline operacional/V2 real, sem
+nova prova PostgreSQL/nativa, sem promoção. Lote A NO_GO, Lote C
+bloqueado. Evidência: docs/operations/offline-lot-b-pass4-20261130.md.
+
+
+## Lote B offline #428 · 2026-11-30 · quinta passada PARCIAL
+
+Correção da identidade de volumes nomeados por destino, 67 testes dirigidos
+PASS, Ruff/diff-check PASS; main remota preservada. Inventário do diff e
+lacunas concretas em docs/operations/offline-lot-b-pass5-20261130.md.
+Sem nova prova nativa/PostgreSQL real, sem promoção. Lote A NO_GO,
+Lote C bloqueado.
+
+
+## Lote B offline #428 · 2026-11-30 · sexta passada PARCIAL
+
+Referência V2 por fase, revisão estática do registro e vínculo do snapshot
+pós-fechamento no journal CI-only. 241 testes dirigidos PASS, Ruff/diff-check
+PASS. Não autoriza operação nem comprova custódia/proveniência viva. Lote A
+NO_GO, Lote C bloqueado. Evidência: docs/operations/offline-lot-b-pass6-20261130.md.
+
+
+## Lote B offline #428 · 2026-11-30 · sétima passada PARCIAL
+
+Modo opcional de decisões sintéticas por fase no executor CI-only, com
+observação, validade, journal e reconferência de custódia. 167 testes
+dirigidos PASS, Ruff/diff-check PASS. Sem integração V2 operacional real,
+sem ensaio PostgreSQL/Docker nativo ou promoção. Lote A NO_GO e Lote C
+bloqueado. Evidência: docs/operations/offline-lot-b-pass7-20261130.md.
+
+## Lote B offline #428 · 2026-11-30 · oitava passada PARCIAL
+
+CI01, CI02 e CI03 responderam por SSH com capacidade livre; publishers ativos,
+fila PostgreSQL vazia e dois registros shadow históricos sem lease a auditar.
+O executor descartável CI03 ganhou caminho V2 separado: deriva contexto após
+fechamento da admissão, persiste tentativa/referência e verifica registros
+GitHub por fase antes da transação, com reconferência antes da reabertura.
+146 testes locais dirigidos PASS; Ruff/diff-check PASS. O caminho V2 real,
+PostgreSQL nativo e retomada da API não foram exercitados. Sem commit/push,
+publicação V2 ou operação produtiva. Lote A NO_GO/RC-001; Lote C bloqueado.
+Evidência e limites: docs/operations/offline-lot-b-pass8-20261130.md.
+
+## Lote B offline #428 · 2026-11-30 · certificação distribuída do SHA candidato
+
+Branch fix/maintenance-transition-evidence publicada em
+`1d469ef8328976ead77d36f9921ce5ca02a4e0e9`; main preservada em
+`fe3d7ea9aaf2f68581745e31d9cca5d82afc216f`. Auditoria pré-publicação
+dos 41 arquivos PASS, sem segredos/dados privados detectados; nenhum workflow
+de deploy acionado pelo push. PostgreSQL CI03 843/843 PASS, Python CI01
+4195 PASS/64 SKIP, Docker CI02 PASS e Transporte CI03 PASS. Os três workers
+terminaram READY com locks livres. Resultado PostgreSQL marcado degraded por
+espera inicial de capacidade, seguida de execução completa PASS. Sem prova
+V2 real, ciclo nativo do Lote A, API OFF/ON/reversão ou recuperação no app.
+Lote A NO_GO/RC-001, Lote B operacional PARCIAL, Lote C bloqueado. Este
+registro é local pós-commit e não integra o SHA certificado. Evidência:
+docs/operations/offline-lot-b-certification-20261130.md.
+
+## Lote B offline #428 · integração local posterior ao SHA certificado
+
+O SHA `1d469ef8328976ead77d36f9921ce5ca02a4e0e9` e seus quatro recibos
+distribuídos permanecem preservados. Diff local sem commit/push: ponte entre
+publicador V2, coordenador e executor descartável CI03, com pré-voo de
+integração à main, autorização específica, journal durável da publicação e
+referências por tentativa/fase. 110 testes curtos PASS, Ruff, compilação e
+diff-check PASS. CI01/CI02/CI03 responderam; nenhum job pesado foi repetido
+no SHA antigo porque não exercitaria o diff local. Sem V2 real, integração
+PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
+Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
+autorização produtiva foi inferida. Evidência e sequência:
+docs/operations/offline-lot-b-post-cert-integration-20261130.md.

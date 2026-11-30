@@ -17,8 +17,8 @@ import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import time
-import uuid
 
 import yaml
 
@@ -37,6 +37,7 @@ runtime = load("existing_runtime_release")
 writers = load("existing_writers")
 worker_stop = load("existing_worker_stop")
 gate_access = load("existing_gate_access")
+failure_receipt = load("existing_failure_receipt")
 require = runtime.require
 read, write, command = runtime.read, runtime.write, runtime.command
 GATE_TARGET = "/run/andy-maintenance"
@@ -275,24 +276,28 @@ def approval_ref(directory, operation):
                                     "operation": operation})).hexdigest()
 
 
-def custody(package, inspections):
+def custody(package, inspections, *, recorder=None):
     probe_path = ROOT / "ops/context-canary/existing_writer_custody.py"
     require(probe_path.is_file(), "CUSTODY_IMPLEMENTATION_REQUIRED")
-    return runpy.run_path(str(probe_path))["probe"](package, inspections)
+    return runpy.run_path(str(probe_path))["probe"](package, inspections, recorder=recorder)
 
 
-def custody_stopped(package, inspections):
+def custody_stopped(package, inspections, *, recorder=None):
     probe_path = ROOT / "ops/context-canary/existing_writer_custody.py"
     require(probe_path.is_file(), "CUSTODY_IMPLEMENTATION_REQUIRED")
-    return runpy.run_path(str(probe_path))["probe_stopped"](package, inspections)
+    return runpy.run_path(str(probe_path))["probe_stopped"](package, inspections, recorder=recorder)
 
 
-def freeze_and_prove(package, *, custody_probe=custody):
+def freeze_and_prove(package, *, custody_probe=custody, recorder=None):
     """Freeze first; a pre-freeze idle sample is never sufficient custody proof."""
     frozen = []
+    if recorder is not None:
+        recorder.enter("freeze")
     try:
         for item in package["components"]:
             live = runtime.inspect_container(item["identity"]["name"])
+            if recorder is not None:
+                recorder.observe(rows=[live])
             require(not live["State"].get("Paused"), "WRITER_ALREADY_PAUSED")
             require(live["Id"] == package["current_instance_ids"][item["component"]]
                     and runtime.identity(live) == item["identity"]
@@ -301,14 +306,20 @@ def freeze_and_prove(package, *, custody_probe=custody):
             frozen.append(live["Id"])
         inspections = [runtime.inspect_container(cid) for cid in frozen]
         require(all(v["State"].get("Paused") for v in inspections), "WRITER_FREEZE_FAILED")
-        proof = custody_probe(package, inspections)
+        if recorder is not None:
+            recorder.enter("initial_custody")
+            recorder.observe(rows=inspections)
+        proof = (custody_probe(package, inspections, recorder=recorder) if custody_probe is custody
+                 else custody_probe(package, inspections))
         require(isinstance(proof, dict) and proof.get("safe") is True
                 and proof.get("container_ids") == sorted(frozen)
                 and proof.get("package_sha256") == package["package_sha256"], "CUSTODY_PROOF_REFUSED")
         # A separate producer or transaction can invalidate a precheck. The
         # probe owns PostgreSQL exclusion/custody through the freeze boundary.
         return inspections, proof
-    except BaseException:
+    except BaseException as exc:
+        if recorder is not None:
+            recorder.record(exc)
         for cid in reversed(frozen):
             try:
                 command(["docker", "unpause", cid])
@@ -319,18 +330,19 @@ def freeze_and_prove(package, *, custody_probe=custody):
         raise
 
 
-def _terminate_frozen(inspections, *, package, directory, comment_id, timeout=30):
+def _terminate_frozen(inspections, *, package, directory, comment_id, timeout=30, recorder=None):
     probe = runpy.run_path(str(ROOT / "ops/context-canary/existing_writer_custody.py"))
     path = directory / "stop-attempt.json"
     require(not path.exists(), "STOP_ATTEMPT_ALREADY_EXISTS")
-    package["stop_authority"] = {"comment_id": comment_id, "attempt_id": str(uuid.uuid4())}
+    package["stop_authority"] = {"comment_id": comment_id,
+        "attempt_id": recorder.context["attempt_id"] if recorder is not None else secrets.token_hex(16)}
     package["stop_evidence"] = {"package_sha256": package["package_sha256"],
                                 **package["stop_authority"], "signals": []}
     def transition(spec, before, after):
-        write(directory / "worker-transition-custody.json", probe["probe_worker_stopped"](spec, before, after))
-    return worker_stop.terminate(package, inspections, command=command, inspect=probe["inspect"],
+        write(directory / "worker-transition-custody.json", probe["probe_worker_stopped"](spec, before, after, recorder=recorder))
+    return worker_stop.terminate(package, inspections, command=command, inspect=lambda ids: probe["inspect"](ids, recorder=recorder),
         transition_probe=transition, persist=lambda receipt: write(path, receipt),
-        monotonic=time.monotonic, sleep=time.sleep, timeout=timeout)
+        monotonic=time.monotonic, sleep=time.sleep, timeout=timeout, recorder=recorder)
 
 
 def execute(operation, *, directory, root, comment_id, custody_probe=custody,
@@ -345,6 +357,51 @@ def execute(operation, *, directory, root, comment_id, custody_probe=custody,
             approval_ref=approval_ref(directory, operation), return_record=True)
         require(verified["sha"] == package["sha"] and source_digest(root) == package["source_digest"], "PROMOTION_MISMATCH")
         check(directory)
+        recorder = failure_receipt.Recorder.from_context(directory, phase=operation,
+            package_sha256=state["package_sha256"], comment_id=comment_id)
+        return _execute_prepared_transition(operation, package=package, state=state,
+            directory=directory, comment_id=comment_id, recorder=recorder,
+            custody_probe=custody_probe, stopped_probe=stopped_probe)
+
+
+def _gate_action(gate, recorder, action):
+    try:
+        return action()
+    except BaseException as exc:
+        # This fresh read is diagnostic only: never retry the refused action.
+        # If unavailable, preserve the original guard without fabricated counts.
+        try:
+            observed = gate.status()
+            recorder.observe(counts={"active": observed["active"], "uncertain": observed["uncertain"],
+                                     "missing": len(observed["missing"])},
+                             observation_basis="AFTER_GATE_REFUSAL")
+        except Exception:
+            pass
+        recorder.record(exc)
+        raise
+
+
+def _persist_transition_state(directory, state, recorder):
+    """A failed journal write cannot return operational success or be retried."""
+    try:
+        write(directory / "state.json", state)
+    except BaseException as exc:
+        recorder.enter("journal")
+        try:
+            recorder.record(exc)
+        finally:
+            raise failure_receipt.ReceiptError() from None
+
+
+def _execute_prepared_transition(operation, *, package, state, directory, comment_id,
+                                 recorder, custody_probe=custody, stopped_probe=custody_stopped):
+    """Mechanism shared with isolated CI; public execute retains real approval.
+
+    This internal seam neither verifies nor grants production authorization.
+    Its caller must hold the package lock and finish the approval boundary.
+    """
+    recorder.enter("preflight")
+    try:
         if operation == "maintenance_apply" and package.get("gate_gid") is not None:
             gate_access.validate_allocation(package["gate_gid"], command)
         # Prove process membership before freezing or stopping any writer. The
@@ -356,73 +413,92 @@ def execute(operation, *, directory, root, comment_id, custody_probe=custody,
                        for item in package["components"]}}
         package["components"] = [{**item, "baseline_id": package["current_instance_ids"][item["component"]]}
                                  for item in package["components"]]
-        state["state"] = "IN_PROGRESS"
-        state["attempts"].append({"operation": operation, "comment_id": comment_id,
-                                  "status": "STARTED", "started_at": datetime.now(UTC).isoformat()})
-        write(directory / "state.json", state)
-        try:
-            inspections, proof = freeze_and_prove(package, custody_probe=custody_probe)
-            write(directory / "custody-proof.json", proof)
-            if proof.get("schema") != "0067_vector_lock_order":
-                # Uninstalling maintenance after authority/fence activation is
-                # not operational rollback. Keep those hooks with schema0072;
-                # the separate API rollback turns its query OFF and retains data.
-                for live in inspections:
-                    command(["docker", "unpause", live["Id"]])
-                raise ValueError("EXISTING_RUNTIME_MAINTENANCE_REQUIRES_BASELINE_SCHEMA")
-            _terminate_frozen(inspections, package=package, directory=directory, comment_id=comment_id)
-            stopped = [json.loads(command(["docker", "inspect", v["Id"]]))[0] for v in inspections]
-            proof = stopped_probe(package, stopped)
-            require(proof.get("safe") is True and proof.get("package_sha256") == package["package_sha256"]
-                    and proof.get("container_ids") == sorted(v["Id"] for v in inspections),
-                    "POST_STOP_CUSTODY_REFUSED")
-            write(directory / "stopped-custody-proof.json", proof)
-            from attention_router.infrastructure.maintenance_gate import MaintenanceGate
-            gate_policy = gate_access.policy(package)
-            gate = MaintenanceGate(package["gate_directory"], **gate_policy)
-            if operation == "maintenance_apply":
-                gate = MaintenanceGate.initialize(package["gate_directory"], package["participants"],
-                                                  **gate_policy)
-                # Closed BEFORE instrumented instances start. No new claim can
-                # be made while the remaining services are being replaced.
-                window = gate.request_drain()["window"]
-            else:
-                require(gate.status()["active"] == 0 and gate.status()["uncertain"] == 0,
-                        "MAINTENANCE_NOT_DRAINED")
-                window = gate.status()["window"]
-            variant = "after" if operation == "maintenance_apply" else "before"
+    except BaseException as exc:
+        recorder.record(exc)
+        raise
+    state["state"] = "IN_PROGRESS"
+    state["attempts"].append({"operation": operation, "comment_id": comment_id,
+                              "status": "STARTED", "attempt_id": recorder.context["attempt_id"], "started_at": datetime.now(UTC).isoformat()})
+    _persist_transition_state(directory, state, recorder)
+    try:
+        inspections, proof = freeze_and_prove(package, custody_probe=custody_probe, recorder=recorder)
+        write(directory / "custody-proof.json", proof)
+        if proof.get("schema") != "0067_vector_lock_order":
+            # Uninstalling maintenance after authority/fence activation is
+            # not operational rollback. Keep those hooks with schema0072;
+            # the separate API rollback turns its query OFF and retains data.
+            recorder.record(ValueError("EXISTING_RUNTIME_MAINTENANCE_REQUIRES_BASELINE_SCHEMA"))
+            for live in inspections:
+                command(["docker", "unpause", live["Id"]])
+            raise ValueError("EXISTING_RUNTIME_MAINTENANCE_REQUIRES_BASELINE_SCHEMA")
+        _terminate_frozen(inspections, package=package, directory=directory, comment_id=comment_id, recorder=recorder)
+        recorder.enter("final_custody")
+        stopped = [json.loads(command(["docker", "inspect", v["Id"]]))[0] for v in inspections]
+        recorder.observe(rows=stopped)
+        proof = (stopped_probe(package, stopped, recorder=recorder) if stopped_probe is custody_stopped
+                 else stopped_probe(package, stopped))
+        require(proof.get("safe") is True and proof.get("package_sha256") == package["package_sha256"]
+                and proof.get("container_ids") == sorted(v["Id"] for v in inspections),
+                "POST_STOP_CUSTODY_REFUSED")
+        write(directory / "stopped-custody-proof.json", proof)
+        from attention_router.infrastructure.maintenance_gate import MaintenanceGate
+        recorder.enter("gate_initialize")
+        gate_policy = gate_access.policy(package)
+        gate = MaintenanceGate(package["gate_directory"], **gate_policy)
+        if operation == "maintenance_apply":
+            gate = MaintenanceGate.initialize(package["gate_directory"], package["participants"],
+                                              **gate_policy)
+            # Closed BEFORE instrumented instances start. No new claim can
+            # be made while the remaining services are being replaced.
+            window = gate.request_drain()["window"]
+        else:
+            require(gate.status()["active"] == 0 and gate.status()["uncertain"] == 0,
+                    "MAINTENANCE_NOT_DRAINED")
+            window = gate.status()["window"]
+        variant = "after" if operation == "maintenance_apply" else "before"
+        for item in package["components"]:
+            recorder.enter("overlay_install", item["component"])
+            command([*_prefix(package, item, variant), "up", "-d", "--no-deps", "--no-build",
+                     "--pull", "never", item["identity"]["service"]])
+            live = runtime.inspect_container(item["identity"]["name"])
+            require(live["Image"] == item["baseline_image"] and runtime.identity(live) == item["identity"], "WRITER_POSTCONDITION_FAILED")
+            runtime.verify_service(live, read(directory / item["component"] / (variant + ".json")), item["identity"]["service"])
+        if operation == "maintenance_apply":
+            recorder.enter("gate_drain")
+            _gate_action(gate, recorder, lambda: gate.wait_drained(window, 30))
+            recorder.enter("gate_hold")
+            hold = _gate_action(gate, recorder, lambda: gate.claim_maintenance(window))
+            write(directory / "maintenance-binding.json", {
+                "gate_id": gate.status()["gate_id"], "window": window, "hold": hold,
+                "participants": package["participants"],
+            })
+            receipt_path = directory / "installed-receipt.json"
+            require(not receipt_path.exists(), "INSTALL_RECEIPT_ALREADY_EXISTS")
+            instances = {}
             for item in package["components"]:
-                command([*_prefix(package, item, variant), "up", "-d", "--no-deps", "--no-build",
-                         "--pull", "never", item["identity"]["service"]])
-                live = runtime.inspect_container(item["identity"]["name"])
-                require(live["Image"] == item["baseline_image"] and runtime.identity(live) == item["identity"], "WRITER_POSTCONDITION_FAILED")
-                runtime.verify_service(live, read(directory / item["component"] / (variant + ".json")), item["identity"]["service"])
-            if operation == "maintenance_apply":
-                gate.wait_drained(window, 30)
-                hold = gate.claim_maintenance(window)
-                write(directory / "maintenance-binding.json", {
-                    "gate_id": gate.status()["gate_id"], "window": window, "hold": hold,
-                    "participants": package["participants"],
-                })
-                receipt_path = directory / "installed-receipt.json"
-                require(not receipt_path.exists(), "INSTALL_RECEIPT_ALREADY_EXISTS")
-                instances = {}
-                for item in package["components"]:
-                    current = runtime.inspect_container(item["identity"]["name"])
-                    instances[item["component"]] = {"id": current["Id"], "image": current["Image"],
-                                                     "identity": runtime.identity(current)}
-                write(receipt_path, {"version": 1, "package_sha256": state["package_sha256"],
-                    "operation": operation, "comment_id": comment_id, "instances": instances})
-                state["installed_receipt_sha256"] = runtime.digest(receipt_path)
-            state["state"] = "APPLIED" if operation == "maintenance_apply" else "ROLLED_BACK"
-            state["attempts"][-1]["status"] = "COMPLETED"
-        except BaseException:
+                current = runtime.inspect_container(item["identity"]["name"])
+                instances[item["component"]] = {"id": current["Id"], "image": current["Image"],
+                                                 "identity": runtime.identity(current)}
+            write(receipt_path, {"version": 1, "package_sha256": state["package_sha256"],
+                "operation": operation, "comment_id": comment_id, "instances": instances})
+            state["installed_receipt_sha256"] = runtime.digest(receipt_path)
+        state["state"] = "APPLIED" if operation == "maintenance_apply" else "ROLLED_BACK"
+        state["attempts"][-1]["status"] = "COMPLETED"
+    except BaseException as exc:
+        # Persist the origin before journaling or any recovery; storage refusal
+        # retains FAILED and cannot become an invitation to retry.
+        try:
+            reference = recorder.record(exc)
+            state["attempts"][-1]["failure_ref"] = reference
+        finally:
             state["state"] = "FAILED"
             state["attempts"][-1]["status"] = "UNCONFIRMED"
-            write(directory / "state.json", state)
-            raise
-        write(directory / "state.json", state)
+            _persist_transition_state(directory, state, recorder)
+        raise
+    else:
+        _persist_transition_state(directory, state, recorder)
     return {"status": state["state"], "schema": "UNCHANGED"}
+
 
 
 def main():
@@ -453,6 +529,8 @@ def main():
             require(args.github_comment_id is not None, "APPROVAL_REQUIRED")
             result = execute(args.action, directory=args.package, root=args.root,
                              comment_id=args.github_comment_id)
+    except failure_receipt.ReceiptError:
+        raise SystemExit(failure_receipt.PERSISTENCE_EXIT) from None
     except Exception:
         raise SystemExit("EXISTING_WRITER_RELEASE_REFUSED") from None
     print(json.dumps(result, sort_keys=True))

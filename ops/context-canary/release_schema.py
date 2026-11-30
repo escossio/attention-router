@@ -65,6 +65,7 @@ FILES = (
     "ops/context-canary/existing_writer_custody.py",
     "ops/context-canary/existing_worker_stop.py",
     "ops/context-canary/existing_gate_access.py",
+    "ops/context-canary/existing_failure_receipt.py",
     "ops/context-canary/existing_runtime_release.py",
     "ops/context-canary/existing_context_authority.py",
     "ops/context-canary/existing_gateway.py",
@@ -74,6 +75,10 @@ FILES = (
     "ops/context-canary/prepare_existing_phase.py",
     "ops/context-canary/restore_existing_backup_worker.py",
     "ops/context-canary/execute_existing_window.py",
+    "ops/context-canary/offline_window.py",
+    "ops/context-canary/execute_offline_database.py",
+    "ops/context-canary/offline_v2_preflight.py",
+    "ops/context-canary/offline_backup_evidence.py",
 )
 
 
@@ -362,6 +367,36 @@ def report_failure(error):
     return 1
 
 
+def _migrate_in_transaction(conn, *, root, action):
+    """Shared DDL primitive; caller owns authorization, custody and commit.
+
+    Neither this function nor the test-only offline composition is a
+    production authorization entrypoint.
+    """
+    if action not in ("apply", "rollback") or not conn.in_transaction():
+        raise RuntimeError("RELEASE_MIGRATION_TRANSACTION_REQUIRED")
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.attributes["connection"] = conn
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    # Invariant: the callback is held only for this validated
+    # connection, within the already-open migration transaction.
+    with approved_context_schema_release(conn):
+        if action == "apply":
+            command.upgrade(cfg, "0072_context_index_fence")
+        else:
+            command.downgrade(cfg, "0067_vector_lock_order")
+    expected = "0072_context_index_fence" if action == "apply" else "0067_vector_lock_order"
+    if baseline(conn)["revision"] != expected:
+        raise RuntimeError("RELEASE_MIGRATION_RESULT_UNEXPECTED")
+    if action == "apply":
+        if conn.scalar(text("""
+            SELECT EXISTS (SELECT 1 FROM public.andy_context_fenced_tenants
+                          UNION ALL SELECT 1 FROM public.context_consent_scopes)
+        """)):
+            raise RuntimeError("RELEASE_UNEXPECTED_AUTHORITY")
+    return expected
+
+
 def run(action: str, *, root: Path, acl_path: Path,
         catalog_path: Path, approval_path: Path | None, github_comment_id: int | None = None) -> dict:
     if settings.app_env != "production":
@@ -434,26 +469,8 @@ def run(action: str, *, root: Path, acl_path: Path,
                     started = monotonic()
                     _preflight_running_writers(conn)
                     verify_hold()
-                    cfg = Config(str(root / "alembic.ini"))
-                    cfg.attributes["connection"] = conn
-                    cfg.set_main_option("script_location", str(root / "alembic"))
-                    # Invariant: the callback is held only for this validated
-                    # connection, within the already-open migration transaction.
-                    with approved_context_schema_release(conn):
-                        if action == "apply":
-                            command.upgrade(cfg, "0072_context_index_fence")
-                        else:
-                            command.downgrade(cfg, "0067_vector_lock_order")
-                    expected = "0072_context_index_fence" if action == "apply" else "0067_vector_lock_order"
-                    if baseline(conn)["revision"] != expected:
-                        raise RuntimeError("RELEASE_MIGRATION_RESULT_UNEXPECTED")
-                    if action == "apply":
-                        if conn.scalar(text("""
-                            SELECT EXISTS (SELECT 1 FROM public.andy_context_fenced_tenants
-                                          UNION ALL SELECT 1 FROM public.context_consent_scopes)
-                        """)):
-                            raise RuntimeError("RELEASE_UNEXPECTED_AUTHORITY")
-                    else:
+                    expected = _migrate_in_transaction(conn, root=root, action=action)
+                    if action == "rollback":
                         verify_snapshot(conn, root=root, acl_path=acl_path, catalog_path=catalog_path)
                     verify_hold()
                     check_window(record, approval)

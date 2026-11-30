@@ -224,10 +224,14 @@ def test_writer_preparation_seals_only_the_dedicated_extra_group(tmp_path, monke
 
 def test_operator_group_failure_refuses_before_any_writer_freeze(tmp_path, monkeypatch):
     from contextlib import nullcontext
+    from types import SimpleNamespace
     from test_existing_writer_release import release as writers
     calls = []
+    failures = []
     package = {**POLICY, "sha": "a" * 40, "source_digest": "b" * 64}
-    state = {"state": "PREPARED", "attempts": []}
+    state = {"state": "PREPARED", "attempts": [], "package_sha256": "d" * 64}
+    recorder = SimpleNamespace(enter=lambda *a: None, record=failures.append)
+    monkeypatch.setattr(writers.failure_receipt.Recorder, "from_context", lambda *a, **k: recorder)
     monkeypatch.setattr(writers.runtime, "locked", lambda _: nullcontext())
     monkeypatch.setattr(writers, "check", lambda _: (package, state))
     monkeypatch.setattr(writers, "approval_ref", lambda *a: "c" * 64)
@@ -242,4 +246,5 @@ def test_operator_group_failure_refuses_before_any_writer_freeze(tmp_path, monke
     with pytest.raises(PermissionError):
         writers.execute("maintenance_apply", directory=tmp_path, root=ROOT, comment_id=123)
     assert calls == ["allocation", "join"]
-    assert state == {"state": "PREPARED", "attempts": []}
+    assert state == {"state": "PREPARED", "attempts": [], "package_sha256": "d" * 64}
+    assert len(failures) == 1 and isinstance(failures[0], PermissionError)
