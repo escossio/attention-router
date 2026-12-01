@@ -1,5 +1,26 @@
 # Project status
 
+## Andy native voice backend · 2026-12-01 · integration candidate
+
+The AGT01 voice package passed SHA-256 verification. Its dictation patch applies
+cleanly over PR #489 head `74f70e6ea5e9e95840b48925d9c7d44d565c1b3b`
+and current main `cc1f0c357ed7e14f704a5107e5d9e00cbe35bcac`. The new
+POST `/api/v1/client/commands/transcribe` returns reviewable text without
+submitting or persisting a command; ClientSession authority is rechecked after
+transcription. The native Live transport, gateway renderer and disabled service
+template are staged in `ops/andy-native-voice/`. Current gateway matches the
+package baseline by SHA-256 and must be rendered again at activation.
+
+Focused API tests 23/23 and transport tests 5/5 pass on this composed source;
+package gateway tests 4/4 and Apache syntax pass. No production configuration,
+credential, service, APK, database or installed gateway was changed. PR #489 is
+open. The #428 offline intervention remains NO_GO/RC-001 with no authorized
+productive activation for this candidate, so neither route is live. Live playback
+and natural interruptions also need an Android consumer; this pass does not
+compile or replace the installed APK. Prior GPT-Live/Marin vertical-slice receipt
+remains valid for its tested revision; the composed source has no new real-provider
+slice.
+
 ## Lote B #428 · merge do PR #488 e handoff local · 2026-11-30
 
 Main integra `cc1f0c357ed7e14f704a5107e5d9e00cbe35bcac`, árvore

@@ -43,6 +43,12 @@ class FakeService:
             input_text="pare",
         )
 
+    def transcribe_draft(self, session, **kwargs):
+        self.calls.append(("dictation", session, kwargs))
+        if self.error:
+            raise self.error
+        return "pare"
+
     def list_recent(self, session, **kwargs):
         self.calls.append(("list", session, kwargs))
         if self.error:
@@ -225,3 +231,17 @@ def test_voice_requires_bounded_request_id_header(client):
 
     assert response.status_code == 422
     assert not any(call[0] == "voice" for call in service.calls)
+
+
+def test_dictation_wire_returns_text_only(client):
+    http, service, _ = client
+    response = http.post(
+        "/api/v1/client/commands/transcribe",
+        headers={**auth(), "Content-Type": "audio/mp4", "X-Client-Request-Id": "draft-test"},
+        content=b"synthetic-mp4",
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "contract_version": "1", "client_request_id": "draft-test", "transcript": "pare",
+    }
+    assert [call[0] for call in service.calls] == ["dictation"]

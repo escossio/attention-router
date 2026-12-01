@@ -788,3 +788,76 @@ def test_voice_and_text_share_timeline(session):
         ("TEXT", "pare"),
         ("VOICE", "retome"),
     ]
+
+
+def test_voice_dictation_does_not_execute_or_persist_command(session):
+    sessions, issued = issue_owner_session(session)
+    transcriber = FakeTranscriber("pare")
+    commands = ClientCommandService(
+        settings=voice_settings(), client_sessions=sessions,
+        speech_transcriber=transcriber,
+    )
+    models = (ClientCommandMessageRow, PendingIntentRow, OwnerAutomationControlChangeRow)
+    counts_before = [session.scalar(select(func.count()).select_from(m)) for m in models]
+    before = automation_denial_reason(session, DEFAULT_TENANT_ID)
+    text = commands.transcribe_draft(
+        session, session_token=issued.session_token, client_request_id="draft-test",
+        audio=b"synthetic-mp4-bytes", mime_type="audio/mp4",
+        now=NOW + timedelta(seconds=3),
+    )
+    assert text == "pare"
+    assert transcriber.calls == 1
+    assert [session.scalar(select(func.count()).select_from(m)) for m in models] == counts_before
+    assert automation_denial_reason(session, DEFAULT_TENANT_ID) == before
+
+
+def test_voice_dictation_rejects_missing_session_before_provider(session):
+    from attention_router.application.client_session import ClientSessionUnauthenticated
+
+    sessions, _ = issue_owner_session(session)
+    transcriber = FakeTranscriber("pare")
+    commands = ClientCommandService(
+        settings=voice_settings(), client_sessions=sessions,
+        speech_transcriber=transcriber,
+    )
+    with pytest.raises(ClientSessionUnauthenticated):
+        commands.transcribe_draft(
+            session, session_token=None, client_request_id="draft-test",
+            audio=b"synthetic-mp4-bytes", mime_type="audio/mp4",
+            now=NOW + timedelta(seconds=3),
+        )
+    assert transcriber.calls == 0
+
+
+def test_voice_dictation_revalidates_revocation_after_provider(session):
+    from sqlalchemy import update
+    from attention_router.application.client_session import ClientSessionUnauthenticated
+    from attention_router.infrastructure.client_session_models import ClientSessionRow
+
+    sessions, issued = issue_owner_session(session)
+
+    class RevokingTranscriber(FakeTranscriber):
+        def transcribe_bytes(self, audio, *, mime_type, max_bytes):
+            result = super().transcribe_bytes(audio, mime_type=mime_type, max_bytes=max_bytes)
+            session.execute(
+                update(ClientSessionRow)
+                .where(ClientSessionRow.human_identity_id == HUMAN_ID)
+                .values(state="REVOKED", revoked_at=NOW + timedelta(seconds=3))
+                .execution_options(synchronize_session=False)
+            )
+            return result
+
+    transcriber = RevokingTranscriber("pare")
+    commands = ClientCommandService(
+        settings=voice_settings(), client_sessions=sessions,
+        speech_transcriber=transcriber,
+    )
+    with pytest.raises(ClientSessionUnauthenticated):
+        commands.transcribe_draft(
+            session, session_token=issued.session_token, client_request_id="revoked-draft",
+            audio=b"synthetic-mp4-bytes", mime_type="audio/mp4",
+            now=NOW + timedelta(seconds=4),
+        )
+    assert transcriber.calls == 1
+    assert session.scalar(select(func.count()).select_from(ClientCommandMessageRow)) == 0
+    assert session.scalar(select(func.count()).select_from(OwnerAutomationControlChangeRow)) == 0

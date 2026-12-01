@@ -62,6 +62,14 @@ class ClientCommandView(BaseModel):
     processed_at: datetime | None
 
 
+class ClientVoiceDraftResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    contract_version: Literal["1"]
+    client_request_id: str = Field(min_length=1, max_length=80)
+    transcript: str = Field(min_length=1, max_length=4000)
+
+
 class ClientCommandListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -230,6 +238,57 @@ def build_client_command_router(
         except tuple(_ERROR_STATUS) as error:
             return _error_response(error)
         return _view(result)
+
+    @router.post(
+        "/api/v1/client/commands/transcribe",
+        response_model=ClientVoiceDraftResponse,
+        responses={
+            401: {"model": ClientCommandErrorResponse},
+            403: {"model": ClientCommandErrorResponse},
+            422: {"model": ClientCommandErrorResponse},
+            503: {"model": ClientCommandErrorResponse},
+        },
+        operation_id="transcribeClientVoiceDraft",
+    )
+    def transcribe_voice_draft(
+        audio: Annotated[
+            bytes,
+            Body(media_type="audio/mp4", max_length=5 * 1024 * 1024),
+        ],
+        client_request_id: Annotated[
+            str,
+            Header(
+                alias="X-Client-Request-Id",
+                min_length=1,
+                max_length=80,
+                pattern=r"^[A-Za-z0-9_.:-]+$",
+            ),
+        ],
+        content_type: Annotated[
+            str,
+            Header(alias="Content-Type", min_length=1, max_length=80),
+        ],
+        credentials: Annotated[
+            HTTPAuthorizationCredentials | None,
+            Security(_BEARER),
+        ],
+        session: Session = Depends(get_session),
+    ) -> ClientVoiceDraftResponse | JSONResponse:
+        try:
+            transcript = service.transcribe_draft(
+                session,
+                session_token=token(credentials),
+                client_request_id=client_request_id,
+                audio=audio,
+                mime_type=content_type,
+            )
+        except tuple(_ERROR_STATUS) as error:
+            return _error_response(error)
+        return ClientVoiceDraftResponse(
+            contract_version="1",
+            client_request_id=client_request_id,
+            transcript=transcript,
+        )
 
     @router.get(
         "/api/v1/client/commands",

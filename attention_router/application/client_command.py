@@ -973,6 +973,57 @@ class ClientCommandService:
             current=current,
         )
 
+    def transcribe_draft(
+        self,
+        session: Session,
+        *,
+        session_token: str | None,
+        client_request_id: str,
+        audio: bytes,
+        mime_type: str,
+        now: datetime | None = None,
+    ) -> str:
+        """Owner-initiated dictation, without command interpretation or persistence."""
+        self._require_enabled()
+        if not self.settings.client_command_voice_enabled:
+            raise ClientCommandVoiceDisabled()
+        current = now or datetime.now(UTC)
+        normalized_mime = mime_type.split(";", 1)[0].strip().casefold()
+        if (
+            not self._valid_request_id(client_request_id)
+            or normalized_mime not in ALLOWED_SPEECH_MIME_TYPES
+            or not audio
+            or len(audio) > self.settings.client_command_voice_max_bytes
+        ):
+            raise ClientCommandVoiceInvalid()
+        bootstrap, session_row, *_ = self._authority(session, session_token, now=current)
+        binding = (
+            bootstrap.human_identity_id, bootstrap.active_tenant_id,
+            bootstrap.device.device_id, session_row.id,
+        )
+        try:
+            result = self.speech_transcriber.transcribe_bytes(
+                audio,
+                mime_type=normalized_mime,
+                max_bytes=self.settings.client_command_voice_max_bytes,
+            )
+            text = self._valid_text(result.transcript)
+        except (SpeechTranscriptionError, ClientCommandInvalid) as exc:
+            raise ClientCommandVoiceUnavailable() from exc
+
+        # Revalidate after the external processing interval. No transcript or audio
+        # is persisted as a command, intent, event, evidence or memory source.
+        session.expire_all()
+        latest, latest_row, *_ = self._authority(
+            session, session_token, now=now or datetime.now(UTC),
+        )
+        if binding != (
+            latest.human_identity_id, latest.active_tenant_id,
+            latest.device.device_id, latest_row.id,
+        ):
+            raise ClientCommandAuthorityRejected()
+        return text
+
     def submit_voice(
         self,
         session: Session,
