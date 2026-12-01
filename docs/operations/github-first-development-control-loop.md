@@ -19,6 +19,12 @@ Uma investigação de falha deve seguir esta ordem:
 
 Nunca usar o runtime como substituto da memória técnica do projeto.
 
+## Fechamento de cada incremento
+
+Cada lacuna corrigida deve resultar em commit publicado no GitHub, com a implementação, os testes pertinentes e a documentação afetada. O registro no PR deve indicar o problema, a alteração, a evidência de validação e o estado das etapas aplicáveis: código publicado, integração, implantação e validação em operação. Etapas sem aplicação naquele incremento devem ser identificadas como não aplicáveis. Código testado não equivale a funcionalidade implantada; pendências devem permanecer explícitas.
+
+A documentação deve ser proporcional à mudança: atualize os arquivos existentes e o registro do PR, sem exigir um documento novo para cada ajuste. Preserve o comportamento já validado e mantenha alterações independentes em incrementos separados. Novas formulações de uma capacidade existente devem reutilizar interpretação, autoridade e execução já disponíveis; infraestrutura adicional precisa corresponder a uma lacuna demonstrada.
+
 ## Antes de usar ferramentas
 
 Uma informação nova do operador não dispara automaticamente uma investigação.
