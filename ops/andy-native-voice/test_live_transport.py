@@ -7,102 +7,65 @@ from live_transport import Delegations, CommandApi, BridgeError, Binding, build_
 class DelegationTests(unittest.TestCase):
     def test_partial_and_duplicate_cannot_execute(self):
         d = Delegations("synthetic")
-        d.feed(
-            {
-                "type": "session.input_transcript.delta",
-                "event_id": "u1",
-                "delta": "Andy, aguarde ",
-                "start_ms": 100,
-                "end_ms": 700,
-            }
-        )
-        a = d.feed(
-            {
-                "type": "session.delegation.created",
-                "event_id": "d1",
-                "offset_ms": 1000,
-                "delegation": {"id": "del_1", "target": "client"},
-            }
-        )
-        b = d.feed(
-            {
-                "type": "session.input_transcript.delta",
-                "event_id": "u2",
-                "delta": "15 minutos para responder.",
-                "start_ms": 700,
-                "end_ms": 1600,
-            }
-        )
-        self.assertNotEqual(a["proposal_id"], b["proposal_id"])
+        d.feed({"type": "session.input_transcript.delta", "event_id": "u1",
+                "delta": "Andy, aguarde ", "start_ms": 100, "end_ms": 700})
+        self.assertIsNone(d.feed({
+            "type": "session.delegation.created", "event_id": "d1", "offset_ms": 1000,
+            "delegation": {"id": "del_1", "target": "client"},
+        }))
+        self.assertIsNone(d.proposal_event())
         with self.assertRaises(BridgeError):
-            d.take(a["proposal_id"])
-        p = d.take(b["proposal_id"])
+            d.take("not-prepared")
+        d.feed({"type": "session.input_transcript.delta", "event_id": "u2",
+                "delta": "15 minutos para responder.", "start_ms": 700, "end_ms": 1600})
+        current = d.apply_selection(d.selection_snapshot(), {
+            "decision": "selected", "first_fragment_id": "u1", "last_fragment_id": "u2",
+        })
+        p = d.take(current["proposal_id"])
         self.assertEqual(p.text, "Andy, aguarde 15 minutos para responder.")
         with self.assertRaises(BridgeError):
-            d.take(b["proposal_id"])
-        self.assertIsNone(
-            d.feed(
-                {
-                    "type": "session.delegation.created",
-                    "event_id": "d2",
-                    "offset_ms": 1600,
-                    "delegation": {"id": "del_1", "target": "client"},
-                }
-            )
-        )
-        self.assertEqual(
-            commentary(p, {"state": "CLARIFICATION_REQUIRED", "response_text": "Qual conversa?"})[
-                "delegation_id"
-            ],
-            "del_1",
-        )
+            d.take(current["proposal_id"])
+        self.assertIsNone(d.feed({
+            "type": "session.delegation.created", "event_id": "d2", "offset_ms": 1600,
+            "delegation": {"id": "del_1", "target": "client"},
+        }))
+        self.assertEqual(commentary(p, {
+            "state": "CLARIFICATION_REQUIRED", "response_text": "Qual conversa?",
+        })["delegation_id"], "del_1")
 
     def test_explicit_prepare_without_provider_delegation(self):
         d = Delegations("synthetic")
-        d.feed(
-            {
-                "type": "session.input_transcript.delta",
-                "event_id": "u1",
-                "delta": "pause",
-                "start_ms": 100,
-                "end_ms": 700,
-            }
-        )
-        first = d.prepare_latest()
-        d.feed(
-            {
-                "type": "session.input_transcript.delta",
-                "event_id": "u2",
-                "delta": " as respostas automáticas",
-                "start_ms": 700,
-                "end_ms": 1600,
-            }
-        )
+        d.feed({"type": "session.input_transcript.delta", "event_id": "u1",
+                "delta": "pause", "start_ms": 100, "end_ms": 700})
+        first = d.apply_selection(d.selection_snapshot(), {
+            "decision": "selected", "first_fragment_id": "u1", "last_fragment_id": "u1",
+        })
+        d.feed({"type": "session.input_transcript.delta", "event_id": "u2",
+                "delta": " as respostas automáticas", "start_ms": 700, "end_ms": 1600})
         with self.assertRaises(BridgeError):
             d.take(first["proposal_id"])
-        second = d.prepare_latest()
+        selection = {"decision": "selected", "first_fragment_id": "u1", "last_fragment_id": "u2"}
+        self.assertFalse(d.revalidate_confirmation(
+            d.selection_snapshot(), selection, first["proposal_id"],
+        ))
+        d.clear_proposal()
+        second = d.apply_selection(d.selection_snapshot(), selection)
         p = d.take(second["proposal_id"])
         self.assertEqual(p.text, "pause as respostas automáticas")
         self.assertIsNone(p.delegation_id)
-        self.assertIsNone(
-            commentary(p, {"state": "COMPLETED", "response_text": "Andy pausada."})["delegation_id"]
-        )
+        self.assertIsNone(commentary(p, {
+            "state": "COMPLETED", "response_text": "Andy pausada.",
+        })["delegation_id"])
         with self.assertRaises(BridgeError):
-            d.prepare_latest()
+            d.selection_snapshot()
 
     def test_output_is_not_command_and_discard(self):
         d = Delegations("synthetic")
         self.assertIsNone(d.feed({"type": "session.output_transcript.delta", "delta": "pare"}))
-        self.assertIsNone(
-            d.feed(
-                {
-                    "type": "session.delegation.created",
-                    "event_id": "d",
-                    "offset_ms": 1000,
-                    "delegation": {"id": "x", "target": "client"},
-                }
-            )
-        )
+        self.assertIsNone(d.feed({
+            "type": "session.delegation.created", "event_id": "d", "offset_ms": 1000,
+            "delegation": {"id": "x", "target": "client"},
+        }))
         d.discard()
         with self.assertRaises(BridgeError):
             d.take("x")

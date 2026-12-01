@@ -200,6 +200,13 @@ def parse_owner_grace_control(text: str) -> OwnerControlParseResult:
             OwnerControlParseStatus.REJECTED,
             reason_code="CONTROL_COMMAND_AMBIGUOUS",
         )
+    # A syntactically valid shorthand plus more text is not a complete command.
+    # Preserve the whole utterance for semantic interpretation, never execute
+    # the prefix. Malformed values and conflicting commands remain rejected.
+    for pattern in _SECONDS_PATTERNS:
+        match = pattern.match(normalized)
+        if match is not None and normalized[match.end():].startswith(" "):
+            return OwnerControlParseResult(OwnerControlParseStatus.NOT_CONTROL_COMMAND)
     return OwnerControlParseResult(
         OwnerControlParseStatus.REJECTED,
         reason_code="CONTROL_COMMAND_INVALID_VALUE",

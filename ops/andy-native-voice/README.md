@@ -20,6 +20,20 @@ tenant, identity, container network or IP is required. Live conversations are
 not imported into memory. Historical acceleration is deferred until a separate
 ingestion and consent contract exists.
 
+Preparing a Live command is an explicit `prepare_command` action. A bounded,
+read-only Responses request selects a contiguous interval of literal input
+fragments from the current session. Delegation events and gaps between captions
+do not delimit commands. The selector does not normalize actions or resolve
+operational ambiguity; the existing Client API owns those decisions and its
+clarification flow.
+
+The displayed proposal stays unchanged during subsequent conversation. If later
+speech exists when the owner confirms, the transport verifies that the same
+literal interval still represents the request before submitting it. Discard and
+session closure invalidate pending selections; confirmed requests are submitted
+once and are not automatically retried. `GENERAL_TASK_PENDING` is not evidence
+of execution, and this transport does not poll for later completion.
+
 Live audio playback and interruption require a native Android consumer of the
 WebSocket events. This backend package does not change the installed APK or the
 existing Grok synthesis integrations.
