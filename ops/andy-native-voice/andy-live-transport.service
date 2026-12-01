@@ -1,0 +1,30 @@
+[Unit]
+Description=Andy native OpenAI Live transport (separate from Client API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/andy-live-transport
+Environment=ANDY_LIVE_ENABLED=0
+EnvironmentFile=-/etc/andy/live-transport/transport.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Provision the already authorized OpenAI credential via the existing secret custody process.
+LoadCredential=openai-api-key:/etc/andy/live-transport/openai-api-key
+ExecStart=/usr/bin/python3 /opt/andy-live-transport/run_live.py
+Restart=no
+TimeoutStopSec=85
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=256M
+LimitNOFILE=256
+
+[Install]
+WantedBy=multi-user.target

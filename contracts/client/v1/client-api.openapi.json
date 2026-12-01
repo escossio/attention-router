@@ -1187,6 +1187,110 @@
         }
       }
     },
+    "/api/v1/client/commands/transcribe": {
+      "post": {
+        "tags": [
+          "client-command"
+        ],
+        "summary": "Transcribe Voice Draft",
+        "operationId": "transcribeClientVoiceDraft",
+        "security": [
+          {
+            "ClientSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Client-Request-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^[A-Za-z0-9_.:-]+$",
+              "title": "X-Client-Request-Id"
+            }
+          },
+          {
+            "name": "Content-Type",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "title": "Content-Type"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "audio/mp4": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "maxLength": 5242880,
+                "title": "Audio"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientVoiceDraftResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCommandErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCommandErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCommandErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCommandErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/client/commands/voice": {
       "post": {
         "tags": [
@@ -2267,6 +2371,35 @@
           "text"
         ],
         "title": "ClientCommandSubmitRequest"
+      },
+      "ClientVoiceDraftResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "contract_version": {
+            "type": "string",
+            "const": "1",
+            "title": "Contract Version"
+          },
+          "client_request_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "title": "Client Request Id"
+          },
+          "transcript": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "title": "Transcript"
+          }
+        },
+        "type": "object",
+        "required": [
+          "contract_version",
+          "client_request_id",
+          "transcript"
+        ],
+        "title": "ClientVoiceDraftResponse"
       },
       "ClientCommandView": {
         "properties": {
