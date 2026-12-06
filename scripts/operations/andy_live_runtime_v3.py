@@ -20,6 +20,10 @@ from scripts.forensics.andy_worker_composition_snapshot import baseline_checks
 
 
 ROLES = ("base", "otel", "otel_e2e", "execution", "groups", "visitor_recovery")
+COMPOSE_INPUT_FORMATS = {
+    "ordered-overlays-v1": ROLES,
+    "single-snapshot-v1": ("snapshot",),
+}
 CRITICAL = (
     "AGENT_DECISION_DEFAULT_BLUEPRINT_ID",
     "AGENT_DECISION_DEFAULT_VISITOR_ONLY",
@@ -171,9 +175,16 @@ def load_manifest(*, previous: bool = False) -> dict:
 
 
 def compose_command(manifest: dict, *, previous: bool = False) -> list[str]:
+    input_format = manifest.get("compose_input_format", "ordered-overlays-v1")
+    require(type(input_format) is str and input_format in COMPOSE_INPUT_FORMATS,
+            "COMPOSE_INPUT_FORMAT_INVALID")
+    require(input_format != "single-snapshot-v1"
+            or manifest.get("schema_version") == "andy-live-worker-lifecycle-v3",
+            "COMPOSE_INPUT_FORMAT_SCHEMA_INVALID")
+    roles = COMPOSE_INPUT_FORMATS[input_format]
     files = manifest.get("compose_files")
-    require(type(files) is list and len(files) == len(ROLES), "COMPOSE_INPUT_COUNT_INVALID")
-    require([row.get("role") for row in files] == list(ROLES), "COMPOSE_INPUT_ORDER_INVALID")
+    require(type(files) is list and len(files) == len(roles), "COMPOSE_INPUT_COUNT_INVALID")
+    require([row.get("role") for row in files] == list(roles), "COMPOSE_INPUT_ORDER_INVALID")
     paths = [row.get("path") for row in files]
     require(all(type(path) is str and Path(path).is_absolute() for path in paths) and len(set(paths)) == len(paths), "COMPOSE_PATH_INVALID")
     if not previous:
