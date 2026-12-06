@@ -1,8 +1,9 @@
 # Lifecycle V3: explicit Compose input formats
 
-Status: uninstalled candidate extension. This document describes a versioned
-input contract and synthetic validation. It does not certify a production boot,
-authorize a deployment, or amend any historical certification.
+Status: published extension under review in PR #491, stacked on PR #399.
+A bounded operational recovery was applied on 6 December 2026 as recorded below;
+integration into main remains pending. This document does not authorize another
+deployment, certify a subsequent reboot, or amend historical certification.
 
 ## Why an explicit format is needed
 
@@ -82,10 +83,28 @@ the head of PR #399 when inspected. That PR was open and not integrated into
 main. Its independent Worker/Transport image pins and idempotent healthy boot
 are prerequisites, not changes introduced by this extension.
 
-A future publication must identify that dependency explicitly: either stack a
-reviewed change on PR #399 or reconcile both changes with a verified main and
-rerun the affected checks. A passing local candidate is not an integrated
+PR #491 publishes this increment on top of PR #399. Integration must preserve
+that dependency or explicitly reconcile both changes with a verified main and
+rerun the affected checks. A published, tested branch is not an integrated
 release. Historical boot-certification documents remain unmodified.
+
+## Bounded operational recovery: 6 December 2026
+
+The control package from commit 1256bec66f9838d68b11fb89aea5b62e07ed8b48 was
+installed separately with its private manifest after 69 directed synthetic tests,
+lint, an independent review and byte-for-byte verification of the published
+files. The prior package and boot defaults were preserved. All original tests
+remained unchanged.
+
+The read-only preflight returned status=ok, then the systemd reconciler completed
+with mode=reconcile and status=ok. The six examined core containers retained
+their IDs, images, start times and restart counts. The input-format change did
+not require replacing the active runtime. No reboot or real message/audio
+delivery was part of this verification; future boot certification remains open.
+
+This operational application is separate from integration of PRs #399 and #491.
+The new branch's GitHub workflow certification was not claimed: no workflow run
+was reported for this stacked draft at the time of the recovery record.
 
 ## Andy purpose, context and authority
 
