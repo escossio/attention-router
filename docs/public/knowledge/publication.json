@@ -14,6 +14,10 @@
         "en": "76b6b6b5b6077ff3dee605c3b3dfe45d317ec195fce098a93da80122e4b67f36",
         "pt-BR": "aa044e8796f5eb0c18aac41957fcb7214adea326de431c10c30c19f683d82bca"
       }
+    },
+    "container-isolation": {
+      "status": "review",
+      "approved_sha256": {}
     }
   }
 }
