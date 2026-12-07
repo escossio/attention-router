@@ -16,8 +16,11 @@
       }
     },
     "container-isolation": {
-      "status": "review",
-      "approved_sha256": {}
+      "status": "approved",
+      "approved_sha256": {
+        "en": "3a18ec0ece832e201f613da24dd0837a76021e0dd264dd93148b5d464f9b9edd",
+        "pt-BR": "72e5474d75b7e1a8820ebfceb76af71d8e30c0175593328625b43e0d6f9e457b"
+      }
     }
   }
 }
