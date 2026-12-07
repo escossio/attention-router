@@ -5,6 +5,16 @@ on:
     branches: [main]
     paths:
       - 'docs/site/**'
+      - 'docs/public/knowledge/**'
+      - 'docs/assets/social-preview.png'
+      - 'docs/assets/demo/attention-router-demo.mp4'
+      - 'docs/assets/demo/attention-router-demo-poster.png'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'docs/site/**'
+      - 'docs/public/knowledge/**'
       - 'docs/assets/social-preview.png'
       - 'docs/assets/demo/attention-router-demo.mp4'
       - 'docs/assets/demo/attention-router-demo-poster.png'
@@ -15,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -25,18 +35,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install isolated documentation renderer
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/knowledge-venv"
+          "$RUNNER_TEMP/knowledge-venv/bin/python" -m pip install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes -r docs/site/knowledge-requirements.txt
+      - name: Validate publication boundaries
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/knowledge-venv/bin/python" -m unittest discover -s docs/site -p test_knowledge.py -v
+      - name: Assemble review-only preview
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/knowledge-venv/bin/python" docs/site/build_knowledge.py --preview --output _knowledge_preview --wiki-output _wiki_preview
       - name: Assemble static site
         run: |
           set -euo pipefail
-          mkdir -p _site/assets/demo
-          cp docs/site/index.html docs/site/style.css _site/
-          cp docs/assets/social-preview.png _site/assets/
-          cp docs/assets/demo/attention-router-demo.mp4 docs/assets/demo/attention-router-demo-poster.png _site/assets/demo/
+          "$RUNNER_TEMP/knowledge-venv/bin/python" docs/site/build_knowledge.py --output _site
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           path: _site
   deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
