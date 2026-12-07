@@ -24,9 +24,26 @@ Fonte: [invariante de comunicação e posicionamento](https://github.com/escossi
 
 ## Há evidências de engenharia das camadas inferiores?
 
-O registro de 25/11/2026 relata 33 verificações laboratoriais aprovadas: namespaces, VLANs sintéticas, macvlan, roteamento e firewall (11/11); conector de destino fixo via socket Unix (12/12); ativação, isolamento e recuperação pelo systemd (10/10). Em uma intervenção controlada posterior, o health público passou de HTTP 502 a HTTP 200 e a captura confirmou o percurso no trunk. Houve rollback de uma tentativa anterior. O registro não certifica todos os fluxos, o boot ou a entrega de mensagens.
+É necessário distinguir os tipos de evidência. Os registros abaixo são evidências de engenharia produzidas pelo próprio projeto, não certificação independente ou acreditada. Uma entrada ou topologia de teste sintética não torna simulada a execução de código real ou de mecanismos do sistema operacional. Um teste de laboratório bem-sucedido, por si só, não comprova operação de serviços em produção.
+
+O registro de 25/11/2026 relata 33 verificações laboratoriais aprovadas: namespaces, VLANs sintéticas, macvlan, roteamento e firewall (11/11); conector de destino fixo via socket Unix (12/12); ativação, isolamento e recuperação pelo systemd (10/10). A topologia de teste e o corpo HTTP eram sintéticos; o registro relata ativação real pelo systemd e execução de mecanismos de rede Linux em laboratório isolado. Nenhum enlace físico produtivo foi conectado.
+
+**Validação operacional controlada (25/11/2026):** a intervenção separada em produção relata uma primeira tentativa rejeitada com rollback verificado, seguida de 11/11 verificações de posicionamento e 8/8 verificações pós-mudança. O health público passou de HTTP 502 a HTTP 200, a resposta coincidiu por hash com a do conector local e a captura confirmou o percurso no trunk físico. Dezenove outras origens mantiveram seus resultados anteriores, dez das quais já apresentavam erros. Nenhuma operação de negócio ou webhook foi disparado. Isso constitui evidência da recuperação de conectividade ensaiada, não certificação de todos os fluxos, boot, entrega de mensagens ou prontidão de produção. Os scripts completos do laboratório histórico e a evidência operacional bruta permanecem privados conforme o checkpoint; a reprodução independente pública daquele ensaio exato continua pendente.
 
 Fonte: [checkpoint de engenharia #472](https://github.com/escossio/attention-router/issues/472).
+
+**Verificações executáveis reproduzíveis, distintas do ensaio histórico:** o pacote versionado ROC-NETWORK/OSI testa a lógica real de classificação de topologia e descoberta utilizando dados de teste. Em um checkout limpo do commit `52d88a80268fd1bc34ed6c52b234afb994f03ffa`, os comandos abaixo foram verificados em 07/12/2026 com Python 3.11.2 e Node.js 22.23.2. Execute-os a partir da raiz do repositório; não são necessários segredos de produção nem acesso ao roteador.
+
+```sh
+cd ops/observability/network-osi
+node test_discovery.cjs
+PYTHONPATH=../../provisioning/andy-ops-panel python3 -m unittest discover -s . -p 'test_*.py'
+python3 -m py_compile *.py
+```
+
+Resultado observado: dados de teste de descoberta PASS, 4/4 testes Python PASS, compilação PASS. Os testes abrangem topologia incompleta ou inconsistente, classificação de estados de vizinhança e validação de URLs do painel, não coleta SNMP ao vivo ou encaminhamento físico. O comando unittest sem qualificação do pacote falhou ao importar um módulo do painel em um checkout limpo; o caminho explícito de módulos acima resolve essa falha de reprodução sem modificar código da aplicação.
+
+Fontes: [pacote ROC-NETWORK/OSI](https://github.com/escossio/attention-router/blob/52d88a80268fd1bc34ed6c52b234afb994f03ffa/ops/observability/network-osi/README.md), [testes de topologia](https://github.com/escossio/attention-router/blob/52d88a80268fd1bc34ed6c52b234afb994f03ffa/ops/observability/network-osi/test_topology.py), [testes de descoberta](https://github.com/escossio/attention-router/blob/52d88a80268fd1bc34ed6c52b234afb994f03ffa/ops/observability/network-osi/test_discovery.cjs), [testes do painel](https://github.com/escossio/attention-router/blob/52d88a80268fd1bc34ed6c52b234afb994f03ffa/ops/observability/network-osi/test_panel.py).
 
 ## Como são investigadas perdas e desempenho de rede?
 
@@ -38,7 +55,7 @@ Fontes: [revalidação de captura](https://github.com/escossio/attention-router/
 
 ## O que permanece em aberto?
 
-A portabilidade integral, a certificação de boot, a reconciliação de alterações operacionais e a migração da captura para OCI possuem gates próprios. A maturidade de cada capacidade deve ser avaliada separadamente como documentação, implementação, teste, integração, demonstração e validação operacional. O projeto permanece public prerelease conforme a documentação de referência.
+A portabilidade integral, a certificação de boot, a reconciliação de alterações operacionais e a migração da captura para OCI possuem gates próprios. A maturidade de cada capacidade deve ser avaliada separadamente como documentação, implementação, teste, integração, demonstração e validação operacional. O projeto permanece public prerelease conforme a documentação de referência. A reprodução independente de alegações operacionais exige protocolo definido, versões identificadas, baseline e resultados esperados, casos positivos e negativos, evidência bruta com divulgação controlada e procedimento de rollback. Resumos públicos não equivalem a atestação de terceiros. Um futuro avaliador pode começar pelas verificações executáveis acima e depois reproduzir ensaios controlados de rede e recuperação em ambiente separado e autorizado.
 
 Fontes: [gate global de portabilidade #320](https://github.com/escossio/attention-router/issues/320), [captura #325](https://github.com/escossio/attention-router/issues/325), [checkpoint #472](https://github.com/escossio/attention-router/issues/472), [README de referência](https://github.com/escossio/attention-router/blob/cc1f0c357ed7e14f704a5107e5d9e00cbe35bcac/README.md).
 
