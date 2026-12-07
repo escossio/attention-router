@@ -12,7 +12,11 @@ Attention Router is an open-source, policy-aware agent runtime that separates wh
 
 **Explore:** [Project website](https://escossio.github.io/attention-router/) · [Engineering Wiki](https://github.com/escossio/attention-router/wiki) · [Network architecture and placement contract](docs/architecture/container-communication-network-placement-v1.md) · [Illustrated 90-second demo](docs/demo.md) · [Architecture and trust boundaries](docs/architecture/overview.md) · [Local quick start](#quick-start-local-core-no-providers)
 
-**Reviewed technical knowledge:** [Infrastructure and network architecture (EN)](https://escossio.github.io/attention-router/network/) · [Infraestrutura e arquitetura de rede (PT-BR)](https://escossio.github.io/attention-router/pt-br/network/) · [Evidence and independent reproduction methodology](docs/public/knowledge/README.md) · [Sitemap](https://escossio.github.io/attention-router/sitemap.xml)
+**Reviewed technical knowledge:**
+
+- Infrastructure and network architecture: [EN](https://escossio.github.io/attention-router/network/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/network/)
+- Logical architecture and execution environments: [EN](https://escossio.github.io/attention-router/execution-environments/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/execution-environments/)
+- [Evidence and independent reproduction methodology](docs/public/knowledge/README.md) · [Sitemap](https://escossio.github.io/attention-router/sitemap.xml)
 
 **Status: public prerelease.** The public demo is scripted, synthetic and provider-free. It illustrates the architecture; it does not execute a live authorization flow or establish production readiness.
 
