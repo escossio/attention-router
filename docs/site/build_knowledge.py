@@ -58,6 +58,22 @@ ENVIRONMENT_LANGS = {
         "description": "Responsabilidades lógicas, ambientes de execução, isolamento, implantação portátil e testes reproduzíveis do Attention Router.",
     },
 }
+CONTAINER_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "container-isolation/",
+        "other": "../pt-br/container-isolation/",
+        "title": "Containerization and component isolation | Attention Router",
+        "description": "Attention Router container contracts, process privileges, network and socket boundaries, persistent state and lifecycle evidence.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/container-isolation/",
+        "other": "../../container-isolation/",
+        "title": "Containerização e isolamento de componentes | Attention Router",
+        "description": "Contratos de containers, privilégios de processos, fronteiras de rede e sockets, estado persistente e evidências de ciclo de vida do Attention Router.",
+    },
+}
 DOMAINS = {
     "network": {
         "langs": LANGS,
@@ -78,6 +94,18 @@ DOMAINS = {
         "wiki": {
             "en": "Infrastructure-Logical-architecture.md",
             "pt-BR": "Infraestrutura-Arquitetura-lógica.md",
+        },
+    },
+    "container-isolation": {
+        "langs": CONTAINER_LANGS,
+        "anchors": ("container-first", "process-privileges", "network-and-sockets",
+                    "persistent-state", "artifact-and-lifecycle", "reproducible-contracts",
+                    "open-gates-and-sources"),
+        "home_topic": "Containerization and component isolation",
+        "home_labels": {"en": "Container isolation (EN)", "pt-BR": "Isolamento de containers (PT-BR)"},
+        "wiki": {
+            "en": "Infrastructure-Container-isolation.md",
+            "pt-BR": "Infraestrutura-Containers-e-ambientes.md",
         },
     },
 }

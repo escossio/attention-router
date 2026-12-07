@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
+from itertools import combinations
 import json
 from pathlib import Path
 import shutil
@@ -226,14 +227,15 @@ class KnowledgePublication(unittest.TestCase):
         both = self.work / "both"
         build(self.root, both)
         published = tree(both)
-        routes = {v["route"] + "index.html" for d in DOMAINS.values() for v in d["langs"].values()}
+        selected = ("network", "execution-environments")
+        routes = {v["route"] + "index.html" for domain in selected for v in DOMAINS[domain]["langs"].values()}
         self.assertEqual(set(published), set(BASE_FILES.values()) | routes | {"sitemap.xml"})
         self.assertEqual(published["network/index.html"], first["network/index.html"])
         self.assertEqual(published["pt-br/network/index.html"], first["pt-br/network/index.html"])
         self.assertIn(b"execution-environments/", published["index.html"])
         ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
         self.assertEqual({e.text for e in ET.parse(both / "sitemap.xml").findall(".//s:loc", ns)},
-                         {BASE, *(BASE + v["route"] for d in DOMAINS.values() for v in d["langs"].values())})
+                         {BASE, *(BASE + v["route"] for domain in selected for v in DOMAINS[domain]["langs"].values())})
         self.review("execution-environments")
         restored = self.work / "restored"
         build(self.root, restored)
@@ -302,6 +304,110 @@ class KnowledgePublication(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 build(self.root, self.out)
             self.assertFalse(self.out.exists())
+
+    def test_all_domain_approval_combinations_publish_only_selected_routes(self):
+        # Each domain must remain independent, including future allowlisted domains.
+        reference_pages = {}
+        for size in range(len(DOMAINS) + 1):
+            for selected in combinations(DOMAINS, size):
+                with self.subTest(selected=selected):
+                    for domain in DOMAINS:
+                        self.review(domain)
+                    for domain in selected:
+                        self.approve(domain)
+                    out = self.work / ("subset-" + "-".join(selected))
+                    result = build(self.root, out)
+                    published = tree(out)
+                    expected = set(BASE_FILES.values())
+                    if selected:
+                        expected.add("sitemap.xml")
+                    for domain in selected:
+                        expected.update(v["route"] + "index.html" for v in DOMAINS[domain]["langs"].values())
+                    self.assertEqual(set(published), expected)
+                    self.assertEqual(result, "approved-release" if selected else "baseline-only")
+                    if not selected:
+                        self.assertEqual(published, {d: (self.root / s).read_bytes() for s, d in BASE_FILES.items()})
+                    home = Page(out / "index.html")
+                    for domain, cfg in DOMAINS.items():
+                        for lang, c in cfg["langs"].items():
+                            route = c["route"]
+                            path = route + "index.html"
+                            self.assertEqual(bool(home.select("a", href=route)), domain in selected)
+                            if domain not in selected:
+                                self.assertNotIn(path, published)
+                                continue
+                            if path in reference_pages:
+                                self.assertEqual(published[path], reference_pages[path])
+                            else:
+                                reference_pages[path] = published[path]
+                            page = Page(out / path)
+                            self.assertFalse(page.select("meta", name="robots"))
+                            self.assertEqual(page.select("link", rel="canonical")[0]["href"], BASE + route)
+                            self.assertEqual(page.select("meta", name="editorial-source-sha256")[0]["content"],
+                                             digest((self.root / source_path(lang, domain)).read_bytes()))
+                    if selected:
+                        ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+                        self.assertEqual({e.text for e in ET.parse(out / "sitemap.xml").findall(".//s:loc", ns)},
+                                         {BASE, *(BASE + v["route"] for domain in selected
+                                                  for v in DOMAINS[domain]["langs"].values())})
+
+    def test_third_domain_review_and_withdrawal_preserve_two_domain_release(self):
+        self.approve("network")
+        self.approve("execution-environments")
+        build(self.root, self.out)
+        baseline = tree(self.out)
+        domain = "container-isolation"
+        p = self.root / source_path("en", domain)
+        p.write_bytes(p.read_bytes() + b"\nReview-only edit.\n")
+        edited = self.work / "edited"
+        build(self.root, edited)
+        self.assertEqual(tree(edited), baseline)
+        self.approve(domain)
+        both = self.work / "all"
+        build(self.root, both)
+        self.assertEqual(len(tree(both)), len(baseline) + 2)
+        for path, data in baseline.items():
+            if path not in ("index.html", "sitemap.xml"):
+                self.assertEqual(tree(both)[path], data)
+        self.review(domain)
+        restored = self.work / "restored"
+        build(self.root, restored)
+        self.assertEqual(tree(restored), baseline)
+
+    def test_every_domain_requires_exact_pair_before_any_output(self):
+        for domain in DOMAINS:
+            self.approve(domain)
+        for domain in DOMAINS:
+            p = self.root / source_path("pt-BR", domain)
+            original = p.read_bytes()
+            with self.subTest(domain=domain):
+                p.write_bytes(original + b"\nChanged after approval.\n")
+                with self.assertRaisesRegex(ValueError, "changed after approval"):
+                    build(self.root, self.out)
+                self.assertFalse(self.out.exists())
+                p.write_bytes(original)
+                config = self.read_config()
+                saved = config["domains"][domain]["approved_sha256"].pop("en")
+                self.write_config(config)
+                with self.assertRaisesRegex(ValueError, "changed after approval"):
+                    build(self.root, self.out, preview=True)
+                self.assertFalse(self.out.exists())
+                config["domains"][domain]["approved_sha256"]["en"] = saved
+                self.write_config(config)
+
+    def test_domain_configuration_has_unique_routes_and_wiki_pages(self):
+        routes = [v["route"] for cfg in DOMAINS.values() for v in cfg["langs"].values()]
+        wiki = [name for cfg in DOMAINS.values() for name in cfg["wiki"].values()]
+        self.assertEqual(len(routes), len(set(routes)))
+        self.assertEqual(len(wiki), len(set(wiki)))
+        for domain, cfg in DOMAINS.items():
+            self.assertEqual(set(cfg["langs"]), {"en", "pt-BR"})
+            self.assertEqual(set(cfg["wiki"]), {"en", "pt-BR"})
+            self.assertEqual(len(cfg["anchors"]), len(set(cfg["anchors"])))
+            for lang, c in cfg["langs"].items():
+                self.assertEqual(c["route"], ("" if lang == "en" else "pt-br/") + domain + "/")
+                self.assertEqual(source_path(lang, domain).as_posix(),
+                                 f"docs/public/knowledge/{domain}/{lang}.md")
 
     def test_invalid_home_marker_fails_before_writing_release(self):
         self.approve("network")
