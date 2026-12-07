@@ -1,8 +1,16 @@
 {
-  "schema": 1,
-  "status": "approved",
-  "approved_sha256": {
-    "en": "1e8e8461582b210bfef64ae3588bd479388352058de8e751582c8be10e6eca63",
-    "pt-BR": "16177013093cf2c4302e629697626e1c19b4b758588f14f70ead12bb8c6090fd"
+  "schema": 2,
+  "domains": {
+    "network": {
+      "status": "approved",
+      "approved_sha256": {
+        "en": "1e8e8461582b210bfef64ae3588bd479388352058de8e751582c8be10e6eca63",
+        "pt-BR": "16177013093cf2c4302e629697626e1c19b4b758588f14f70ead12bb8c6090fd"
+      }
+    },
+    "execution-environments": {
+      "status": "review",
+      "approved_sha256": {}
+    }
   }
 }

@@ -1,7 +1,7 @@
 """Build the existing Pages site, with a strictly allowlisted knowledge section.
 
-Review builds do not enter the deploy artifact. An explicit approved manifest
-with both editorial source digests is required for indexable Pages publication.
+Review builds do not enter the deploy artifact. Each allowlisted domain needs
+its own approval with both editorial source digests for Pages publication.
 No Wiki checkout, remote access, or write operation is performed by this script.
 """
 from __future__ import annotations
@@ -41,6 +41,46 @@ LANGS = {
     },
 }
 ANCHORS = ("reference-architecture", "network-placement", "network-and-authority", "lower-layer-evidence", "loss-and-performance", "open-gates", "sources")
+# Domain configuration is code-owned, never accepted from arbitrary manifest paths.
+ENVIRONMENT_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "execution-environments/",
+        "other": "../pt-br/execution-environments/",
+        "title": "Logical architecture and execution environments | Attention Router",
+        "description": "Attention Router logical responsibilities, execution environments, isolation, portable deployment and reproducible contract tests.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/execution-environments/",
+        "other": "../../execution-environments/",
+        "title": "Arquitetura lógica e ambientes de execução | Attention Router",
+        "description": "Responsabilidades lógicas, ambientes de execução, isolamento, implantação portátil e testes reproduzíveis do Attention Router.",
+    },
+}
+DOMAINS = {
+    "network": {
+        "langs": LANGS,
+        "anchors": ANCHORS,
+        "home_topic": "Network placement, physical reference architecture",
+        "home_labels": {"en": "Network architecture (EN)", "pt-BR": "Arquitetura de rede (PT-BR)"},
+        "wiki": {
+            "en": "Infrastructure-Network-architecture.md",
+            "pt-BR": "Infraestrutura-Redes-e-comunicação.md",
+        },
+    },
+    "execution-environments": {
+        "langs": ENVIRONMENT_LANGS,
+        "anchors": ("logical-responsibilities", "execution-environments", "isolation-and-authority",
+                    "isolation-evidence", "reproducible-contracts", "portability-and-open-gates", "sources"),
+        "home_topic": "Logical responsibilities, execution environments",
+        "home_labels": {"en": "Execution environments (EN)", "pt-BR": "Ambientes de execução (PT-BR)"},
+        "wiki": {
+            "en": "Infrastructure-Logical-architecture.md",
+            "pt-BR": "Infraestrutura-Arquitetura-lógica.md",
+        },
+    },
+}
 BASE_FILES = {
     "docs/site/index.html": "index.html",
     "docs/site/style.css": "style.css",
@@ -53,8 +93,10 @@ PRIVATE_PATTERNS = re.compile(r"\b(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01]))\
 PAGE_CSS = """.knowledge{width:min(900px,calc(100% - 40px));margin:auto;padding:2rem 0 4rem;font-size:1.1rem;line-height:1.65}.knowledge h1{font-size:clamp(2.1rem,5vw,3.5rem);line-height:1.15;letter-spacing:-.03em}.knowledge h2{font-size:1.5rem;line-height:1.3;border-top:1px solid var(--line);padding-top:1.4rem;margin-top:2.2rem;scroll-margin-top:1rem}.knowledge p{max-width:78ch}.knowledge a,.knowledge-nav a{text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}.knowledge-nav{display:flex;flex-wrap:wrap;gap:1rem;padding:1.25rem 0;border-bottom:1px solid var(--line)}.review-notice{padding:.7rem 1rem;border-left:3px solid #f0c77a;color:#f5da9e;background:var(--panel)}a:focus-visible{outline:3px solid #f0c77a;outline-offset:3px}.knowledge-footer{overflow-wrap:anywhere}.knowledge-footer code{font-size:.8rem}"""
 
 
-def source_path(lang: str) -> Path:
-    return KNOWLEDGE / "network" / f"{lang}.md"
+def source_path(lang: str, domain: str = "network") -> Path:
+    if domain not in DOMAINS or lang not in DOMAINS[domain]["langs"]:
+        raise ValueError("Unknown editorial domain or language")
+    return KNOWLEDGE / domain / f"{lang}.md"
 
 
 def digest(data: bytes) -> str:
@@ -62,15 +104,16 @@ def digest(data: bytes) -> str:
 
 
 class ArticleRenderer(mistune.HTMLRenderer):
-    def __init__(self):
+    def __init__(self, anchors):
         super().__init__(escape=True)
+        self.anchors = anchors
         self.section = 0
 
     def heading(self, text: str, level: int, **attrs) -> str:
         if level == 2:
-            if self.section >= len(ANCHORS):
+            if self.section >= len(self.anchors):
                 raise ValueError("Unexpected heading in approved article layout")
-            attrs["id"] = ANCHORS[self.section]
+            attrs["id"] = self.anchors[self.section]
             self.section += 1
         return super().heading(text, level, **attrs)
 
@@ -101,35 +144,56 @@ class SourceAudit(HTMLParser):
         self.visible.append(data)
 
 
-def article_html(source: bytes) -> str:
+def article_html(source: bytes, domain: str = "network") -> str:
     text = source.decode("utf-8")
-    renderer = ArticleRenderer()
+    anchors = DOMAINS[domain]["anchors"]
+    renderer = ArticleRenderer(anchors)
     article = mistune.create_markdown(renderer=renderer)(text)
     audit = SourceAudit()
     audit.feed(article)
-    if audit.h1 != 1 or audit.h2 != len(ANCHORS) or audit.links < 10:
+    if audit.h1 != 1 or audit.h2 != len(anchors) or audit.links < 10:
         raise ValueError("Article structure or evidence references incomplete")
     if PRIVATE_PATTERNS.search(text) or PRIVATE_PATTERNS.search(" ".join(audit.visible)):
         raise ValueError("Potential private detail in article; manual review required")
     return article
 
 
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate publication manifest key")
+        result[key] = value
+    return result
+
+
 def load_sources(root: Path):
-    config = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-    if set(config) != {"schema", "status", "approved_sha256"} or config["schema"] != 1:
+    config = json.loads((root / MANIFEST).read_text(encoding="utf-8"),
+                        object_pairs_hook=unique_keys)
+    if (not isinstance(config, dict) or set(config) != {"schema", "domains"}
+            or type(config["schema"]) is not int or config["schema"] != 2
+            or not isinstance(config["domains"], dict)
+            or set(config["domains"]) != set(DOMAINS)):
         raise ValueError("Invalid publication manifest")
-    sources = {lang: (root / source_path(lang)).read_bytes() for lang in LANGS}
-    hashes = {lang: digest(data) for lang, data in sources.items()}
-    if config["status"] == "review":
-        if config["approved_sha256"] != {}:
-            raise ValueError("Review manifest must not carry approvals")
-    elif config["status"] == "approved":
-        if config["approved_sha256"] != hashes:
-            raise ValueError("Editorial source changed after approval; review again")
-    else:
-        raise ValueError("Unknown publication state")
-    rendered = {lang: article_html(source) for lang, source in sources.items()}
-    return config["status"], sources, hashes, rendered
+    results = {}
+    for domain, domain_config in DOMAINS.items():
+        entry = config["domains"][domain]
+        if not isinstance(entry, dict) or set(entry) != {"status", "approved_sha256"}:
+            raise ValueError("Invalid domain manifest")
+        sources = {lang: (root / source_path(lang, domain)).read_bytes()
+                   for lang in domain_config["langs"]}
+        hashes = {lang: digest(data) for lang, data in sources.items()}
+        if entry["status"] == "review":
+            if entry["approved_sha256"] != {}:
+                raise ValueError("Review manifest must not carry approvals")
+        elif entry["status"] == "approved":
+            if entry["approved_sha256"] != hashes:
+                raise ValueError("Editorial source changed after approval; review again")
+        else:
+            raise ValueError("Unknown publication state")
+        rendered = {lang: article_html(source, domain) for lang, source in sources.items()}
+        results[domain] = (entry["status"], sources, hashes, rendered)
+    return results
 
 
 def ensure_empty_output(root: Path, output: Path) -> Path:
@@ -141,10 +205,12 @@ def ensure_empty_output(root: Path, output: Path) -> Path:
     return output
 
 
-def render_page(lang: str, article: str, sha: str, preview: bool) -> str:
-    cfg = LANGS[lang]
+def render_page(lang: str, article: str, sha: str, preview: bool,
+                domain: str = "network") -> str:
+    langs = DOMAINS[domain]["langs"]
+    cfg = langs[lang]
     other_lang = "pt-BR" if lang == "en" else "en"
-    alternates = "\n".join(f'<link rel="alternate" hreflang="{lang_code}" href="{BASE}{v["route"]}">' for lang_code, v in LANGS.items())
+    alternates = "\n".join(f'<link rel="alternate" hreflang="{lang_code}" href="{BASE}{v["route"]}">' for lang_code, v in langs.items())
     robots = '<meta name="robots" content="noindex, nofollow">' if preview else ''
     notice = f'<aside class="review-notice">{html.escape(cfg["notice"])}</aside>' if preview else ''
     # The footer points to the editorial path; the article SHA identifies the exact bytes.
@@ -156,25 +222,42 @@ def render_page(lang: str, article: str, sha: str, preview: bool) -> str:
 {alternates}
 {robots}<meta name="editorial-source-sha256" content="{sha}"><link rel="stylesheet" href="{cfg['css']}"><style>{PAGE_CSS}</style></head>
 <body><header class="wrap"><nav class="knowledge-nav" aria-label="{cfg['nav_label']}"><a href="{cfg['home']}">{cfg['home_label']}</a><a href="{cfg['other']}" hreflang="{other_lang}">{cfg['other_label']}</a><a href="{REPO}/wiki">Wiki</a></nav></header>
-<main class="knowledge">{notice}{article}</main><footer class="wrap knowledge-footer"><a href="{REPO}/blob/main/{source_path(lang).as_posix()}">{cfg['source_label']}</a><span>SHA-256: <code>{sha}</code></span></footer></body></html>'''
+<main class="knowledge">{notice}{article}</main><footer class="wrap knowledge-footer"><a href="{REPO}/blob/main/{source_path(lang, domain).as_posix()}">{cfg['source_label']}</a><span>SHA-256: <code>{sha}</code></span></footer></body></html>'''
 
 
-def add_home_navigation(index: str, preview: bool) -> str:
+def add_home_navigation(index: str, preview: bool, selected: tuple[str, ...]) -> str:
     marker = "    <section class=\"section demo wrap\" id=\"demo\">"
     if index.count(marker) != 1:
         raise ValueError("Existing site changed; review navigation placement")
-    section = f'''    <section class="section wrap" id="technical-knowledge"><p class="eyebrow">ENGINEERING KNOWLEDGE</p><h2>Explore the system from the infrastructure up.</h2><p class="copy">Network placement, physical reference architecture, trust boundaries and dated engineering evidence.</p><div class="actions"><a class="button primary" href="network/">Network architecture (EN)</a><a class="button" href="pt-br/network/" lang="pt-BR">Arquitetura de rede (PT-BR)</a><a class="button" href="{REPO}/wiki">Engineering Wiki</a></div></section>\n'''
+    topics = [DOMAINS[domain]["home_topic"] for domain in selected]
+    description = ", ".join([topics[0], *(topic[0].lower() + topic[1:] for topic in topics[1:]),
+                             "trust boundaries and dated engineering evidence."])
+    links = []
+    for domain in selected:
+        cfg = DOMAINS[domain]
+        for lang, lang_config in cfg["langs"].items():
+            primary = " primary" if not links else ""
+            language = f' lang="{lang}"' if lang != "en" else ""
+            label = html.escape(cfg["home_labels"][lang])
+            links.append(f'<a class="button{primary}" href="{lang_config["route"]}"{language}>{label}</a>')
+    links.append(f'<a class="button" href="{REPO}/wiki">Engineering Wiki</a>')
+    section = (
+        '    <section class="section wrap" id="technical-knowledge"><p class="eyebrow">ENGINEERING KNOWLEDGE</p>'
+        '<h2>Explore the system from the infrastructure up.</h2>'
+        f'<p class="copy">{html.escape(description)}</p><div class="actions">{"".join(links)}</div></section>\n'
+    )
     result = index.replace(marker, section + marker, 1)
     if preview:
         result = result.replace("</head>", '<meta name="robots" content="noindex, nofollow"></head>', 1)
     return result
 
 
-def write_sitemap(output: Path):
+def write_sitemap(output: Path, selected: tuple[str, ...]):
     ns = "http://www.sitemaps.org/schemas/sitemap/0.9"
     ET.register_namespace("", ns)
     tree = ET.Element(f"{{{ns}}}urlset")
-    for route in ["", *(cfg["route"] for cfg in LANGS.values())]:
+    routes = [cfg["route"] for domain in selected for cfg in DOMAINS[domain]["langs"].values()]
+    for route in ["", *routes]:
         ET.SubElement(ET.SubElement(tree, f"{{{ns}}}url"), f"{{{ns}}}loc").text = BASE + route
     ET.ElementTree(tree).write(output / "sitemap.xml", encoding="utf-8", xml_declaration=True)
 
@@ -188,31 +271,40 @@ def build(root: Path, output: Path, *, preview: bool = False, wiki_output: Path 
         wiki_output = ensure_empty_output(root, wiki_output)
         if wiki_output == output or wiki_output in output.parents or output in wiki_output.parents:
             raise ValueError("Wiki draft must be outside the Pages tree")
-    status, sources, hashes, rendered = load_sources(root)
+    domains = load_sources(root)
+    selected = tuple(domain for domain, result in domains.items()
+                     if preview or result[0] == "approved")
     # All inputs are validated before the first write. Unknown files are never copied.
     for src in BASE_FILES:
         if not (root / src).is_file():
             raise FileNotFoundError(src)
+    index_html = None
+    if selected:
+        index_html = add_home_navigation(
+            (root / "docs/site/index.html").read_text(encoding="utf-8"), preview, selected)
     for src, dst in BASE_FILES.items():
         dest = output / dst
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / src, dest)
-    if not preview and status == "review":
+    if not selected:
         return "baseline-only"
-    index = output / "index.html"
-    index.write_text(add_home_navigation(index.read_text(encoding="utf-8"), preview), encoding="utf-8")
-    for lang, cfg in LANGS.items():
-        dest = output / cfg["route"] / "index.html"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(render_page(lang, rendered[lang], hashes[lang], preview), encoding="utf-8")
+    (output / "index.html").write_text(index_html, encoding="utf-8")
+    for domain in selected:
+        _, sources, hashes, rendered = domains[domain]
+        for lang, cfg in DOMAINS[domain]["langs"].items():
+            dest = output / cfg["route"] / "index.html"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(render_page(lang, rendered[lang], hashes[lang], preview, domain),
+                            encoding="utf-8")
+        if wiki_output is not None:
+            wiki_output.mkdir(parents=True, exist_ok=True)
+            for lang, data in sources.items():
+                notice = DOMAINS[domain]["langs"][lang]["notice"]
+                page = DOMAINS[domain]["wiki"][lang]
+                (wiki_output / page).write_bytes(
+                    f"> **{notice}**\n> SHA-256: `{hashes[lang]}`\n\n".encode() + data)
     if not preview:
-        write_sitemap(output)
-    if wiki_output is not None:
-        wiki_output.mkdir(parents=True, exist_ok=True)
-        for lang, data in sources.items():
-            notice = LANGS[lang]["notice"]
-            page = "Infraestrutura-Redes-e-comunicação.md" if lang == "pt-BR" else "Infrastructure-Network-architecture.md"
-            (wiki_output / page).write_bytes(f"> **{notice}**\n> SHA-256: `{hashes[lang]}`\n\n".encode() + data)
+        write_sitemap(output, selected)
     return "review-preview" if preview else "approved-release"
 
 
