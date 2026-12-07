@@ -74,6 +74,22 @@ CONTAINER_LANGS = {
         "description": "Contratos de containers, privilégios de processos, fronteiras de rede e sockets, estado persistente e evidências de ciclo de vida do Attention Router.",
     },
 }
+COMMUNICATION_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "engine-communication/",
+        "other": "../pt-br/engine-communication/",
+        "title": "Inter-engine communication and contracts | Attention Router",
+        "description": "Attention Router engine boundaries, provider-neutral message contracts, authenticated admission, dispatch, authority and reproducible interoperability tests.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/engine-communication/",
+        "other": "../../engine-communication/",
+        "title": "Comunicação entre motores e contratos | Attention Router",
+        "description": "Fronteiras entre motores, contratos neutros de mensagens, admissão autenticada, dispatch, autoridade e testes reproduzíveis de interoperabilidade do Attention Router.",
+    },
+}
 DOMAINS = {
     "network": {
         "langs": LANGS,
@@ -106,6 +122,18 @@ DOMAINS = {
         "wiki": {
             "en": "Infrastructure-Container-isolation.md",
             "pt-BR": "Infraestrutura-Containers-e-ambientes.md",
+        },
+    },
+    "engine-communication": {
+        "langs": COMMUNICATION_LANGS,
+        "anchors": ("communication-boundaries", "neutral-message-contract", "authenticated-admission",
+                    "canonical-dispatch", "authority-and-delivery", "reproducible-contracts",
+                    "evidence-and-open-gates"),
+        "home_topic": "Inter-engine communication and contracts",
+        "home_labels": {"en": "Engine communication (EN)", "pt-BR": "Comunicação entre motores (PT-BR)"},
+        "wiki": {
+            "en": "Attention-Router-Inter-engine-communication.md",
+            "pt-BR": "Attention-Router-Contratos-e-APIs.md",
         },
     },
 }
