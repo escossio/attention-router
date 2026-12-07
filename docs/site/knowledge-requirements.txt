@@ -1,0 +1,2 @@
+# Static Markdown renderer, isolated from the application runtime.
+mistune==3.2.1 --hash=sha256:78cdb0ba5e938053ccf63651b352508d2efa9411dc8810bfb05f2dc5140c0048

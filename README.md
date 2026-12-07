@@ -10,7 +10,7 @@
 
 Attention Router is an open-source, policy-aware agent runtime that separates what an AI model proposes from what the system may execute. Independent policy and human-control boundaries govern external effects; execution and confirmed delivery are recorded as different states. Andy is the owner-facing contextual intelligence built on this runtime; conversation is one possible interface, not its defining purpose.
 
-**Explore:** [Project website](https://escossio.github.io/attention-router/) · [Illustrated 90-second demo](docs/demo.md) · [Architecture and trust boundaries](docs/architecture/overview.md) · [Local quick start](#quick-start-local-core-no-providers)
+**Explore:** [Project website](https://escossio.github.io/attention-router/) · [Engineering Wiki](https://github.com/escossio/attention-router/wiki) · [Network architecture and placement contract](docs/architecture/container-communication-network-placement-v1.md) · [Illustrated 90-second demo](docs/demo.md) · [Architecture and trust boundaries](docs/architecture/overview.md) · [Local quick start](#quick-start-local-core-no-providers)
 
 **Status: public prerelease.** The public demo is scripted, synthetic and provider-free. It illustrates the architecture; it does not execute a live authorization flow or establish production readiness.
 
