@@ -18,6 +18,7 @@ Attention Router is an open-source, policy-aware agent runtime that separates wh
 - Logical architecture and execution environments: [EN](https://escossio.github.io/attention-router/execution-environments/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/execution-environments/)
 - Containerization and component isolation: [EN](https://escossio.github.io/attention-router/container-isolation/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/container-isolation/)
 - Inter-engine communication and contracts: [EN](https://escossio.github.io/attention-router/engine-communication/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/engine-communication/)
+- Persistence and state management: [EN](https://escossio.github.io/attention-router/persistence-state/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/persistence-state/)
 - [Evidence and independent reproduction methodology](docs/public/knowledge/README.md) · [Sitemap](https://escossio.github.io/attention-router/sitemap.xml)
 
 **Status: public prerelease.** The public demo is scripted, synthetic and provider-free. It illustrates the architecture; it does not execute a live authorization flow or establish production readiness.
