@@ -39,6 +39,14 @@
     "observability-traceability": {
       "status": "review",
       "approved_sha256": {}
+    },
+    "governance-authority": {
+      "status": "review",
+      "approved_sha256": {}
+    },
+    "contextual-intelligence": {
+      "status": "review",
+      "approved_sha256": {}
     }
   }
 }
