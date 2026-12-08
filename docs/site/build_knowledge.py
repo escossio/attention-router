@@ -90,6 +90,22 @@ COMMUNICATION_LANGS = {
         "description": "Fronteiras entre motores, contratos neutros de mensagens, admissão autenticada, dispatch, autoridade e testes reproduzíveis de interoperabilidade do Attention Router.",
     },
 }
+PERSISTENCE_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "persistence-state/",
+        "other": "../pt-br/persistence-state/",
+        "title": "Persistence and state management | Attention Router",
+        "description": "Attention Router durable state, transactions, artifact storage, contextual validity, recovery evidence and reproducible persistence tests.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/persistence-state/",
+        "other": "../../persistence-state/",
+        "title": "Persistência e gestão de estado | Attention Router",
+        "description": "Estado durável, transações, armazenamento de artefatos, validade contextual, evidência de recuperação e testes reproduzíveis do Attention Router.",
+    },
+}
 DOMAINS = {
     "network": {
         "langs": LANGS,
@@ -134,6 +150,18 @@ DOMAINS = {
         "wiki": {
             "en": "Attention-Router-Inter-engine-communication.md",
             "pt-BR": "Attention-Router-Contratos-e-APIs.md",
+        },
+    },
+    "persistence-state": {
+        "langs": PERSISTENCE_LANGS,
+        "anchors": ("state-and-migrations", "transactional-consistency", "artifact-storage",
+                    "evidence-and-epoch", "recovery-and-custody", "reproducible-contracts",
+                    "evidence-and-open-gates"),
+        "home_topic": "Persistence and state management",
+        "home_labels": {"en": "Persistence and state (EN)", "pt-BR": "Persistência e estado (PT-BR)"},
+        "wiki": {
+            "en": "Infrastructure-Persistence-and-state.md",
+            "pt-BR": "Infraestrutura-PostgreSQL.md",
         },
     },
 }
