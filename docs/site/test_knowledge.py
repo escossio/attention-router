@@ -430,6 +430,35 @@ class KnowledgePublication(unittest.TestCase):
         build(self.root, restored)
         self.assertEqual(tree(restored), baseline)
 
+    def test_sixth_domain_review_and_withdrawal_preserve_five_domain_release(self):
+        domain = "observability-traceability"
+        for existing in DOMAINS:
+            self.review(existing)
+        for existing in ("network", "execution-environments", "container-isolation",
+                         "engine-communication", "persistence-state"):
+            self.approve(existing)
+        build(self.root, self.out)
+        baseline = tree(self.out)
+        self.assertEqual(len(baseline), len(BASE_FILES) + 11)
+        for lang in DOMAINS[domain]["langs"]:
+            p = self.root / source_path(lang, domain)
+            p.write_bytes(p.read_bytes() + b"\nReview-only edit.\n")
+        edited = self.work / "edited"
+        build(self.root, edited)
+        self.assertEqual(tree(edited), baseline)
+        self.approve(domain)
+        all_domains = self.work / "all"
+        build(self.root, all_domains)
+        published = tree(all_domains)
+        self.assertEqual(len(published), len(baseline) + 2)
+        for path, data in baseline.items():
+            if path not in ("index.html", "sitemap.xml"):
+                self.assertEqual(published[path], data)
+        self.review(domain)
+        restored = self.work / "restored"
+        build(self.root, restored)
+        self.assertEqual(tree(restored), baseline)
+
     def test_every_domain_requires_exact_pair_before_any_output(self):
         for domain in DOMAINS:
             self.approve(domain)

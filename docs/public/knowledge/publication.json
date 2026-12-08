@@ -35,6 +35,10 @@
         "en": "5a47d8091a8ca8e22015186a70e690414d3c988e1008d055a32e7c061ebc7732",
         "pt-BR": "388c8c731ccf498304daa3144286e6ca1f6515e2ba26490df9f75ec6aedeb95e"
       }
+    },
+    "observability-traceability": {
+      "status": "review",
+      "approved_sha256": {}
     }
   }
 }
