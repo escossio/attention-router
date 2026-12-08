@@ -459,6 +459,38 @@ class KnowledgePublication(unittest.TestCase):
         build(self.root, restored)
         self.assertEqual(tree(restored), baseline)
 
+    def test_new_domain_approvals_and_withdrawals_preserve_five_domain_release(self):
+        new_domains = ("governance-authority", "contextual-intelligence")
+        for domain in ("network", "execution-environments", "container-isolation",
+                       "engine-communication", "persistence-state"):
+            self.approve(domain)
+        build(self.root, self.out)
+        baseline = tree(self.out)
+        self.assertEqual(len(baseline), len(BASE_FILES) + 11)
+        for domain in new_domains:
+            for lang in DOMAINS[domain]["langs"]:
+                p = self.root / source_path(lang, domain)
+                p.write_bytes(p.read_bytes() + b"\nReview-only edit.\n")
+        edited = self.work / "edited"
+        build(self.root, edited)
+        self.assertEqual(tree(edited), baseline)
+        for selected in (new_domains[:1], new_domains[1:], new_domains):
+            with self.subTest(selected=selected):
+                for domain in selected:
+                    self.approve(domain)
+                released = self.work / ("released-" + "-".join(selected))
+                build(self.root, released)
+                published = tree(released)
+                self.assertEqual(len(published), len(baseline) + 2 * len(selected))
+                for path, data in baseline.items():
+                    if path not in ("index.html", "sitemap.xml"):
+                        self.assertEqual(published[path], data)
+                for domain in selected:
+                    self.review(domain)
+                restored = self.work / ("restored-" + "-".join(selected))
+                build(self.root, restored)
+                self.assertEqual(tree(restored), baseline)
+
     def test_every_domain_requires_exact_pair_before_any_output(self):
         for domain in DOMAINS:
             self.approve(domain)

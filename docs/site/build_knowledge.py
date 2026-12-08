@@ -122,6 +122,38 @@ OBSERVABILITY_LANGS = {
         "description": "Contratos de telemetria, tracing nativo, proveniência de evidências, desempenho contextual e testes reproduzíveis de observabilidade do Attention Router.",
     },
 }
+GOVERNANCE_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "governance-authority/",
+        "other": "../pt-br/governance-authority/",
+        "title": "Governance and authority | Attention Router",
+        "description": "Attention Router identity, tenant boundaries, policy, human approval, consent, revocation and reproducible authority contracts.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/governance-authority/",
+        "other": "../../governance-authority/",
+        "title": "Governança e autoridade | Attention Router",
+        "description": "Identidade, fronteiras de tenant, políticas, aprovação humana, consentimento, revogação e contratos reproduzíveis de autoridade do Attention Router.",
+    },
+}
+CONTEXT_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "contextual-intelligence/",
+        "other": "../pt-br/contextual-intelligence/",
+        "title": "Contextual intelligence | Attention Router",
+        "description": "Andy contextual models, evidence provenance, temporal hypotheses, retrieval, revocation and reproducible contextual intelligence contracts.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/contextual-intelligence/",
+        "other": "../../contextual-intelligence/",
+        "title": "Inteligência contextual | Attention Router",
+        "description": "Modelos contextuais da Andy, proveniência de evidências, hipóteses temporais, recuperação, revogação e contratos reproduzíveis de inteligência contextual.",
+    },
+}
 DOMAINS = {
     "network": {
         "langs": LANGS,
@@ -190,6 +222,30 @@ DOMAINS = {
         "wiki": {
             "en": "Infrastructure-Observability-and-traceability.md",
             "pt-BR": "Infraestrutura-OpenTelemetry.md",
+        },
+    },
+    "governance-authority": {
+        "langs": GOVERNANCE_LANGS,
+        "anchors": ("authority-boundaries", "identity-tenancy", "capabilities-policy",
+                    "execution-approval", "consent-revocation", "governance-records",
+                    "evidence-reproduction", "limits"),
+        "home_topic": "Governance and authority",
+        "home_labels": {"en": "Governance and authority (EN)", "pt-BR": "Governança e autoridade (PT-BR)"},
+        "wiki": {
+            "en": "Governance-Authority-and-control.md",
+            "pt-BR": "Governança-Autoridade-e-controle.md",
+        },
+    },
+    "contextual-intelligence": {
+        "langs": CONTEXT_LANGS,
+        "anchors": ("context-models", "identity-and-evidence", "temporal-hypotheses",
+                    "retrieval-and-relevance", "revocation-and-delivery", "dated-evidence",
+                    "reproducible-contracts", "evidence-and-open-gates"),
+        "home_topic": "Contextual intelligence",
+        "home_labels": {"en": "Contextual intelligence (EN)", "pt-BR": "Inteligência contextual (PT-BR)"},
+        "wiki": {
+            "en": "Context-Intelligence-and-memory.md",
+            "pt-BR": "Contexto-Inteligência-e-memória.md",
         },
     },
 }
