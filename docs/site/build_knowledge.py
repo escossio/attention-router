@@ -316,7 +316,7 @@ def article_html(source: bytes, domain: str = "network") -> str:
     text = source.decode("utf-8")
     anchors = DOMAINS[domain]["anchors"]
     renderer = ArticleRenderer(anchors)
-    article = mistune.create_markdown(renderer=renderer)(text)
+    article = mistune.create_markdown(renderer=renderer, plugins=["table"])(text)
     audit = SourceAudit()
     audit.feed(article)
     if audit.h1 != 1 or audit.h2 != len(anchors) or audit.links < 10:

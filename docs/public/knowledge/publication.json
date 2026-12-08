@@ -37,16 +37,25 @@
       }
     },
     "observability-traceability": {
-      "status": "review",
-      "approved_sha256": {}
+      "status": "approved",
+      "approved_sha256": {
+        "en": "afaebc7379ff10c8f19c98d6f2b02c4e6dbee27629f0ed224e0e2b031726880a",
+        "pt-BR": "376337c799f1fc1a8361af7b063bd232303434e58554e9a8f41772f0707efc10"
+      }
     },
     "governance-authority": {
-      "status": "review",
-      "approved_sha256": {}
+      "status": "approved",
+      "approved_sha256": {
+        "en": "48d06c382d46ada6ea3a7881ca4773e5b8f0acbc520418874c472a2b87ec0ab2",
+        "pt-BR": "a60633577145e104c2602d2b13c6d568c7fc14888353cbe66abefa5a7343e7af"
+      }
     },
     "contextual-intelligence": {
-      "status": "review",
-      "approved_sha256": {}
+      "status": "approved",
+      "approved_sha256": {
+        "en": "2f81ea17a5a9fdf0e0f42c8a850f7b36e90d96254b16936eb4766949192a5d18",
+        "pt-BR": "a96fb15a2f84418ad48c60de0587d17dc1bb728c7ced5046678083c2615a8932"
+      }
     }
   }
 }
