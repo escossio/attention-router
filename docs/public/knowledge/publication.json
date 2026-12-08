@@ -28,6 +28,10 @@
         "en": "e9bb808848f02ecf95e727fc584796c046bb8b6b266b23d00bdf2fe00d382e63",
         "pt-BR": "19401d43c300f1e422749bf60b4c11dc4d8467b83433414952514e1f235364d9"
       }
+    },
+    "persistence-state": {
+      "status": "review",
+      "approved_sha256": {}
     }
   }
 }
