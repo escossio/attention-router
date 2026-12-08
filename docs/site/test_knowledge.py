@@ -19,10 +19,23 @@ class Page(HTMLParser):
     def __init__(self, path):
         super().__init__(convert_charrefs=True)
         self.tags = []
+        self.cells = []
+        self.cell_text = None
         self.feed(path.read_text(encoding="utf-8"))
 
     def handle_starttag(self, tag, attrs):
         self.tags.append((tag, dict(attrs)))
+        if tag in {"th", "td"}:
+            self.cell_text = []
+
+    def handle_data(self, data):
+        if self.cell_text is not None:
+            self.cell_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in {"th", "td"} and self.cell_text is not None:
+            self.cells.append((tag, "".join(self.cell_text).strip()))
+            self.cell_text = None
 
     def select(self, tag, **attrs):
         return [a for t, a in self.tags if t == tag and all(a.get(k) == v for k, v in attrs.items())]
@@ -138,6 +151,26 @@ class KnowledgePublication(unittest.TestCase):
         ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
         self.assertEqual({e.text for e in ET.parse(self.out / "sitemap.xml").findall(".//s:loc", ns)}, {BASE, *(BASE + v["route"] for v in LANGS.values())})
         self.assertFalse(self.wiki.exists())
+
+    def test_governance_decisions_render_as_semantic_tables_in_both_languages(self):
+        self.approve("governance-authority")
+        build(self.root, self.out)
+        headers = {
+            "en": ["Condition at this evaluator", "Result"],
+            "pt-BR": ["Condição neste avaliador", "Resultado"],
+        }
+        expected_results = ["UNAVAILABLE", "DENY", "REQUIRES_APPROVAL", "ALLOW"]
+        for lang, _, _, page in self.pages("governance-authority"):
+            with self.subTest(lang=lang):
+                self.assertEqual(len(page.select("table")), 1)
+                self.assertEqual(len(page.select("thead")), 1)
+                self.assertEqual(len(page.select("tbody")), 1)
+                self.assertEqual(len(page.select("tr")), 5)
+                self.assertEqual([text for tag, text in page.cells if tag == "th"], headers[lang])
+                values = [text for tag, text in page.cells if tag == "td"]
+                self.assertEqual(len(values), 8)
+                self.assertTrue(all(values[::2]))
+                self.assertEqual(values[1::2], expected_results)
 
     def test_changed_source_invalidates_approval(self):
         self.approve()
