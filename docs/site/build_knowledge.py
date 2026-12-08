@@ -106,6 +106,22 @@ PERSISTENCE_LANGS = {
         "description": "Estado durável, transações, armazenamento de artefatos, validade contextual, evidência de recuperação e testes reproduzíveis do Attention Router.",
     },
 }
+OBSERVABILITY_LANGS = {
+    "en": {
+        **LANGS["en"],
+        "route": "observability-traceability/",
+        "other": "../pt-br/observability-traceability/",
+        "title": "Observability and traceability | Attention Router",
+        "description": "Attention Router telemetry contracts, native tracing, evidence provenance, contextual performance and reproducible observability tests.",
+    },
+    "pt-BR": {
+        **LANGS["pt-BR"],
+        "route": "pt-br/observability-traceability/",
+        "other": "../../observability-traceability/",
+        "title": "Observabilidade e rastreabilidade | Attention Router",
+        "description": "Contratos de telemetria, tracing nativo, proveniência de evidências, desempenho contextual e testes reproduzíveis de observabilidade do Attention Router.",
+    },
+}
 DOMAINS = {
     "network": {
         "langs": LANGS,
@@ -162,6 +178,18 @@ DOMAINS = {
         "wiki": {
             "en": "Infrastructure-Persistence-and-state.md",
             "pt-BR": "Infraestrutura-PostgreSQL.md",
+        },
+    },
+    "observability-traceability": {
+        "langs": OBSERVABILITY_LANGS,
+        "anchors": ("evidence-sources", "instrumentation-and-privacy", "native-trace-relations",
+                    "operational-graph", "context-performance-and-coverage", "reproducible-contracts",
+                    "evidence-and-open-gates"),
+        "home_topic": "Observability and traceability",
+        "home_labels": {"en": "Observability (EN)", "pt-BR": "Observabilidade (PT-BR)"},
+        "wiki": {
+            "en": "Infrastructure-Observability-and-traceability.md",
+            "pt-BR": "Infraestrutura-OpenTelemetry.md",
         },
     },
 }
