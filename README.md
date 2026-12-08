@@ -12,6 +12,17 @@ Attention Router is an open-source, policy-aware agent runtime that separates wh
 
 **Explore:** [Project website](https://escossio.github.io/attention-router/) · [Engineering Wiki](https://github.com/escossio/attention-router/wiki) · [Network architecture and placement contract](docs/architecture/container-communication-network-placement-v1.md) · [Illustrated 90-second demo](docs/demo.md) · [Architecture and trust boundaries](docs/architecture/overview.md) · [Local quick start](#quick-start-local-core-no-providers)
 
+**Find an answer:**
+
+| Question | Start here |
+| --- | --- |
+| What are Andy and Attention Router? | [Founding purpose](docs/vision/ANDY-PROPOSITO-E-PRINCIPIOS.md) · [Architectural responsibilities](https://escossio.github.io/attention-router/execution-environments/#logical-responsibilities) |
+| Who authorizes an effect? | [Authority boundaries](https://escossio.github.io/attention-router/governance-authority/#authority-boundaries) |
+| What persists beyond a conversation? | [Context models and memory](https://escossio.github.io/attention-router/contextual-intelligence/#context-models) |
+| What can logs and traces establish? | [Observation sources and their limits](https://escossio.github.io/attention-router/observability-traceability/#evidence-sources) |
+| How can I reproduce the evidence? | [Reproduction methodology](docs/public/knowledge/README.md#evidence-and-independent-reproducibility) · [Executable authority decision demo](docs/authority-demo.md) |
+| What remains unproven? | [Contextual evidence and open gates](https://escossio.github.io/attention-router/contextual-intelligence/#evidence-and-open-gates) · [Authority evidence limits](https://escossio.github.io/attention-router/governance-authority/#limits) |
+
 **Reviewed technical knowledge:**
 
 - Infrastructure and network architecture: [EN](https://escossio.github.io/attention-router/network/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/network/)
@@ -19,6 +30,9 @@ Attention Router is an open-source, policy-aware agent runtime that separates wh
 - Containerization and component isolation: [EN](https://escossio.github.io/attention-router/container-isolation/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/container-isolation/)
 - Inter-engine communication and contracts: [EN](https://escossio.github.io/attention-router/engine-communication/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/engine-communication/)
 - Persistence and state management: [EN](https://escossio.github.io/attention-router/persistence-state/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/persistence-state/)
+- Observability and traceability: [EN](https://escossio.github.io/attention-router/observability-traceability/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/observability-traceability/)
+- Governance and authority: [EN](https://escossio.github.io/attention-router/governance-authority/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/governance-authority/)
+- Contextual intelligence: [EN](https://escossio.github.io/attention-router/contextual-intelligence/) · [PT-BR](https://escossio.github.io/attention-router/pt-br/contextual-intelligence/)
 - [Evidence and independent reproduction methodology](docs/public/knowledge/README.md) · [Sitemap](https://escossio.github.io/attention-router/sitemap.xml)
 
 **Status: public prerelease.** The public demo is scripted, synthetic and provider-free. It illustrates the architecture; it does not execute a live authorization flow or establish production readiness.
