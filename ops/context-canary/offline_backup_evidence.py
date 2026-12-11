@@ -219,7 +219,7 @@ def read_json(path, helpers):
     return json.loads(helpers["private_bytes"](path), object_pairs_hook=helpers["unique_pairs"])
 
 
-def verify_artifacts(directory, *, helpers):
+def verify_artifacts(directory, *, helpers, as_of=None):
     """Validate backup/restore semantics without observing a live service.
 
     This is a static artifact review, not stopped-writer custody or proof of
@@ -256,7 +256,9 @@ def verify_artifacts(directory, *, helpers):
             and receipt["backup_sha256"] == backup_sha and receipt["roles_sha256"] == roles_sha
             and receipt["revision"] == snap["revision"], "RESTORE_RECEIPT_MISMATCH")
     restored = datetime.fromisoformat(receipt["verified_at_utc"])
-    now = datetime.now(UTC)
+    now = datetime.now(UTC) if as_of is None else as_of
+    require(isinstance(now, datetime) and now.utcoffset() == timedelta(0),
+            "RESTORE_REFERENCE_TIME_INVALID")
     require(restored.utcoffset() == timedelta(0)
             and timedelta(0) <= now - restored <= timedelta(minutes=30)
             and restored.timestamp() >= max((folder / name).stat().st_mtime

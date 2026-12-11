@@ -1,4 +1,6 @@
 from pathlib import Path
+from hashlib import sha256
+import os
 import runpy
 from types import SimpleNamespace
 
@@ -49,3 +51,17 @@ class _UnusedCursor:
 
     def execute(self, statement):
         raise AssertionError("No SQL may run with a non-SCRAM result")
+
+
+def test_offline_handoff_refuses_ci_journal_before_runtime_access(tmp_path):
+    executor = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                  "ops/context-canary/execute_offline_database.py"))
+    os.chmod(tmp_path, 0o700)
+    journal = tmp_path / "offline-journal.json"
+    journal.write_bytes(b'{"version":3,"approval_origin":"GITHUB_V2",'
+                        b'"production_authorization":false,'
+                        b'"phase_approval_mode":"BOUND_GITHUB_V2_CI_REHEARSAL"}\n')
+    os.chmod(journal, 0o600)
+    with pytest.raises(RuntimeError, match="AUTHORITY_PRODUCTIVE_ATTEMPT_REQUIRED"):
+        executor["inspect_v2_authority_handoff"](
+            tmp_path, tmp_path, journal_sha256=sha256(journal.read_bytes()).hexdigest())
