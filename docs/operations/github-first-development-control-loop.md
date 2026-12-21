@@ -38,6 +38,22 @@ versionado; não reconstruir contexto a partir da memória do chat.
   atividade com escopo e autorização explícitos; registra a assunção antes
   de trabalhar. Não interpreta uma issue aberta, atribuição ou rótulo como
   autorização irrestrita.
+- A autorização é planejada pela auditoria, dentro da delegação expressa
+  do proprietário, e registrada na issue com operações, alvo, condições,
+  limites e critérios de interrupção. A execução não solicita novamente
+  autorização ao proprietário para cada etapa já autorizada, nem após
+  cumprir uma pré-condição prevista no plano: executa, verifica e registra
+  o retorno. Por exemplo, a remoção de originais de um conjunto previamente
+  delimitado pode ser autorizada de forma condicional à confirmação da
+  transferência íntegra, recuperabilidade e ausência de uso ativo.
+- Se surgir divergência material, pré-condição não satisfeita ou operação
+  fora do escopo, o executor registra o fato na issue para análise da
+  auditoria, preserva o alvo afetado e continua as demais etapas autorizadas.
+  Cabe à auditoria resolver a lacuna dentro da delegação e encaminhar ao
+  proprietário somente decisões que excedam essa autoridade. Não transformar
+  a execução em um canal paralelo de solicitações. Esta regra não dispensa
+  aprovações obrigatórias de ferramentas, regras de proteção, autorizações
+  operacionais próprias ou controles institucionais; não contornar bloqueios.
 - A issue é a unidade de trabalho e continuidade. Deve identificar rodada,
   objetivo, baseline por SHA exato, referências de contrato, limites,
   critérios de aceitação, entregáveis, dependências e próxima ação. Não
