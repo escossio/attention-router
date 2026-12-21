@@ -19,6 +19,89 @@ Uma investigação de falha deve seguir esta ordem:
 
 Nunca usar o runtime como substituto da memória técnica do projeto.
 
+## Protocolo de coordenação entre auditoria e execução
+
+A partir da decisão do proprietário de 2026-12-21, **o GitHub é também o
+único canal oficial de instruções, retornos, decisões e continuidade entre
+auditoria e execução**. Conversas, arquivos privados e checkpoints locais
+podem apoiar o trabalho, mas não são filas concorrentes nem substituem o
+registro oficial. Em caso de divergência, retomar pela issue e pelo contrato
+versionado; não reconstruir contexto a partir da memória do chat.
+
+### Papéis e fluxo
+
+- O proprietário mantém autoridade sobre escopo, decisões arquiteturais e
+  autorizações de efeitos. A auditoria define o plano dentro do escopo
+  autorizado, abre a issue, avalia as evidências e registra a decisão.
+- O executor, ao iniciar ou retomar uma sessão, consulta a `main`, este
+  contrato, as issues abertas e os últimos comentários. Só assume uma
+  atividade com escopo e autorização explícitos; registra a assunção antes
+  de trabalhar. Não interpreta uma issue aberta, atribuição ou rótulo como
+  autorização irrestrita.
+- A issue é a unidade de trabalho e continuidade. Deve identificar rodada,
+  objetivo, baseline por SHA exato, referências de contrato, limites,
+  critérios de aceitação, entregáveis, dependências e próxima ação. Não
+  duplicar uma atividade em andamento.
+- Quando houver código ou documentação a alterar, usar branch e PR
+  vinculados à issue, com delta verificável, testes aplicáveis e checks
+  vinculados aos SHAs efetivamente testados. Nenhuma mudança de produto
+  diretamente em máquinas operacionais. A auditoria não implementa nem
+  executa ensaios que deve avaliar.
+- O executor entrega o retorno na própria issue: resultado por critério,
+  referências ao PR/commit/checks, evidências e seus hashes quando
+  aplicáveis, falhas, limitações e pendências. A entrega não é aprovação.
+  Não fechar a issue ao terminar a execução.
+- **Todo retorno exige uma resposta registrada pela auditoria**, com
+  decisão fundamentada e próxima ação concreta. Se houver bloqueio, indicar
+  o que verificar, corrigir ou apresentar para desbloquear, responsável e
+  condição de retomada. Se precisar de deliberação do proprietário,
+  identificar a decisão necessária, sem suspender frentes autorizadas
+  independentes. Nunca ordenar uma paralisação sem caminho de continuidade.
+- A auditoria encerra a issue somente após registrar a disposição final
+  (aceite, aceite parcial, rejeição, inconclusão ou cancelamento autorizado)
+  e o destino explícito de cada pendência. Se houver próximo trabalho
+  autorizado, abrir ou vincular a próxima issue; se não houver, registrar a
+  decisão pendente do proprietário. Encerramento da investigação não
+  implica aprovação arquitetural nem autorização de implantação.
+
+### Registro de estado e retomada
+
+Estados procedimentais: PLANEJADO, AUTORIZADO, EM EXECUÇÃO, AGUARDANDO
+AUDITORIA, CORREÇÃO NECESSÁRIA, AGUARDANDO PROPRIETÁRIO, ENCERRADO.
+O corpo da issue estabelece o registro inicial; cada transição ou novo
+retorno é um comentário adicional contendo papel declarado, estado,
+referência ao registro anterior, baseline/head quando pertinente,
+referências às evidências, decisão e próxima ação/responsável.
+Não editar ou apagar retornos históricos para simular uma transição.
+Correções são novos registros. Rótulos e atribuições, se usados, são
+projeções auxiliares; o histórico e o escopo autorizado prevalecem.
+
+Antes de assumir atividade ou registrar transição, reler a issue, os
+comentários e o estado do PR. Se houver retorno novo, assunção concorrente,
+autorização divergente, informação insuficiente ou GitHub indisponível,
+não iniciar novos efeitos; registrar a divergência e a ação de
+reconciliação assim que o canal esteja disponível. Retomar pelo último
+registro válido e não por instrução copiada entre chats. A separação
+dos papéis é procedimental: a mesma conta pode operar ambos, e o fluxo
+não oferece bloqueio atômico, execução exatamente uma vez, identidade
+independente comprovada ou monitoramento autônomo. Qualquer automação
+futura exige autorização e validação próprias.
+
+### Limites de evidência e autoridade
+
+Preservar a distinção entre descoberta, evidência experimental, aprovação
+focal em laboratório, integração versionada e promoção operacional.
+Registrar somente informações saneadas no GitHub público; evidências
+privadas permanecem sob guarda aprovada, com referência opaca e digest
+quando apropriado. Ausência de evidência acessível deve ser declarada,
+não preenchida por inferência. Não publicar credenciais, conversas reais,
+inventários privados ou anexos experimentais sem autorização específica.
+
+Este protocolo coordena trabalho e não substitui, flexibiliza ou concede
+as autorizações, revisões, checks, controles de segurança e promoção da
+issue #428. Escopo novo, alterações de produto, execução em ambiente
+operacional e implantação continuam sujeitos às autorizações próprias.
+
 ## Antes de usar ferramentas
 
 Uma informação nova do operador não dispara automaticamente uma investigação.
