@@ -14,6 +14,9 @@ Future design documents are not claims of implemented functionality.
 
 ## GitHub-first development control loop
 - Follow [docs/operations/github-first-development-control-loop.md](docs/operations/github-first-development-control-loop.md) for agentic investigation and remote-runtime work.
+- **Mandatory cold-start/resume gate for execution:** before accessing hosts, running work commands, editing code or dispatching jobs, read current GitHub main, this file, the [audit/execution coordination protocol and mandatory entry preflight](docs/operations/github-first-development-control-loop.md), and the authorized issue including its latest audit decision and comments. Do this even in an agent session with no previous context. GitHub discovery reads are permitted before claiming a task.
+- Record a claim/resume comment in the issue with role, issue number, exact main SHA (and applicable contract/PR SHA), last valid audit record, authorized operations and conditions, exclusions and next step. No eligible authorized issue or unclear scope means no new effects; report ambiguity to audit through GitHub. Execute all already authorized conditional steps without asking the owner again; report new scope, failed conditions or conflicts to audit. Mandatory institutional/tool approval gates remain in force.
+- A completed task is not accepted until the audit records its disposition and continuity; keep the issue open for audit. Do not rely on prior chat context or cross-chat instructions.
 - GitHub defines the expected contract and versioned implementation; runtime/AGT is evidence of the currently observed behavior.
 - Do not infer that a feature is absent from a failed runtime behavior or missing conversational context. Verify existing contracts, tests and history first.
 - Before a tool burst, state purpose, first source, expected scope/duration and whether the work is read-only or state-changing.
