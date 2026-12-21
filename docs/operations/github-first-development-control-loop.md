@@ -80,6 +80,39 @@ versionado; não reconstruir contexto a partir da memória do chat.
   decisão pendente do proprietário. Encerramento da investigação não
   implica aprovação arquitetural nem autorização de implantação.
 
+### Preflight obrigatório de entrada (inclusive em sessão sem histórico)
+
+A primeira ação da execução, antes de acessar hosts, executar comandos de
+trabalho, editar código ou despachar jobs, é descobrir e ler no repositório
+oficial a `main` atual, `AGENTS.md`, este protocolo, a issue autorizada e
+todos os comentários pertinentes, incluindo a última devolutiva da
+auditoria. Consultas GitHub de descoberta são permitidas sem assunção.
+Quando houver revisão candidata aplicável indicada na issue, conferir
+também o PR e o SHA, distinguindo contrato integrado de proposta.
+
+Registrar na issue, como comentário de assunção ou retomada:
+
+- papel EXECUÇÃO, estado EM EXECUÇÃO, número da issue;
+- SHA integral da main consultada e, se aplicável, SHA do contrato/PR;
+- leitura de AGENTS.md, deste protocolo e referência ao último registro
+  válido da auditoria;
+- objetivo, operações autorizadas (incluindo pré-condições para efeitos),
+  ações fora do escopo e próxima ação concreta;
+- pendências, concorrência e critérios de interrupção, se aplicáveis.
+
+Uma retomada só depende das referências versionadas e do histórico GitHub,
+não de mensagens privadas, memória de sessão ou instrução transportada por
+outro chat. Se não existir issue autorizada aplicável, houver ambiguidade
+de escopo ou não for possível ler as fontes, registrar o bloqueio no
+GitHub quando disponível e não iniciar efeitos. A execução não pede nova
+autorização para uma etapa já autorizada. A auditoria verifica o recibo de
+entrada e responde a toda devolutiva com continuidade.
+
+Este é um controle procedimental, não uma barreira técnica universal.
+Um mecanismo automatizado de autorização de trabalho deverá ser
+especificado e homologado separadamente, sem enfraquecer os gates
+existentes, antes de ser usado como imposição técnica.
+
 ### Registro de estado e retomada
 
 Estados procedimentais: PLANEJADO, AUTORIZADO, EM EXECUÇÃO, AGUARDANDO
