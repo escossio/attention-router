@@ -349,3 +349,41 @@ pending; this is not authenticated homologation. Never extend egress
 silently to resolve an authentication failure. The owner handoff does not
 enable ContainerRunner, real issue dispatch, #538, paid fallback,
 automatic audit, merge, deploy or permanent operation.
+
+### Seventh focal investigation: owner login accepted, smoke blocked locally
+
+After the owner's private device verification, the official CLI exited 0 and
+the dedicated UID 53535 auth file was mode 0600. No auth contents were read
+by the test harness or sent to the model. The login network and tracked
+processes were cleaned up. The same native Pasta egress controls were
+re-established for the smoke with exact pinned executable and profile.
+
+A trusted sandbox control using the named documentary profile could not
+open the actual credential file (it attempted open only, never read bytes),
+could not open the root SSH/GitHub directories, could read the fixed
+workspace sentinel, and could not connect to a documentation-only network
+address. The cancellation control used the actual Codex executable identity
+and a pidfd, with no prompt delivered. An initial stopped-process control
+showed that the nsenter wrapper could remain stopped after the child died;
+the corrected control terminated the actual runner by pidfd without
+SIGSTOP and confirmed no same process identity remained. All tracked
+namespace processes were gone after the final probe. This does not establish
+arbitrary production-runner cancellation.
+
+The fixed prompt was derived by the unchanged controller from the three
+exact main-SHA documents and synthetic context, not live queue data. The
+one authenticated smoke invocation exited with SIGXFSZ after 0.17 s. No
+stdout/stderr bytes, no JSONL events, no usage, no documentary output.
+The per-file 256 KiB rlimit chosen for the diagnostic harness was also
+applied to the trusted CLI's internal SQLite WAL, which reached exactly
+262144 bytes. This is direct evidence of a local resource-limit failure,
+not proof of a provider error or of successful inference; whether any
+provider request occurred is not established. The unchanged parser returned
+failed. Do not auto-retry or claim authenticated homologation. A subsequent
+audited attempt should distinguish bounded output capture from bounded
+trusted internal state (e.g. isolated finite storage and a separately
+enforced output-byte budget), retain CPU/time/memory/egress limits,
+and rerun the same pinned controls. Evidence manifest SHA-256
+`415258cb23931c0a299bdcad94e77a037e3a51be72b6ef9d723b8e0ddf46f4ab`.
+The dedicated authentication is retained for authorized continuation;
+no runner activation, queue dispatch, paid fallback or production change.
