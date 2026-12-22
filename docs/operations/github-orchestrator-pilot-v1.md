@@ -626,3 +626,60 @@ no worker. Não ampliar timeout se latência real exceder orçamento. O teste
 offline mede apenas execução sintética; latência oficial pós-main e prova
 de contenção no host homologado são gates pendentes, antes de qualquer
 liberação. Nenhum segundo piloto, serviço, merge ou deploy é autorizado.
+
+#### #541 — correção focal de observabilidade e porta pós-integração
+
+O recibo V3 volta a incluir os quatro contadores de tokens da projeção
+histórica, se válidos, e somente a lista de avisos admitida pelo sanitizador
+já existente. Ausência total é `null`; os nomes dos contadores ausentes
+ou inválidos são explicitamente desconhecidos, sem preencher com zero.
+Zero observado é preservado. Lista de avisos saneados vazia não comprova
+a inexistência de avisos brutos. Não há inferência de cobrança, publicação
+de texto de modelo ou de mensagens de aviso arbitrárias. A projeção V1,
+o journal, o hash do log privado e as garantias de revisão não mudam.
+
+**Sequência de CI verificável (não constitui autorização de integração):**
+
+1. No head final do PR draft #542, após CI público verde, auditoria autoriza
+   #324 a coordenar serialmente `andy-ci-distributed HEAD python` e
+   `andy-ci-distributed HEAD postgres` (HEAD é o SHA integral de 40
+   caracteres congelado). Trabalho pesado somente nos workers segregados,
+   sem repetição de #537. Registrar SHA, check-run ID, App 4982054, resultado,
+   escopo e digest/referência saneada do recibo distribuído.
+2. Somente se proprietário/auditoria decidirem pela integração de um único
+   candidato, preservar ancestralidade por merge, identificar o novo
+   `integrated_sha` e `integrated_tree`, verificar que PR/head/merge/main
+   correspondem. Main avançada, squash/rebase ou inconsistência bloqueiam.
+3. No SHA integrado (não no head, PR merge ref ou SHA anterior), consultar
+   os checks públicos e solicitar autorização serial específica ao #324
+   para `andy-ci-distributed INTEGRATED_SHA python` e
+   `andy-ci-distributed INTEGRATED_SHA postgres`. Não relabelar recibos
+   anteriores. Reconsultar a API `repos/escossio/attention-router/commits/<SHA>/check-runs`
+   de ambos os SHAs: exatamente um check vigente por nome NATIVE_CHECKS,
+   head_sha exato, status completed, conclusion success, App esperado.
+   Conferir requisitos vigentes e publicar os IDs; qualquer ausência,
+   App estranho, check duplicado ou mudança de main bloqueia.
+
+**Orçamento:** antes de autorizar piloto, designar ambiente segregado,
+descartável, limpo no SHA integrado, root/systemd+cgroup v2, sem credencial
+de inferência, sem dados de produção ou acesso ao AGT operacional. Executar
+somente o teste sintético opt-in já existente
+`ANDY535_SYSTEMD_TESTS=1 python3 -m unittest discover -s tests -p test_native_containment.py -v`
+com autorização/coordenação #324, e prova determinística do controlador.
+Em ensaio segregado aprovado, medir com relógio monotônico os limites de
+ponta a ponta (pré-reserva com documentos, releitura, check e slot; reserva
+até claim/move confirmado; candidato sintético com guard/lease/cleanup;
+retorno exato persistido até confirmação de comentário e movimento).
+Usar fixture privada e efeitos simulados, sem comentários/transições na fila
+real; leituras oficiais somente read-only, no SHA integrado, em amostras
+representativas com latência/timeout anotados. Registrar o pior caso
+observado por fronteira e o total, não misturar proxy com operação real.
+Confirmar janela de observação <=900 s, consumo 90–120 s, reserva 24 s
+para claim, mínimo 50 s para candidato, reserva 16 s para retorno, cada
+guarda <=4 s e lease 6 s, incluindo contraprovas de timeout, revogação
+e cleanup incerto. Verificar que logs/recibos saneados, árvore, checks e
+medição pertencem ao mesmo SHA. Se qualquer fronteira não couber ou a
+prova de latência completa não for representativa, devolver bloqueio
+à auditoria sem reduzir garantias, ampliar janela ou liberar piloto.
+Não há ambiente root/systemd segregado aprovado demonstrado nesta
+correção; o teste opt-in e a medição integral permanecem pré-condições.

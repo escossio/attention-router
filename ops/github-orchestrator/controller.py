@@ -356,12 +356,20 @@ def native_return(n, sha, pilot, proof, receipt, outcome, duration):
     log = log if isinstance(log, str) and DIGEST.fullmatch(log) else None
     rc = receipt.get("exit")
     rc = rc if type(rc) is int else None
+    usage = sanitize_usage(receipt.get("usage"))
+    warnings = sanitize_warnings(receipt.get("warnings"))
+    unknown = sorted({"input_tokens", "output_tokens", "cached_input_tokens",
+                      "reasoning_output_tokens"} - set(usage or {}))
     return (f"EXECUÇÃO — AGUARDANDO AUDITORIA — #{n}\n"
             f"main={sha}; PR=#{pilot['pr']}; head={pilot['implementation_sha']}; tree={pilot['integrated_tree']}\n"
             f"Critérios: preflight documental={json.dumps(proof['documents'], sort_keys=True)}; "
             f"checks pré-claim={json.dumps(proof['checks'], sort_keys=True)}; "
             f"assunção=confirmada; execução={outcome}; rc={rc}; duração={duration:.3f}s; "
             f"cleanup={cleanup}; hash log privado={log}. "
+            f"tokens observados: {json.dumps(usage, sort_keys=True)}; "
+            f"contadores desconhecidos: {json.dumps(unknown)}; "
+            f"avisos saneados: {json.dumps(warnings, sort_keys=True)}. "
+            "Sem inferência de cobrança. "
             "Sem prova de mérito semântico pelo parser/rc; revisão humana obrigatória. "
             "Responsável: auditoria, conferir evidências privadas, limites e resultado por critério; "
             "se parcial/negado/incerto, reconciliar identidade e estado sem replay, nova decisão específica "

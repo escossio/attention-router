@@ -694,17 +694,22 @@ class TestNativeRelease(unittest.TestCase):
         runner = Runner()
         runner.release = self.gate
         runner.result["cleanup_confirmed"] = True
+        warning = {"code": "code_mode_host_disabled_fail_closed",
+                   "message_sha256": m.CODE_MODE_WARNING_SHA}
+        runner.result["warnings"] = [warning]
+        runner.result["model_text"] = "PRIVATE_MODEL_OUTPUT"
         orig = self.gh.comment
         def comment(n, body):
             self.assertTrue(self.gate.marker.exists())
             orig(n, body)
         self.gh.comment = comment
-        with tempfile.TemporaryDirectory() as state:
+        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as projection_dir:
             journal = m.Journal(state)
             try:
                 ctl = m.Controller(self.gh, journal,
                     {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"542": self.pilot}},
                     runner)
+                ctl.projection = m.Projection(projection_dir, journal.root)
                 ready = []
                 def on_ready():
                     self.assertFalse(self.gh.writes)
@@ -719,6 +724,24 @@ class TestNativeRelease(unittest.TestCase):
                                               sleep=advance, on_ready=on_ready), "ok")
                 self.assertEqual(runner.calls, 1)
                 self.assertEqual(self.gh.rows[542][1], m.AUDIT)
+                result = self.gh.comments[542][-1]["body"]
+                record = next(iter(journal.data.values()))
+                self.assertEqual(result, record["return_body"])
+                self.assertIn('tokens observados: {"input_tokens": 10}', result)
+                self.assertIn(warning["code"], result)
+                self.assertIn(warning["message_sha256"], result)
+                self.assertIn("Sem inferência de cobrança", result)
+                self.assertNotIn("PRIVATE_MODEL_OUTPUT", result)
+                self.assertNotIn(m.CODE_MODE_WARNING, result)
+                data = json.loads(ctl.projection.path.read_text())
+                self.assertEqual(data["schema_version"], 1)
+                self.assertEqual(data["last_return"]["tokens"], {"input_tokens": 10})
+                fixture = json.loads((Path(__file__).parents[1] /
+                    "ops/github-orchestrator/fixtures/state-v1.json").read_text())
+                self.assertEqual(set(data), set(fixture))
+                self.assertEqual(set(data["last_return"]),
+                    {"issue", "sha", "outcome", "at", "duration_seconds", "tokens"})
+                self.assertNotIn("warnings", data["last_return"])
             finally:
                 journal.close()
 
@@ -933,3 +956,41 @@ class TestNativeRelease(unittest.TestCase):
         self.gate.complete({"phase":"done","cleanup_confirmed":True})
         self.assertFalse(self.gate.pending.exists())
         self.assertTrue(self.gate.marker.exists())
+
+    def test_v3_return_observability_valid_absent_invalid_and_hostile(self):
+        self.reserve()
+        proof = self.gate.proof
+        warning = {"code": "code_mode_host_disabled_fail_closed",
+                   "message_sha256": m.CODE_MODE_WARNING_SHA}
+        valid = {"input_tokens": 19957, "output_tokens": 620,
+                 "cached_input_tokens": 0, "reasoning_output_tokens": 0}
+        cases = [
+            ("valid", {"usage": valid, "warnings": [warning]}, valid, [warning]),
+            ("absent", {}, None, []),
+            ("invalid", {"usage": {"input_tokens": True, "output_tokens": -1,
+                                   "cached_input_tokens": 1.5, "reasoning_output_tokens": "12"},
+                         "warnings": {"code": "SECRET_WARNING"}}, None, []),
+            ("hostile", {"usage": {"input_tokens": 3, "output_tokens": "SECRET_TOKEN",
+                                   "PRIVATE_KEY": 123},
+                         "warnings": [{**warning, "message": "SECRET_WARNING"}],
+                         "model_text": "PRIVATE_MODEL_OUTPUT"}, {"input_tokens": 3}, []),
+            ("mixed warning", {"usage": {"output_tokens": 0},
+                               "warnings": [warning, {"code": "SECRET_WARNING"}]},
+             {"output_tokens": 0}, []),
+            ("invalid usage type", {"usage": ["SECRET_TOKEN"], "warnings": [warning]}, None, [warning]),
+        ]
+        for label, raw, usage, warnings in cases:
+            with self.subTest(label=label):
+                receipt = {"exit": 0, "log_sha256": "a"*64, "cleanup_confirmed": True, **raw}
+                body = m.native_return(542, SHA, self.pilot, proof, receipt, "ok", 1.0)
+                self.assertIn(f"tokens observados: {json.dumps(usage, sort_keys=True)}", body)
+                self.assertIn(f"avisos saneados: {json.dumps(warnings, sort_keys=True)}", body)
+                unknown = sorted(set(valid) - set(usage or {}))
+                self.assertIn(f"contadores desconhecidos: {json.dumps(unknown)}", body)
+                self.assertIn("Sem inferência de cobrança", body)
+                self.assertIn("cleanup=confirmado", body)
+                self.assertIn("a"*64, body)
+                self.assertIn("revisão humana obrigatória", body)
+                for prohibited in ("PRIVATE_MODEL_OUTPUT", "SECRET_TOKEN", "SECRET_WARNING",
+                                   "PRIVATE_KEY", m.CODE_MODE_WARNING):
+                    self.assertNotIn(prohibited, body)
