@@ -36,6 +36,7 @@ test("fresh and stale samples, separated from SSH duration and tasks", () => {
   assert.equal(run("computeNode(node, now, true).task"), null);
   assert.equal(run("computeNode({...node,reachable:false,state:'OFFLINE'},now).state"), "OFFLINE");
   assert.equal(run("computeNode({...node,sampled_at:null},now).state"), "STALE");
+  assert.equal(run("computeNode({...node,sampled_at:new Date(now+60000).toISOString()},now).state"), "STALE");
 });
 test("five cards/dispatch identities and unknown visual state", () => {
   for (const id of ["ci01","ci02","ci03","ci04"]) assert.match(markup,new RegExp('id="flow-'+id+'"'));
@@ -47,4 +48,18 @@ test("five cards/dispatch identities and unknown visual state", () => {
   ctx.payload.computeUnavailable=true;
   run("renderDispatch(payload)");
   assert.match(elements["#dispatch-title"].textContent,/desconhecido/);
+});
+
+test("dispatch requires exact SHA, repository, suite and worker when known", () => {
+  ctx.task = {sha:"a".repeat(40),sha_short:"a".repeat(12),repository:"attention-router",suite:"python"};
+  ctx.job = {...ctx.task,selected_worker:"ci04"};
+  ctx.worker = {...ctx.node,id:"ci04",task:ctx.task};
+  assert.equal(run("matchesLiveTask(worker,job)"), true);
+  assert.equal(run("matchesLiveTask({...worker,id:'ci03'},job)"), false);
+  assert.equal(run("matchesLiveTask(worker,{...job,suite:'transport'})"), false);
+  assert.equal(run("matchesLiveTask(worker,{...job,repository:'andy-android'})"), false);
+  assert.equal(run("matchesLiveTask(worker,{...job,sha:'a'.repeat(12)+'b'.repeat(28)})"), false);
+  assert.equal(run("matchesLiveTask(worker,{...job,sha:null})"), false);
+  assert.equal(run("computeDispatchUnavailable([{id:'agt',reachable:true},worker],null)"), true);
+  assert.equal(run("computeDispatchUnavailable([{id:'agt',reachable:true}],null)"), false);
 });

@@ -15,7 +15,9 @@ try:
 finally:
     sys.path.remove(str(PANEL))
 
-SNAPSHOT = """__PROC__
+SNAPSHOT = """__IDENTITY__
+00000000-0000-4000-8000-000000000001
+__PROC__
 cpu 100 0 20 200 0 0 0 0
 cpu0 50 0 10 100 0 0 0 0
 cpu1 50 0 10 100 0 0 0 0
@@ -84,6 +86,32 @@ class ComputeTest(unittest.TestCase):
         })
         self.assertEqual(result["selected_worker"], "ci04")
         self.assertEqual(set(result["workers"]), {"ci03","ci04"})
+
+    def test_duplicate_observed_boot_identity_quarantines_both_aliases(self):
+        cfg1 = {"label":"CI03", "role":"worker", "host":"alias-one"}
+        cfg2 = {"label":"CI04", "role":"worker", "host":"alias-two"}
+        with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT):
+            nodes = [panel._sample_node("ci03", cfg1), panel._sample_node("ci04", cfg2)]
+        result = panel._reconcile_node_identities(nodes)
+        self.assertTrue(all(n["state"] == "UNKNOWN" and not n["reachable"] for n in result))
+        self.assertTrue(all("_boot_identity" not in n for n in result))
+
+    def test_distinct_identities_are_not_published_and_missing_identity_is_unknown(self):
+        cfg = {"label":"CI04", "role":"worker", "host":"alias-two"}
+        with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT):
+            good = panel._sample_node("ci01", panel.NODES["ci01"])
+        with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT.replace("000000000001","000000000002")):
+            good2 = panel._sample_node("ci04", cfg)
+        result = panel._reconcile_node_identities([good,good2])
+        self.assertTrue(all(n["reachable"] and "_boot_identity" not in n for n in result))
+        with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT.replace("00000000-0000-4000-8000-000000000001","")):
+            self.assertEqual(panel._sample_node("ci04", cfg)["state"],"UNKNOWN")
+
+    def test_dispatch_does_not_merge_different_suites(self):
+        task = {"sha":"a"*40,"repository":"attention-router","suite":"python","elapsed_seconds":10}
+        other = dict(task, suite="transport", elapsed_seconds=200)
+        self.assertIsNone(panel._dispatch([{"id":"ci01","task":task},{"id":"ci04","task":other}], []))
+        self.assertIsNone(panel._dispatch([{"id":"ci01","task":task},{"id":"ci04","task":task}], []))
 
     def test_malformed_memory_is_unknown(self):
         self.assertEqual(panel._memory(["MemTotal: 0 kB", "MemAvailable: 100 kB"]), (None, None))

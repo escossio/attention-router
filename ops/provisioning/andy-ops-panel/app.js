@@ -87,8 +87,8 @@ function buildBlocks(value, count, className) {
 const COMPUTE_STALE_MS = 15000;
 function computeNode(node, now = Date.now(), forceStale = false) {
   const stamp = node.sampled_at ? Date.parse(node.sampled_at) : NaN;
-  const age = Number.isFinite(stamp) ? Math.max(0, Math.floor((now - stamp) / 1000)) : null;
-  const stale = node.reachable && (forceStale || !Number.isFinite(stamp) || now - stamp > COMPUTE_STALE_MS);
+  const age = Number.isFinite(stamp) ? (stamp <= now ? Math.floor((now - stamp) / 1000) : null) : null;
+  const stale = node.reachable && (forceStale || !Number.isFinite(stamp) || stamp > now || now - stamp > COMPUTE_STALE_MS);
   return {
     ...node, sample_age_seconds: age,
     ...(stale ? {reachable: false, state: "STALE", cpu_percent: null, cores: [],
@@ -244,7 +244,7 @@ function renderDispatch(payload) {
   } else {
     title.textContent = "Último despacho: " + String(dispatch.status || "—");
     const worker = dispatch.selected_worker ? " · " + dispatch.selected_worker.toUpperCase() : "";
-    meta.textContent = "Fim registrado " + fmtTime(dispatch.finished_at) + worker
+    meta.textContent = (dispatch.finished_at ? "Fim registrado " + fmtTime(dispatch.finished_at) : "Sem recibo terminal") + worker
       + " · teste " + fmtDuration(dispatch.worker_duration_seconds)
       + " · total " + fmtDuration(dispatch.elapsed_seconds);
   }
@@ -680,15 +680,29 @@ function renderInvestigator(obs) {
   });
 }
 
+function matchesLiveTask(node, job) {
+  const task = node.task;
+  return Boolean(node.reachable && task && job &&
+    /^[0-9a-f]{40}$/.test(job.sha || "") && task.sha === job.sha &&
+    task.repository === job.repository && task.suite === job.suite &&
+    (!job.selected_worker || node.id === job.selected_worker));
+}
+
+function computeDispatchUnavailable(nodes, dispatch) {
+  const agtReachable = nodes.some(node => node.id === "agt" && node.reachable);
+  const anyLiveTask = nodes.some(node => node.reachable && node.task);
+  return !agtReachable || (!dispatch && anyLiveTask) ||
+    (dispatch?.status === "RUNNING" && !nodes.some(node => matchesLiveTask(node, dispatch)));
+}
+
 function render(payload) {
   const nodes = (Array.isArray(payload.nodes) ? payload.nodes : []).map((node) => computeNode(node));
   state.lastPayload = {...payload, nodes};
   renderNodes(nodes);
   const dispatch = payload.dispatch;
-  const hasLiveTask = nodes.some((node) => node.reachable && node.task && node.task.sha_short === dispatch?.sha_short);
-  const computeUnavailable = !nodes.some((node) => node.id === "agt" && node.reachable) || (dispatch?.status === "RUNNING" && !hasLiveTask);
+  const computeUnavailable = computeDispatchUnavailable(nodes, dispatch);
   renderDispatch({...payload, nodes, computeUnavailable, dispatch: computeUnavailable && dispatch?.status === "RUNNING" ? null : dispatch});
-  renderDispatchHistory((payload.recent || []).map((job) => job.status === "RUNNING" && !nodes.some((node) => node.reachable && node.task?.sha_short === job.sha_short) ? {...job, status: "UNKNOWN"} : job));
+  renderDispatchHistory((payload.recent || []).map((job) => job.status === "RUNNING" && !nodes.some((node) => matchesLiveTask(node, job)) ? {...job, status: "UNKNOWN"} : job));
   renderChat(payload.chat || {});
   renderTransport(payload.transport_observability || {});
   renderMessageTraces(payload.message_traces || {});

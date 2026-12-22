@@ -133,7 +133,7 @@ AGT is the control plane; CI01/CI02/CI03/CI04 are independently observed worker 
 
 Live process inspection recognizes `andy-ci-distributed`, `andy-ci-reprofile`, `andy-ci-run` and PostgreSQL pytest shards. Completed distributed jobs are loaded from the control-plane summaries.
 
-A dispatch is shown as `RUNNING` only when a live AGT/worker process reports that exact SHA. Directory age alone never implies active work. Early scheduler failures persist a terminal `summary.json` and therefore appear as `FAIL` with a failure class; a log directory without both a terminal summary and a live process is shown as `INCOMPLETE`.
+The live job banner requires a coherent exact SHA, repository and suite from live processes; ambiguous concurrent jobs remain visible on individual worker cards. A directory without a summary is always `INCOMPLETE`: shortened SHA and directory age cannot prove an individual dispatch is active. Terminal summaries retain their reported outcome. A future sample is not fresh. SSH probes use strict host-key verification; duplicate or missing boot identity is not counted as independent telemetry. Boot identity stays collector-internal and does not establish workload certification.
 
 ## Security boundary
 

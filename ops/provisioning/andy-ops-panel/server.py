@@ -79,6 +79,8 @@ NODES = {
 }
 
 REMOTE_SNAPSHOT = r"""
+printf '__IDENTITY__\n'
+cat /proc/sys/kernel/random/boot_id
 printf '__PROC__\n'
 grep -E '^cpu[0-9]* ' /proc/stat
 printf '__MEM__\n'
@@ -112,6 +114,8 @@ def _run_snapshot(host: str | None) -> str:
             "-o",
             "BatchMode=yes",
             "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
             f"ConnectTimeout={max(1, int(SSH_TIMEOUT))}",
             host,
             REMOTE_SNAPSHOT,
@@ -129,9 +133,12 @@ def _run_snapshot(host: str | None) -> str:
 
 
 def _sections(raw: str) -> dict[str, list[str]]:
-    sections = {"PROC": [], "MEM": [], "TEMP": [], "TASK": []}
+    sections = {"IDENTITY": [], "PROC": [], "MEM": [], "TEMP": [], "TASK": []}
     current: str | None = None
     for line in raw.splitlines():
+        if line == "__IDENTITY__":
+            current = "IDENTITY"
+            continue
         if line == "__PROC__":
             current = "PROC"
             continue
@@ -341,6 +348,9 @@ def _sample_node(node_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
         return _unavailable_node(node_id, cfg, "UNKNOWN")
     try:
         parts = _sections(_run_snapshot(host))
+        identities = parts["IDENTITY"]
+        if len(identities) != 1 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", identities[0]):
+            return _unavailable_node(node_id, cfg, "UNKNOWN")
         counters = _parse_cpu(parts["PROC"])
         logical_cpus = sum(key[3:].isdigit() for key in counters if key.startswith("cpu"))
         if "cpu" not in counters or not logical_cpus:
@@ -359,10 +369,24 @@ def _sample_node(node_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
             "temperature_c": temp, "temperature_source": temp_source, "task": task,
             "sample_ms": round((time.monotonic() - started) * 1000),
             "sampled_at": sampled_at,
+            "_boot_identity": identities[0],  # internal only; removed before publication
         }
     except Exception:
         return _unavailable_node(node_id, cfg, "OFFLINE",
                                  round((time.monotonic() - started) * 1000))
+
+
+def _reconcile_node_identities(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Equal kernel boot IDs indicate two samples of the same running host.
+    # Quarantine every ambiguous alias instead of counting the host twice.
+    # The ID never leaves this collector; it is not a worker credential.
+    identities = [node.pop("_boot_identity", None) for node in nodes]
+    result = []
+    for node, identity in zip(nodes, identities):
+        if node.get("reachable") and (not identity or identities.count(identity) != 1):
+            node = _unavailable_node(node["id"], node, "UNKNOWN", node.get("sample_ms"))
+        result.append(node)
+    return result
 
 
 def _worker_start_from_log(log_path: Path) -> str | None:
@@ -459,7 +483,6 @@ def _dispatch_worker_details(path: Path, summary: dict[str, Any]) -> dict[str, A
 
 def _recent_dispatches(
     limit: int = 35,
-    active_sha_shorts: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not LOG_ROOT.exists():
         return []
@@ -511,11 +534,10 @@ def _recent_dispatches(
             if isinstance(summary, dict) else None
         )
         detail = _dispatch_worker_details(path, summary) if isinstance(summary, dict) else {}
-        active = active_sha_shorts or set()
         status = (
             summary.get("status")
             if isinstance(summary, dict)
-            else ("RUNNING" if sha_short in active else "INCOMPLETE")
+            else "INCOMPLETE"  # a directory prefix cannot establish run identity
         )
         result.append({
             "id": path.name,
@@ -551,41 +573,29 @@ def _recent_dispatches(
 def _dispatch(nodes: list[dict[str, Any]], recent: list[dict[str, Any]]) -> dict[str, Any] | None:
     active = [node for node in nodes if node.get("task")]
     if active:
-        sha = next(
-            (
-                node["task"].get("sha")
-                for node in active
-                if node["task"].get("sha")
-            ),
-            None,
-        )
-        suite = next(
-            (
-                node["task"].get("suite")
-                for node in active
-                if node["task"].get("suite")
-            ),
-            "postgres",
-        )
-        repository = next(
-            (
-                node["task"].get("repository")
-                for node in active
-                if node["task"].get("repository")
-            ),
-            "attention-router",
-        )
-        elapsed = max(
-            (node["task"].get("elapsed_seconds", 0) for node in active),
-            default=0,
-        )
+        # Do not mix elapsed time or attributes between independent jobs. A
+        # live task without exact provenance remains visible on its own card.
+        tasks = [node["task"] for node in active]
+        keys = {(task.get("repository"), task.get("sha"), task.get("suite")) for task in tasks}
+        if len(keys) != 1:
+            return None
+        repository, sha, suite = next(iter(keys))
+        if not repository or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or not suite:
+            return None
+        workers = [node["id"] for node in active if node["id"] != "agt"]
+        # Without an observed control-plane dispatch, parallel matching
+        # workers may be entirely independent runs of the same job.
+        if len(workers) > 1 and not any(node["id"] == "agt" and node["task"].get("kind") == "DISPATCH" for node in active):
+            return None
+        # A live banner describes the observed job, not a certified dispatch receipt.
         return {
             "status": "RUNNING",
             "repository": repository,
             "sha": sha,
-            "sha_short": sha[:12] if sha else None,
+            "sha_short": sha[:12],
             "suite": suite,
-            "elapsed_seconds": elapsed,
+            "selected_worker": workers[0] if len(workers) == 1 else None,
+            "elapsed_seconds": max(task.get("elapsed_seconds", 0) for task in tasks),
             "source": "live-process",
         }
     if recent:
@@ -873,13 +883,8 @@ def _sample_loop() -> None:
                 "traces": [],
             }
 
-        nodes = [nodes_by_id[node_id] for node_id in NODES]
-        active_sha_shorts = {
-            task["sha_short"]
-            for node in nodes
-            if (task := node.get("task")) and task.get("sha_short")
-        }
-        history = _recent_dispatches(active_sha_shorts=active_sha_shorts)
+        nodes = _reconcile_node_identities([nodes_by_id[node_id] for node_id in NODES])
+        history = _recent_dispatches()
         for node in nodes:
             if node["id"] == "agt":
                 continue
