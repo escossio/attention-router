@@ -17,6 +17,13 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/orchestrator-mgmt-state-
 NOW = dt.datetime.fromisoformat("2030-01-01T12:01:00+00:00")
 
 
+def source_env(directory):
+    return {"ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR": str(directory),
+            "ANDY_OPS_ORCHESTRATOR_PRODUCER_UID": str(os.geteuid()),
+            "ANDY_OPS_ORCHESTRATOR_PROJECTION_GID": str(os.getegid()),
+            "ANDY_OPS_ORCHESTRATOR_READER_UID": str(os.geteuid())}
+
+
 class OrchestratorTests(unittest.TestCase):
     def setUp(self):
         self.panel = load_panel()
@@ -64,7 +71,7 @@ class OrchestratorTests(unittest.TestCase):
     def test_read_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / "state-v1.json"
-            with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR":directory}):
+            with patch.dict(os.environ, source_env(directory)):
                 self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "unavailable")
                 p.write_text(json.dumps(self.data)); p.chmod(0o640)
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"fresh")
@@ -79,6 +86,46 @@ class OrchestratorTests(unittest.TestCase):
                 self.assertEqual(self.read_snapshot(Path(directory),NOW)["status"],"invalid")
         with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR":""}):
             self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"disabled")
+
+    def test_validity_bound(self):
+        observed = dt.datetime.fromisoformat(self.data["observed_at"])
+        self.data["valid_until"] = (observed + dt.timedelta(hours=2)).isoformat()
+        self.assertEqual(self.sanitize(self.data, NOW)["status"], "fresh")
+        self.data["valid_until"] = (observed + dt.timedelta(hours=2, seconds=1)).isoformat()
+        with self.assertRaises(ValueError):
+            self.sanitize(self.data, NOW)
+
+    def test_ancestor_and_identity_guards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / "producer"
+            private.mkdir(mode=0o700)
+            f = private / "state-v1.json"
+            f.write_text(json.dumps(self.data))
+            f.chmod(0o640)
+            with patch.dict(os.environ, source_env(private)):
+                self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "fresh")
+                with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PRODUCER_UID":str(os.geteuid()+1)}):
+                    self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "access_denied")
+                with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PROJECTION_GID":str(os.getegid()+1)}):
+                    self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "access_denied")
+                with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_READER_UID":str(os.geteuid()+1)}):
+                    self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "access_denied")
+                with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PRODUCER_UID":""}):
+                    self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "invalid")
+                root.chmod(0o777)
+                try:
+                    self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "access_denied")
+                finally:
+                    root.chmod(0o700)
+                hardlink = root / "other"
+                os.link(f, hardlink)
+                self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "invalid")
+                hardlink.unlink()
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            with patch.dict(os.environ, source_env(alias / "producer")):
+                self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "invalid")
 
     def test_actual_route_no_effects(self):
         with patch.object(self.panel, "read_snapshot", return_value={"status":"disabled"}) as reader:

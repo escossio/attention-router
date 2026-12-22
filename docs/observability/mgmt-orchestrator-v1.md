@@ -48,3 +48,33 @@ Sem merge ou publicação autorizados. Rollback antes de publicação:
 descartar a branch candidata. Em eventual janela aprovada: backup e
 reversão dos arquivos compartilhados e ambiente aprovados, remover só
 os novos ativos e restaurar o serviço existente; não tocar produtor.
+
+## Revisão de fronteira após aceite focal
+
+Contrato e fixture reconferidos no produtor candidato #537 head
+389bf6cbdf86705f3e5e8a5942f84f58460a56fe. O blob da fixture permanece
+bf598d1f39d910db48f58f1c761230f488428f66. A implementação atual valida
+poll_seconds entre 10 e 3600 e publica valid_until = observed_at + 2 *
+poll_seconds; o consumidor rejeita validade maior que 7200 s, inclusive
+quando as datas estão no futuro. Não conhece o intervalo individual,
+portanto não presume que todos os snapshots tenham TTL de 120 s.
+
+Ao habilitar a fonte, o operador deve provisionar explicitamente
+ANDY_OPS_ORCHESTRATOR_PRODUCER_UID, ANDY_OPS_ORCHESTRATOR_PROJECTION_GID
+e ANDY_OPS_ORCHESTRATOR_READER_UID (IDs numéricos reais, não defaults).
+O processo confere EUID, grupo do diretório e arquivo e UID do produtor.
+Com identidades diferentes exige associação ao grupo, 0750 no diretório
+e 0640 no arquivo; a projeção é o único objeto autorizado. A configuração
+é privada e nunca publicada no browser. Nenhuma conta ou permissão do
+runtime foi alterada. O serviço MGMT atual roda como root; a checagem
+explícita de EUID não é isolamento DAC se produtor/leitor usam root.
+Uma futura janela deve aprovar os UIDs/GID reais e avaliar separação
+efetiva antes de afirmar isolamento de credenciais ou journal no nível
+do processo; o leitor não recebe acesso a esses objetos por design.
+
+Cada componente absoluto é aberto por dirfd com O_NOFOLLOW (sem resolve
+da origem), rejeitando ancestrais de dono não confiável ou escrita
+grupo/outros; exceção somente para diretório sticky do root, cujos
+filhos selecionados também são verificados. O arquivo deve ser regular,
+sem hardlink, dono/grupo esperados. A origem não pode situar-se na raiz
+estática. Permissões e identidade não dão ao leitor poderes de ação.

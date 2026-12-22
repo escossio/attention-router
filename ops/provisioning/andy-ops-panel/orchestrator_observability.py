@@ -10,6 +10,8 @@ STATES = ("Planejado", "Fila de execução", "Em execução", "Fila de auditoria
           "Aguardando proprietário", "Concluído")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
 LIMIT = 128 * 1024
+# Producer v1: poll_seconds 10..3600; valid_until = observed_at + 2 * poll_seconds.
+MAX_VALIDITY = dt.timedelta(seconds=7200)
 
 
 def integer(v):
@@ -73,7 +75,7 @@ def sanitize(raw, now):
     if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
         raise ValueError("schema")
     observed, valid = stamp(raw["observed_at"]), stamp(raw["valid_until"])
-    if valid <= observed or observed > now:
+    if valid <= observed or valid - observed > MAX_VALIDITY or observed > now:
         raise ValueError("snapshot time")
     if now > valid:
         return {"status": "stale", "observed_at": observed.isoformat(),
@@ -101,30 +103,79 @@ def sanitize(raw, now):
             "queue": queue, "running": running, "last_return": entry(raw["last_return"], True)}
 
 
+def configured_id(name):
+    raw = os.environ.get(name, "")
+    if not re.fullmatch(r"[0-9]{1,10}", raw):
+        raise ValueError("identity configuration")
+    value = int(raw)
+    if value >= 2**32 - 1:
+        raise ValueError("identity configuration")
+    return value
+
+
+def open_private_directory(directory, producer, group):
+    """Walk each absolute path component by fd; never follow a symlink.
+    Root-owned sticky directories (e.g. /tmp) are safe only because each
+    selected child must also have a trusted owner and protected metadata.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in directory.parts[1:]:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            info = os.fstat(fd)
+            trusted_sticky = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if info.st_uid not in (0, producer) or (info.st_mode & 0o022 and not trusted_sticky):
+                raise PermissionError("untrusted ancestor")
+        info = os.fstat(fd)
+        if (info.st_uid != producer or info.st_gid != group
+                or stat.S_IMODE(info.st_mode) not in (0o700, 0o750)):
+            raise PermissionError("directory identity or permissions")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def read_snapshot(static_root, now=None):
     """Only a fixed filename in a privately configured local directory.
     No query/path inputs, symlinks, FIFOs, network requests or raw errors.
+    Explicit Unix identities are required whenever the source is enabled.
     """
     configured = os.environ.get("ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR")
     if not configured:
         return {"status": "disabled"}
     try:
+        producer = configured_id("ANDY_OPS_ORCHESTRATOR_PRODUCER_UID")
+        group = configured_id("ANDY_OPS_ORCHESTRATOR_PROJECTION_GID")
+        reader = configured_id("ANDY_OPS_ORCHESTRATOR_READER_UID")
+        if os.geteuid() != reader:
+            raise PermissionError("reader identity")
         directory = Path(configured)
-        if not directory.is_absolute() or directory.is_symlink():
+        if (not directory.is_absolute() or directory == Path("/")
+                or str(directory) != configured or ".." in directory.parts):
             raise ValueError("directory")
-        directory = directory.resolve(strict=True)
         root = Path(static_root).resolve()
         if directory == root or root in directory.parents:
             raise ValueError("static root")
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = open_private_directory(directory, producer, group)
         try:
-            if stat.S_IMODE(os.fstat(fd).st_mode) not in (0o700, 0o750):
-                raise PermissionError("directory permissions")
+            directory_mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            # For a distinct reader, require real group membership and group
+            # read/traverse even when the reader is privileged.
+            if reader != producer and (group not in {os.getegid(), *os.getgroups()} or directory_mode != 0o750):
+                raise PermissionError("reader group")
             f = os.open("state-v1.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(f, "rb") as stream:
                 info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640) or info.st_size > LIMIT:
+                mode = stat.S_IMODE(info.st_mode)
+                if (not stat.S_ISREG(info.st_mode) or mode not in (0o600, 0o640)
+                        or info.st_nlink != 1 or info.st_size > LIMIT):
                     raise ValueError("file boundary")
+                if info.st_uid != producer or info.st_gid != group or (reader != producer and mode != 0o640):
+                    raise PermissionError("file identity or reader group")
                 data = stream.read(LIMIT + 1)
                 if len(data) > LIMIT:
                     raise ValueError("size")
