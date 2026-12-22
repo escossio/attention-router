@@ -22,6 +22,13 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 SYNTHETIC_ID = re.compile(r"ANDY-PILOTO-[A-Z0-9-]{4,48}")
 OBJECTIVE = "governance_obligations"
+NATIVE_CHECKS = {
+    "python-tests": 15368, "transport-tests": 15368, "docker-build": 15368,
+    "secret-scan": 15368, "impact": 15368, "Analyze (python)": 15368,
+    "Analyze (javascript-typescript)": 15368, "Analyze (actions)": 15368,
+    "CodeQL": 57789, "distributed-postgres": 4982054, "distributed-python": 4982054,
+}
+NATIVE_RELEASE_ROOT = Path("/var/lib/andy-orchestrator/one-shot")
 RECEIPT_OUTCOMES = ("ok", "timeout", "failed", "invalid_output", "blocked_or_failed")
 
 
@@ -149,6 +156,49 @@ class GitHub:
     def main(self):
         return json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main"]))["commit"]["sha"]
 
+    def native_checks(self, sha):
+        if not SHA.fullmatch(sha):
+            raise Blocked("native_implementation_sha")
+        pr = json.loads(cmd(["gh", "api", f"repos/{self.repo}/pulls/537"]))
+        if (pr["state"] != "open" or pr["head"]["sha"] != sha
+                or pr["head"]["repo"]["full_name"] != self.repo
+                or pr["base"]["ref"] != "main"):
+            raise Blocked("native_pr_drift")
+        protection = json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main/protection/required_status_checks"]))
+        rules = json.loads(cmd(["gh", "api", f"repos/{self.repo}/rules/branches/main"]))
+        expected = {name.casefold(): app for name, app in NATIVE_CHECKS.items()}
+        actual = {}
+        if protection.get("strict") is not True or not protection.get("checks"):
+            raise Blocked("native_protection_unconfirmed")
+        for row in protection["checks"]:
+            actual[row["context"].casefold()] = row["app_id"]
+        required = [r["parameters"] for r in rules if r["type"] == "required_status_checks"]
+        if not required:
+            raise Blocked("native_rules_unconfirmed")
+        for rule in required:
+            if rule.get("strict_required_status_checks_policy") is not True:
+                raise Blocked("native_rules_unconfirmed")
+            for row in rule["required_status_checks"]:
+                name, app = row["context"].casefold(), row["integration_id"]
+                if name in actual and actual[name] != app:
+                    raise Blocked("native_protection_conflict")
+                actual[name] = app
+        if (not {"python-tests", "transport-tests", "docker-build", "secret-scan",
+                 "analyze (python)", "analyze (javascript-typescript)",
+                 "distributed-postgres", "distributed-python"} <= set(actual)
+                or any(expected.get(k) != v for k, v in actual.items())):
+            raise Blocked("native_protection_drift")
+        payload = json.loads(cmd(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?filter=latest&per_page=100"]))
+        rows = payload["check_runs"]
+        if payload["total_count"] != len(rows):
+            raise Blocked("native_checks_incomplete")
+        for name, app in NATIVE_CHECKS.items():
+            matches = [x for x in rows if x["name"] == name]
+            if (len(matches) != 1 or matches[0]["app"]["id"] != app
+                    or matches[0]["head_sha"] != sha or matches[0]["status"] != "completed"
+                    or matches[0]["conclusion"] != "success"):
+                raise Blocked("native_check_missing_or_failed")
+
     def comment(self, n, body):
         cmd(["gh", "api", f"repos/{self.repo}/issues/{n}/comments", "-f", "body=" + body])
 
@@ -225,6 +275,11 @@ def authorized(issue, comments, pilot, owner, sha, stamp, own_marker=None):
                     "dependencies": [], "documents": list(DOCS), "expires_at": d["expires_at"],
                     "max_seconds": pilot["max_seconds"], "objective": OBJECTIVE,
                     "synthetic_id": pilot["synthetic_id"]}
+        if "implementation_sha" in pilot:
+            if issue["number"] != 538 or not SHA.fullmatch(pilot["implementation_sha"]):
+                return False
+            expected.update(version=2, implementation_sha=pilot["implementation_sha"],
+                            one_shot=True, pr=537, required_checks=sorted(NATIVE_CHECKS))
         expiry = dt.datetime.fromisoformat(d["expires_at"])
         if d != expected or expiry.tzinfo is None or not stamp < expiry or not SYNTHETIC_ID.fullmatch(pilot["synthetic_id"]):
             return False
@@ -391,6 +446,83 @@ def atomic_json(path, value, mode=0o600):
         os.close(fd)
 
 
+class NativeRelease:
+    """Explicit, owner-pinned, single-use future #538 release. No default arm."""
+    def __init__(self, gh, pilot, release_id, *, root=NATIVE_RELEASE_ROOT, clock=now,
+                 monotonic=time.monotonic, checkout=None):
+        if (type(release_id) is not int or release_id != pilot.get("comment_id")
+                or not SHA.fullmatch(pilot.get("implementation_sha", ""))
+                or type(pilot.get("max_seconds")) is not int or not 6 <= pilot["max_seconds"] <= 120):
+            raise Blocked("native_release_not_pinned")
+        self.gh, self.pilot, self.id = gh, pilot, release_id
+        self.root, self.clock, self.monotonic = Path(root), clock, monotonic
+        self.checkout = checkout or self.verify_checkout
+        self.marker = self.root / f"release-{release_id}.json"
+        self.active = None
+        self.deadline = None
+        self.launched = False
+
+    def verify_checkout(self):
+        here = Path(__file__).resolve().parent
+        top = Path(cmd(["git", "-C", str(here), "rev-parse", "--show-toplevel"]).strip()).resolve()
+        if (here != top / "ops/github-orchestrator"
+                or cmd(["git", "-C", str(top), "rev-parse", "HEAD"]).strip() != self.pilot["implementation_sha"]
+                or cmd(["git", "-C", str(top), "status", "--porcelain", "--untracked-files=all"]).strip()):
+            raise Blocked("native_checkout_drift")
+
+    def verify(self, issue, comments, sha, marker=None):
+        if (issue.get("number") != 538 or not authorized(issue, comments, self.pilot,
+                "escossio", sha, self.clock(), marker)):
+            raise Blocked("native_release_revoked_or_expired")
+        if self.deadline is not None and self.monotonic() >= self.deadline:
+            raise Blocked("native_release_window_elapsed")
+        self.checkout()
+        self.gh.native_checks(self.pilot["implementation_sha"])
+
+    def reserve(self, issue, comments, sha):
+        if self.active is not None:
+            raise Blocked("native_release_already_consumed")
+        self.verify(issue, comments, sha)
+        st = self.root.stat()
+        if (self.root.resolve() != self.root or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or not self.root.is_dir()):
+            raise Blocked("native_release_directory_not_private")
+        decision = next(c for c in comments if c["id"] == self.id)
+        expires = dt.datetime.fromisoformat(json.loads(decision["body"])["expires_at"])
+        seconds = min(self.pilot["max_seconds"], (expires-self.clock()).total_seconds())
+        if seconds < 6:
+            raise Blocked("native_release_insufficient_window")
+        # Global per-decision marker: O_EXCL prohibits retry even in a different journal.
+        value = {"issue": 538, "decision": self.id, "main": sha,
+                 "implementation": self.pilot["implementation_sha"], "consumed_at": self.clock().isoformat()}
+        try:
+            fd = os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError as exc:
+            raise Blocked("native_release_already_consumed") from exc
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.active = value
+        self.deadline = self.monotonic()+seconds
+
+    def remaining(self, context, seconds):
+        if (self.launched or self.active is None or context["issue"] != 538
+                or context["sha"] != self.active["main"]
+                or context["authorization_id"] != self.id):
+            raise Blocked("native_release_context_mismatch")
+        left = min(seconds, int(self.deadline-self.monotonic()))
+        if left < 6:
+            raise Blocked("native_release_window_elapsed")
+        self.launched = True
+        return left
+
+
 class Projection:
     """Optional sanitized producer. No read access to journal needed by MGMT."""
     def __init__(self, directory, state, clock=now):
@@ -466,6 +598,9 @@ class Controller:
         if observed != status or self.gh.main() != sha or not authorized(
                 issue, comments, pilot, self.c["authority"], sha, self.clock(), marker):
             raise Ineligible("eligibility_changed")
+        gate = getattr(self.runner, "release", None)
+        if gate is not None:
+            gate.verify(issue, comments, sha, marker)
         if marker and sum(c["body"] == marker for c in comments) != 1:
             raise Blocked("claim_not_confirmed")
         return item
@@ -491,6 +626,11 @@ class Controller:
             if pilot is None or self.gh.main() != r["sha"] or not authorized(issue, decision_comments, pilot, self.c["authority"], r["sha"], self.clock(), r["marker"]):
                 self.j.save(key, phase=r["phase"], disposition="authority_changed_before_return")
                 raise Blocked("authority_changed_before_return")
+            gate = getattr(self.runner, "release", None)
+            if "implementation_sha" in pilot and (gate is None or gate.active is None):
+                raise Blocked("native_release_return_requires_manual_reconciliation")
+            if gate is not None:
+                gate.verify(issue, decision_comments, r["sha"], r["marker"])
         if bodies.count(r["return_body"]) > 1:
             raise Blocked("duplicate_return")
         if r["phase"] == "result":
@@ -551,6 +691,11 @@ class Controller:
             if not live:
                 return "eligible_dry_run"
             self.ensure_open_window()
+            gate = getattr(self.runner, "release", None)
+            if gate is not None:
+                self.ensure_open_window()
+                issue, comments = self.gh.issue(n)
+                gate.reserve(issue, comments, sha)
             self.runner.preflight()
             self.ensure_open_window()
             marker = f"EXECUÇÃO — EM EXECUÇÃO — #{n} — piloto documental {uuid.uuid4().hex}; baseline {sha}; autorização {pilot['comment_id']}; sem aprovação automática."
@@ -591,6 +736,11 @@ class Controller:
                 self.active = None
             # No model text in public issue; only bounded machine-generated fields.
             outcome = receipt.get("outcome")
+            if gate is not None and outcome == "ok" and (
+                    receipt.get("cleanup_confirmed") is not True or receipt.get("exit") != 0
+                    or not isinstance(receipt.get("log_sha256"), str)
+                    or not DIGEST.fullmatch(receipt["log_sha256"])):
+                outcome = "invalid_output"
             if outcome not in RECEIPT_OUTCOMES:
                 outcome = "invalid_output"
             rc = receipt.get("exit")
@@ -674,23 +824,20 @@ class ContainerRunner:
 
 
 class NativeRunner:
-    """Native candidate wired into controller, but not dispatchable.
-
-    Removing the hard gate requires a separately audited code change.
-    No config value can arm this candidate. The private candidate path is
-    exercised by offline synthetic backends; the real boundary is imported
-    only there, never by dry-run or preflight.
-    """
-    def __init__(self, gh, config, root):
+    """Default blocked; only a consumed explicit NativeRelease can dispatch."""
+    def __init__(self, gh, config, root, release=None):
         self.gh, self.config, self.root = gh, config, Path(root)
+        self.release = release
         self.uncertain, self.cleaned = set(), set()
 
     def preflight(self):
-        raise Blocked("native_runner_pending_explicit_audit")
+        if self.release is None or self.release.active is None:
+            raise Blocked("native_runner_pending_explicit_audit")
 
     def run(self, name, context, seconds, guard):
         self.preflight()
-        # Deliberately unreachable in the current candidate.
+        guard()
+        seconds = self.release.remaining(context, seconds)
         from native_containment import run_unit
         return self._candidate(name, context, seconds, guard, run_unit)
 
@@ -803,6 +950,8 @@ def validate(config):
     if not 10 <= config["poll_seconds"] <= 3600:
         raise Blocked("poll_interval")
     for n, p in config["pilots"].items():
+        if "implementation_sha" in p and (n != "538" or not SHA.fullmatch(p["implementation_sha"])):
+            raise Blocked("native_release_scope")
         if not n.isdecimal() or int(n) <= 535 or p["repo"] != config["repo"] or not DIGEST.fullmatch(p["body_sha256"]) or type(p["comment_id"]) is not int or not 1 <= p["max_seconds"] <= 120 or not SYNTHETIC_ID.fullmatch(p.get("synthetic_id", "")):
             raise Blocked("invalid_pilot")
 
@@ -816,6 +965,7 @@ def main():
     modes.add_argument("--pilot-window-seconds", type=int)
     modes.add_argument("--watch-dry-run", action="store_true")
     parser.add_argument("--projection-dir")
+    parser.add_argument("--native-release-id", type=int)
     args = parser.parse_args()
     config_path = Path(args.config)
     live = args.live_once or args.pilot_window_seconds is not None
@@ -823,13 +973,18 @@ def main():
         raise Blocked("live_config_not_private")
     config = json.loads(config_path.read_text())
     validate(config)
+    if args.native_release_id is not None and (
+            not args.live_once or set(config["pilots"]) != {"538"} or os.geteuid() != 0):
+        raise Blocked("native_release_scope")
     if live and len(config["pilots"]) != 1:
         raise Blocked("one_explicit_pilot_required")
     journal = Journal(args.state)
     try:
         github = GitHub(config)
         projection = Projection(args.projection_dir, journal.root) if args.projection_dir else None
-        controller = Controller(github, journal, config, NativeRunner(github, config["worker"], journal.root),
+        release = (NativeRelease(github, config["pilots"]["538"], args.native_release_id)
+                   if args.native_release_id is not None else None)
+        controller = Controller(github, journal, config, NativeRunner(github, config["worker"], journal.root, release),
                                 projection=projection, mode="isolated_pilot" if live else "dry_run")
         stop_requested = False
         def request_stop(*_):

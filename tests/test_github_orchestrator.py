@@ -565,3 +565,129 @@ class TestLiveAndProjection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNativeRelease(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.issue = {"state": "open", "number": 538, "assignees": []}
+        self.comment = approval(538)
+        body = json.loads(self.comment["body"])
+        body.update(version=2, implementation_sha="b"*40, one_shot=True, pr=537,
+                    required_checks=sorted(m.NATIVE_CHECKS))
+        self.comment["body"] = json.dumps(body)
+        self.pilot = {"repo": "escossio/attention-router", "comment_id": 538,
+                      "body_sha256": m.digest(self.comment["body"]), "max_seconds": 30,
+                      "synthetic_id": body["synthetic_id"], "implementation_sha": "b"*40}
+        self.gh = GH()
+        self.gh.native_checks = lambda sha: self.assertEqual(sha, "b"*40)
+        self.t = 0
+        self.gate = self.new()
+        self.ctx = m.task_context(538, SHA, self.pilot)
+
+    def new(self):
+        return m.NativeRelease(self.gh, self.pilot, 538, root=self.root,
+                               checkout=lambda: None, monotonic=lambda: self.t)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def reserve(self):
+        self.gate.reserve(self.issue, [self.comment], SHA)
+
+    def test_explicit_release_single_use_across_restart(self):
+        self.reserve()
+        self.assertTrue(self.gate.marker.exists())
+        self.assertEqual(self.gate.remaining(self.ctx, 30), 30)
+        with self.assertRaises(m.Blocked):
+            self.gate.remaining(self.ctx, 30)
+        with self.assertRaises(m.Blocked):
+            self.new().reserve(self.issue, [self.comment], SHA)
+
+    def test_wrong_issue_sha_author_revocation_checks_and_checkout(self):
+        with self.assertRaises(m.Blocked):
+            self.gate.reserve({**self.issue, "number": 536}, [self.comment], SHA)
+        with self.assertRaises(m.Blocked):
+            self.gate.reserve(self.issue, [self.comment], "c"*40)
+        with self.assertRaises(m.Blocked):
+            self.gate.reserve(self.issue, [{**self.comment, "user": {"login": "other"}}], SHA)
+        with self.assertRaises(m.Blocked):
+            self.gate.reserve(self.issue, [self.comment, {"id": 539, "body": "revoked"}], SHA)
+        def deny(*_):
+            raise m.Blocked("check_or_checkout_drift")
+        self.gate.checkout = deny
+        with self.assertRaises(m.Blocked):
+            self.reserve()
+        self.gate.checkout = lambda: None
+        self.gh.native_checks = deny
+        with self.assertRaises(m.Blocked):
+            self.reserve()
+        self.assertFalse(self.gate.marker.exists())
+
+    def test_expiry_and_revocation_after_consumption(self):
+        self.reserve()
+        with self.assertRaises(m.Blocked):
+            self.gate.verify(self.issue, [self.comment, {"id": 539, "body": "revoked"}], SHA)
+        self.t = 31
+        with self.assertRaises(m.Blocked):
+            self.gate.verify(self.issue, [self.comment], SHA)
+        with self.assertRaises(m.Blocked):
+            self.gate.remaining(self.ctx, 30)
+
+    def test_check_runs_require_exact_app_sha_and_success(self):
+        pr = {"state": "open", "head": {"sha": "b"*40, "repo": {"full_name": "escossio/attention-router"}},
+              "base": {"ref": "main"}}
+        checks = [{"name": name, "app": {"id": app}, "head_sha": "b"*40,
+                   "status": "completed", "conclusion": "success"} for name, app in m.NATIVE_CHECKS.items()]
+        original = m.cmd
+        def fake(args):
+            if "pulls/537" in args[-1]:
+                return json.dumps(pr)
+            if "protection/required_status_checks" in args[-1]:
+                return json.dumps({"strict": True, "checks": [
+                    {"context": n, "app_id": a} for n, a in m.NATIVE_CHECKS.items()]})
+            if "rules/branches/main" in args[-1]:
+                return json.dumps([{"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": n, "integration_id": a}
+                                               for n, a in m.NATIVE_CHECKS.items()]}}])
+            return json.dumps({"total_count": len(checks), "check_runs": checks})
+        try:
+            m.cmd = fake
+            gh = m.GitHub({"repo": "escossio/attention-router", "project": 1})
+            gh.native_checks("b"*40)
+            for field, value in (("conclusion", "skipped"), ("head_sha", "c"*40), ("app", {"id": 0})):
+                old = checks[0][field]
+                checks[0][field] = value
+                with self.assertRaises(m.Blocked):
+                    gh.native_checks("b"*40)
+                checks[0][field] = old
+            checks.pop()
+            with self.assertRaises(m.Blocked):
+                gh.native_checks("b"*40)
+        finally:
+            m.cmd = original
+
+    def test_controller_consumes_before_claim_and_returns_only_to_audit(self):
+        self.gh.rows = {538: ("id538", m.QUEUE)}
+        self.gh.comments = {538: [self.comment]}
+        runner = Runner()
+        runner.release = self.gate
+        runner.result["cleanup_confirmed"] = True
+        orig = self.gh.comment
+        def comment(n, body):
+            self.assertTrue(self.gate.marker.exists())
+            orig(n, body)
+        self.gh.comment = comment
+        with tempfile.TemporaryDirectory() as state:
+            journal = m.Journal(state)
+            try:
+                ctl = m.Controller(self.gh, journal,
+                    {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"538": self.pilot}},
+                    runner)
+                self.assertEqual(ctl.tick(True), "ok")
+                self.assertEqual(runner.calls, 1)
+                self.assertEqual(self.gh.rows[538][1], m.AUDIT)
+            finally:
+                journal.close()

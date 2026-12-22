@@ -522,3 +522,20 @@ do #538. Os testes de processos reais são sintéticos e opt-in em host root/sys
 `ANDY535_SYSTEMD_TESTS=1 python3 -m unittest discover -s tests -p test_native_containment.py -v`.
 A prova autenticada integrada permanece condicionada ao resultado desses testes,
 ao Ruff local e ao CI do SHA exato, sem abrir o gate de produção.
+
+### Gate nativo one-shot (candidato #535; nenhuma liberação vigente)
+A operação padrão continua bloqueada. A futura liberação, se aprovada independentemente,
+exige comentário oficial JSON imutável versão 2 no #538, com todos os campos documentais
+da versão 1, `implementation_sha`, `one_shot: true`, `pr: 537` e
+`required_checks` igual à lista ordenada de `NATIVE_CHECKS`. O digest e ID do
+comentário, SHA de implementação, objetivo e janela devem estar pinados na configuração
+privada; a configuração sozinha não concede autoridade. O executor deverá ser invocado
+explicitamente com `--live-once --native-release-id ID`, por root, em checkout limpo
+do SHA aprovado; o diretório root privado `/var/lib/andy-orchestrator/one-shot`
+deverá ser provisionado somente na futura liberação, separado de journals variáveis.
+Não se cria nem se arma o diretório aqui. O gate verifica estado oficial, autor,
+comentários posteriores, expiração, main, head do PR, checks atuais por SHA e App,
+consome de forma exclusiva e durável antes da primeira mutação, limita uma única
+chamada e impede repetição após reinício; revalida durante guarda e antes de retorno.
+Falha de guarda/CI/checkout/cleanup bloqueia. Retorno bem-sucedido após reinício
+sem contexto ativo exige reconciliação manual. Não executar #538 neste PR de preparação.
