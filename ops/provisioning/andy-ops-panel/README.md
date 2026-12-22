@@ -4,7 +4,7 @@ LAN-only operational panel for supervising the Attention Router engineering cont
 
 The first version answers two questions quickly:
 
-1. Are AGT / CI01 / CI02 / CI03 actually using CPU, and what job did AGT assign?
+1. Are AGT / CI01 / CI02 / CI03 / CI04 actually using CPU, and what job did AGT assign?
 2. Is the Chat -> Remote Desktop Commander -> AGT tool channel still producing observable work even when the ChatGPT UI appears stalled?
 3. What HTTP traffic is entering the Client API, and what do the Docker services log for the same runtime activity?
 4. Are Browser / WhatsApp transport / owner authority / observer states coherent, and where is the latest message in the inbound-to-outbound pipeline?
@@ -15,19 +15,20 @@ The panel is intentionally small. It is not a general observability stack, not a
 
 ### Compute view
 
-Four large cards show:
+Five individually observed cards show:
 
 - AGT control plane;
-- CI01 worker;
+- CI01 physical worker;
 - CI02 worker;
 - CI03 KVM Virtualized Worker;
+- CI04 KVM Virtualized Worker (separate identity and configuration);
 - aggregate CPU and per-core block meters inspired by `btop`;
 - CPU/package temperature when Linux exposes a trustworthy hwmon sensor;
-- `RUNNING`, `IDLE`, or `OFFLINE`;
+- `RUNNING`, `IDLE`, `OFFLINE`, `UNKNOWN`, or `STALE`;
 - current assigned CI job and elapsed time;
 - recent distributed PostgreSQL dispatches and worker results.
 
-RAM is intentionally absent from V1 because it is not an operational bottleneck for this lab.
+Logical CPU count and available/total RAM are measured through /proc on each node. Disk is not part of the existing COMPUTE contract. Capacity is per node, never summed as physical infrastructure (KVM guests share a host). Reachability and observed processes do not certify scheduler eligibility. A missing or failed probe has null metrics; the age shown is time since the last valid sample, not the probe latency. The UI invalidates successful samples older than 15 seconds, or upon failed HTTP refresh.
 ### Chat / Console view
 
 The panel does not claim to know whether the ChatGPT graphical interface itself is frozen.
@@ -62,7 +63,7 @@ The panel does not gain Docker socket access and does not parse application logs
 The server samples:
 
 - local `/proc/stat` and `/sys/class/hwmon`;
-- the same sources over SSH aliases for CI01/CI02/CI03;
+- the same sources and /proc/meminfo over SSH aliases for CI01/CI02/CI03/CI04;
 - `/var/log/andy-ci/*-postgres-distributed/summary.json`;
 - the Remote Desktop Commander JSONL tool history;
 - local descendant processes of the Desktop Commander server;
@@ -83,6 +84,7 @@ Environment variables:
 - `ANDY_OPS_POLL_SECONDS` - defaults to `1.5`;
 - `ANDY_OPS_SSH_TIMEOUT` - defaults to `1.2`;
 - `ANDY_OPS_CI01_HOST`, `ANDY_OPS_CI02_HOST`, `ANDY_OPS_CI03_HOST` - SSH aliases;
+- `ANDY_OPS_CI04_HOST` - optional private SSH alias, blank until independently validated; never falls back to local sampling or an existing alias. Revalidate CI01's existing private alias after reinstall; do not change scheduler membership.
 - `ANDY_OPS_CI_LOG_ROOT` - defaults to `/var/log/andy-ci`;
 - `ANDY_OPS_TOOL_HISTORY` - defaults to the current user's Desktop Commander JSONL history path.
 - ANDY_OPS_GOACCESS_URL - optional LAN URL for the GoAccess UI;
@@ -127,7 +129,7 @@ If a guest does not expose thermal telemetry, the UI displays `N/A`. It never fa
 
 ## Distributed CI semantics
 
-AGT is the control plane and CI01/CI02/CI03 are workers.
+AGT is the control plane; CI01/CI02/CI03/CI04 are independently observed worker identities. The display is not a scheduler roster.
 
 Live process inspection recognizes `andy-ci-distributed`, `andy-ci-reprofile`, `andy-ci-run` and PostgreSQL pytest shards. Completed distributed jobs are loaded from the control-plane summaries.
 
@@ -162,8 +164,7 @@ Sem essa URL, a aba usa a origem de NETWORK / OSI, quando disponível.
 
 - **LIVE** atualiza durante o ensaio, apropria a amostra de COMPUTE do worker já
   presente em `/api/status` e distingue cadência, execução, esperas conhecidas
-  e resultados. Memória do host fica como indisponível quando COMPUTE não a
-  recolhe. Memória do processo de bancada tem fonte própria e rótulo explícito.
+  e resultados. Memória do host é a amostra de COMPUTE, ou indisponível quando ausente/antiga. Memória do processo de bancada tem fonte própria e rótulo explícito.
 - **TRACE** exibe as etapas, correlação e intervalos observados, e permite abrir
   o trace nativo no Tempo. Tempos inclusivos de etapas aninhadas não são somados.
 - **COMPARE** usa Run ID, SHA e fingerprints do experimento. Resultados com
@@ -210,3 +211,23 @@ revision, existing authenticated access, same-origin assets, health and
 unrelated tabs. Back up the existing server and index, install the new assets
 before the new entry points, and restart only MGMT in an authorized window.
 Restore exact originals and remove only newly added files on regression.
+
+### COMPUTE update rollout gate (#525)
+
+Run the dedicated offline COMPUTE tests and existing MGMT checks on the
+candidate SHA. For deployment, compare the four live entry assets against
+the reviewed base, plus check the remaining installed assets and private
+configuration. Stop on unexpected divergence; do not replace local extensions.
+Confirm private SSH aliases under the service identity using existing host-key
+verification, and verify distinct CI03/CI04 identities independently of CPU
+count. Leave an identity-unverified worker explicitly unconfigured; reachability is independent of workload certification;
+never modify scheduler activation as part of this release.
+
+Only after separate audit approval: save hashes and verified backups of the
+changed assets and environment outside the served path; preserve the Apache
+authentication and current bind. Stage exactly reviewed assets, apply the
+private alias configuration, validate syntax and restart only the supervisor.
+Check health, authenticated UI and unauthenticated rejection, all existing
+tabs, five cards, real metrics/absence and dispatch history. On any failure,
+restore exact originals/configuration and restart only the supervisor, then
+repeat its health/authentication checks. No rollout is authorized by a PR.

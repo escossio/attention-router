@@ -72,14 +72,17 @@ FRAME_SOURCES = sorted(
 
 NODES = {
     "agt": {"label": "AGT", "role": "CONTROL PLANE", "host": None},
-    "ci01": {"label": "CI01", "role": "WORKER", "host": os.environ.get("ANDY_OPS_CI01_HOST", "ci01")},
+    "ci01": {"label": "CI01", "role": "Physical Worker", "host": os.environ.get("ANDY_OPS_CI01_HOST", "ci01")},
     "ci02": {"label": "CI02", "role": "WORKER", "host": os.environ.get("ANDY_OPS_CI02_HOST", "ci02")},
     "ci03": {"label": "CI03", "role": "KVM Virtualized Worker", "host": os.environ.get("ANDY_OPS_CI03_HOST", "ci03")},
+    "ci04": {"label": "CI04", "role": "KVM Virtualized Worker", "host": os.environ.get("ANDY_OPS_CI04_HOST", "").strip()},
 }
 
 REMOTE_SNAPSHOT = r"""
 printf '__PROC__\n'
 grep -E '^cpu[0-9]* ' /proc/stat
+printf '__MEM__\n'
+grep -E '^Mem(Total|Available):' /proc/meminfo || true
 printf '__TEMP__\n'
 for f in /sys/class/hwmon/hwmon*/temp*_input; do
   [ -r "$f" ] || continue
@@ -95,8 +98,9 @@ ps -eo pid=,etimes=,args= | grep -E 'andy-ci-(run|distributed|reprofile)|python[
 """
 
 _state_lock = threading.Lock()
-_state: dict[str, Any] = {"generated_at": None, "nodes": {}, "dispatch": None, "recent": []}
+_state: dict[str, Any] = {"generated_at": None, "nodes": [], "dispatch": None, "recent": []}
 _cpu_prev: dict[str, dict[str, tuple[int, int]]] = {}
+_last_sample_at: dict[str, str] = {}
 
 
 def _run_snapshot(host: str | None) -> str:
@@ -125,11 +129,14 @@ def _run_snapshot(host: str | None) -> str:
 
 
 def _sections(raw: str) -> dict[str, list[str]]:
-    sections = {"PROC": [], "TEMP": [], "TASK": []}
+    sections = {"PROC": [], "MEM": [], "TEMP": [], "TASK": []}
     current: str | None = None
     for line in raw.splitlines():
         if line == "__PROC__":
             current = "PROC"
+            continue
+        if line == "__MEM__":
+            current = "MEM"
             continue
         if line == "__TEMP__":
             current = "TEMP"
@@ -182,6 +189,18 @@ def _usage(node_id: str, current: dict[str, tuple[int, int]]) -> tuple[float | N
         key=lambda key: int(key[3:]) if key[3:].isdigit() else 999,
     )
     return values.get("cpu"), [values[key] for key in core_keys]
+
+
+def _memory(lines: list[str]) -> tuple[int | None, int | None]:
+    values = {}
+    for line in lines:
+        match = re.fullmatch(r"(MemTotal|MemAvailable):\s+(\d+)\s+kB", line)
+        if match:
+            values[match[1]] = int(match[2]) * 1024
+    total, available = values.get("MemTotal"), values.get("MemAvailable")
+    if not total or available is None or not 0 <= available <= total:
+        return None, None
+    return total, available
 
 
 def _temperature(lines: list[str]) -> tuple[float | None, str | None]:
@@ -298,40 +317,52 @@ def _parse_task(lines: list[str], node_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _unavailable_node(node_id: str, cfg: dict[str, Any], state: str,
+                      sample_ms: int | None = None) -> dict[str, Any]:
+    # Never extrapolate a CPU delta over a failed probe or a restarted worker.
+    _cpu_prev.pop(node_id, None)
+    return {
+        "id": node_id, "label": cfg["label"], "role": cfg["role"],
+        "reachable": False, "state": state, "cpu_percent": None, "cores": [],
+        "logical_cpus": None, "memory_total_bytes": None, "memory_available_bytes": None,
+        "temperature_c": None, "temperature_source": None, "task": None,
+        "sample_ms": sample_ms, "sampled_at": _last_sample_at.get(node_id),
+    }
+
+
 def _sample_node(node_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
+    host = cfg["host"]
+    if node_id != "agt" and (
+        not host or (node_id == "ci04" and any(
+            host == other["host"] for name, other in NODES.items() if name != node_id
+        ))
+    ):
+        return _unavailable_node(node_id, cfg, "UNKNOWN")
     try:
-        parts = _sections(_run_snapshot(cfg["host"]))
-        cpu, cores = _usage(node_id, _parse_cpu(parts["PROC"]))
+        parts = _sections(_run_snapshot(host))
+        counters = _parse_cpu(parts["PROC"])
+        logical_cpus = sum(key[3:].isdigit() for key in counters if key.startswith("cpu"))
+        if "cpu" not in counters or not logical_cpus:
+            raise ValueError("CPU snapshot unavailable")
+        cpu, cores = _usage(node_id, counters)
+        memory_total, memory_available = _memory(parts["MEM"])
         temp, temp_source = _temperature(parts["TEMP"])
         task = _parse_task(parts["TASK"], node_id)
+        sampled_at = datetime.now(timezone.utc).isoformat()
+        _last_sample_at[node_id] = sampled_at
         return {
-            "id": node_id,
-            "label": cfg["label"],
-            "role": cfg["role"],
-            "reachable": True,
-            "state": "RUNNING" if task else "IDLE",
-            "cpu_percent": cpu,
-            "cores": cores,
-            "temperature_c": temp,
-            "temperature_source": temp_source,
-            "task": task,
+            "id": node_id, "label": cfg["label"], "role": cfg["role"],
+            "reachable": True, "state": "RUNNING" if task else "IDLE",
+            "cpu_percent": cpu, "cores": cores, "logical_cpus": logical_cpus,
+            "memory_total_bytes": memory_total, "memory_available_bytes": memory_available,
+            "temperature_c": temp, "temperature_source": temp_source, "task": task,
             "sample_ms": round((time.monotonic() - started) * 1000),
+            "sampled_at": sampled_at,
         }
     except Exception:
-        return {
-            "id": node_id,
-            "label": cfg["label"],
-            "role": cfg["role"],
-            "reachable": False,
-            "state": "OFFLINE",
-            "cpu_percent": None,
-            "cores": [],
-            "temperature_c": None,
-            "temperature_source": None,
-            "task": None,
-            "sample_ms": round((time.monotonic() - started) * 1000),
-        }
+        return _unavailable_node(node_id, cfg, "OFFLINE",
+                                 round((time.monotonic() - started) * 1000))
 
 
 def _worker_start_from_log(log_path: Path) -> str | None:
@@ -373,7 +404,7 @@ def _dispatch_worker_details(path: Path, summary: dict[str, Any]) -> dict[str, A
         for a in attempts if isinstance(a, dict)
     )
     selected = summary.get("selected_worker")
-    if selected not in {"ci01", "ci02", "ci03"}:
+    if selected not in NODES or selected == "agt":
         selected = next(iter(workers)) if len(workers) == 1 else None
 
     duration = None
@@ -809,18 +840,7 @@ def _sample_loop() -> None:
                 nodes_by_id[node_id] = future.result()
             except Exception:
                 cfg = NODES[node_id]
-                nodes_by_id[node_id] = {
-                    "id": node_id,
-                    "label": cfg["label"],
-                    "role": cfg["role"],
-                    "reachable": False,
-                    "state": "OFFLINE",
-                    "cpu_percent": None,
-                    "cores": [],
-                    "temperature_c": None,
-                    "temperature_source": None,
-                    "task": None,
-                }
+                nodes_by_id[node_id] = _unavailable_node(node_id, cfg, "OFFLINE")
 
         try:
             transport_observability = transport_future.result()

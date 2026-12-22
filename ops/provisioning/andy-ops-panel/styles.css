@@ -55,7 +55,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 0 1.4rem 2rem; }
 .flow-node.fail { color: var(--red); border-color: var(--red); }
 .arrow { color: var(--muted); }
 
-.node-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; margin-top: .85rem; }
+.node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .85rem; margin-top: .85rem; }
 .node-card {
   min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: .7rem;
   padding: .9rem; overflow: hidden;
@@ -69,6 +69,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 0 1.4rem 2rem; }
 .state-pill.running { color: var(--green); border-color: #2d7a45; }
 .state-pill.offline { color: var(--red); border-color: #7c3838; }
 .state-pill.idle { color: var(--muted); }
+.state-pill.unknown, .state-pill.stale, .flow-node.unknown { color: var(--yellow); border-color: var(--yellow); }
 
 .cpu-overall { display: flex; justify-content: space-between; align-items: baseline; margin: .2rem 0 .55rem; }
 .cpu-overall strong { font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 2.45rem; line-height: 1; letter-spacing: -.08em; }
