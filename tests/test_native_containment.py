@@ -118,6 +118,26 @@ class Containment(unittest.TestCase):
         with self.assertRaises(n.ContainmentError):
             n.start(self.root, 12, {"mode": "synthetic"})
 
+    def test_real_tree_guard_failure_reconciled(self):
+        from unittest.mock import patch
+        from controller import Blocked
+        start = n.start
+        def synthetic_start(root, window, job):
+            return start(root, window, {"mode": "synthetic", "phase": "turn"})
+        observed = []
+        def guard():
+            if (self.root / "fixture-ready.json").exists():
+                pids = n.CGROOT / n.cg_for(self.root).lstrip("/") / "cgroup.procs"
+                observed.extend(pids.read_text().split())
+                raise Blocked("synthetic_control_plane_unavailable")
+        with patch.object(n, "start", side_effect=synthetic_start):
+            with self.assertRaises(Blocked):
+                n.run_unit(self.root, "/unused", {}, 12, guard)
+        self.assertGreaterEqual(len(observed), 2)
+        self.assertTrue(n.clean(self.root))
+        self.assertTrue(n.load(self.root / "unit-clean.json")["clean"])
+        self.assertFalse((self.root / "unit-result.json").exists())
+
     def test_sterile_path_pivot_no_auth(self):
         jail = self.root / "jail"
         jail.mkdir()

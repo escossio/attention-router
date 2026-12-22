@@ -530,7 +530,7 @@ da versão 1, `implementation_sha`, `one_shot: true`, `pr: 537` e
 `required_checks` igual à lista ordenada de `NATIVE_CHECKS`. O digest e ID do
 comentário, SHA de implementação, objetivo e janela devem estar pinados na configuração
 privada; a configuração sozinha não concede autoridade. O executor deverá ser invocado
-explicitamente com `--live-once --native-release-id ID`, por root, em checkout limpo
+explicitamente com `--pilot-window-seconds 900 --native-release-id ID`, por root, em checkout limpo
 do SHA aprovado; o diretório root privado `/var/lib/andy-orchestrator/one-shot`
 deverá ser provisionado somente na futura liberação, separado de journals variáveis.
 Não se cria nem se arma o diretório aqui. O gate verifica estado oficial, autor,
@@ -539,3 +539,37 @@ consome de forma exclusiva e durável antes da primeira mutação, limita uma ú
 chamada e impede repetição após reinício; revalida durante guarda e antes de retorno.
 Falha de guarda/CI/checkout/cleanup bloqueia. Retorno bem-sucedido após reinício
 sem contexto ativo exige reconciliação manual. Não executar #538 neste PR de preparação.
+
+
+#### Procedimento futuro, somente após nova decisão independente
+1. Confirmar PR #537 head/checkout e main exatos, CI exigido verde, #538 Planejado
+   e nenhum piloto concorrente. O proprietário, somente após liberação da auditoria,
+   registra no #538 um comentário JSON v2 com exatamente os campos: version=2,
+   decision="authorized", operation="documentary_read", issue=538,
+   repo="escossio/attention-router", sha=SHA main, dependencies=[], documents=DOCS,
+   expires_at=UTC ISO-8601, max_seconds=120 (mínimo 90), objective="governance_obligations",
+   synthetic_id="ANDY-PILOTO-FILA-8B42", implementation_sha=SHA final,
+   one_shot=true, pr=537, required_checks=lista ordenada de NATIVE_CHECKS.
+   Não editar o comentário; qualquer comentário posterior alheio à assunção/retorno
+   revoga o gate. Calcular digest SHA256 do body UTF-8 exato retornado pela API
+   (sem adicionar newline), e fixar comment_id, body_sha256, implementation_sha,
+   repo, synthetic_id, max_seconds na única entrada pilots["538"] da configuração.
+2. Em host aprovado, root provisiona diretórios separados 0700 para estado novo
+   e para a raiz fixa de consumo, e config root 0600 fora do checkout limpo.
+   Não copiar credenciais de GitHub ao trabalhador. worker.dedicated é a sessão
+   dedicada já homologada, não uma senha. Usar intervalo 10–60s (preferência 60).
+   A raiz de consumo não deve conter a decisão previamente consumida.
+3. Auditor lança, antes de qualquer transição, em terminal control-plane:
+   `python3 -B ops/github-orchestrator/controller.py --config CAMINHO_PRIVADO --state ESTADO_NOVO_PRIVADO --pilot-window-seconds 900 --native-release-id ID`.
+   Proibido --live-once ou watch com release. A observação inicial precisa ler
+   Planejado, ID de item e main fixos, decisão/checks válidos. Só transição posterior
+   para Fila de execução no mesmo item pode reservar. Auditor aguarda a linha explícita `native_observer_ready: #538 Planejado`
+   e então realiza a mudança autorizada. Não repetir a invocação.
+4. Janela observação <=900s, sem extensão. Reservar somente com 90–120s completos
+   restantes na janela e decisão; orçamento mínimo 24s claim, >=50s candidato
+   (inclui cleanup), 16s retorno, limite combinado <=120s. Falta de prazo bloqueia
+   antes de consumo; se ultrapassar após consumo, sem novo efeito, reconciliação
+   manual. Leituras independentes concorrentes, sem cache, deadline comum de 4s
+   para guarda e lease externo 6s; erro de rede/check/identidade cancela.
+   Acompanhamento e aprovação continuam manuais. A mera configuração, mudança de
+   status, aprovação focal ou procedimento documentado não constituem liberação.

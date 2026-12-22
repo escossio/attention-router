@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import sys
+import subprocess
 import time
 from pathlib import Path
 import tempfile
@@ -575,10 +576,10 @@ class TestNativeRelease(unittest.TestCase):
         self.comment = approval(538)
         body = json.loads(self.comment["body"])
         body.update(version=2, implementation_sha="b"*40, one_shot=True, pr=537,
-                    required_checks=sorted(m.NATIVE_CHECKS))
+                    required_checks=sorted(m.NATIVE_CHECKS), max_seconds=120, synthetic_id=m.NATIVE_SYNTHETIC_ID)
         self.comment["body"] = json.dumps(body)
         self.pilot = {"repo": "escossio/attention-router", "comment_id": 538,
-                      "body_sha256": m.digest(self.comment["body"]), "max_seconds": 30,
+                      "body_sha256": m.digest(self.comment["body"]), "max_seconds": 120,
                       "synthetic_id": body["synthetic_id"], "implementation_sha": "b"*40}
         self.gh = GH()
         self.gh.native_checks = lambda sha: self.assertEqual(sha, "b"*40)
@@ -594,18 +595,23 @@ class TestNativeRelease(unittest.TestCase):
         self.tmp.cleanup()
 
     def reserve(self):
+        if self.gate.observation is None:
+            self.gate.begin_observation("id538", m.STATES[0], SHA, 900)
+            self.gate.observe("id538", m.QUEUE, SHA)
         self.gate.reserve(self.issue, [self.comment], SHA)
 
     def test_explicit_release_single_use_across_restart(self):
         self.reserve()
         self.assertTrue(self.gate.marker.exists())
-        self.assertEqual(self.gate.remaining(self.ctx, 30), 30)
+        self.assertEqual(self.gate.remaining(self.ctx, 120), 104)
         with self.assertRaises(m.Blocked):
             self.gate.remaining(self.ctx, 30)
         with self.assertRaises(m.Blocked):
             self.new().reserve(self.issue, [self.comment], SHA)
 
     def test_wrong_issue_sha_author_revocation_checks_and_checkout(self):
+        self.gate.begin_observation("id538", m.STATES[0], SHA, 900)
+        self.gate.observe("id538", m.QUEUE, SHA)
         with self.assertRaises(m.Blocked):
             self.gate.reserve({**self.issue, "number": 536}, [self.comment], SHA)
         with self.assertRaises(m.Blocked):
@@ -629,7 +635,7 @@ class TestNativeRelease(unittest.TestCase):
         self.reserve()
         with self.assertRaises(m.Blocked):
             self.gate.verify(self.issue, [self.comment, {"id": 539, "body": "revoked"}], SHA)
-        self.t = 31
+        self.t = 121
         with self.assertRaises(m.Blocked):
             self.gate.verify(self.issue, [self.comment], SHA)
         with self.assertRaises(m.Blocked):
@@ -670,7 +676,7 @@ class TestNativeRelease(unittest.TestCase):
             m.cmd = original
 
     def test_controller_consumes_before_claim_and_returns_only_to_audit(self):
-        self.gh.rows = {538: ("id538", m.QUEUE)}
+        self.gh.rows = {538: ("id538", m.STATES[0])}
         self.gh.comments = {538: [self.comment]}
         runner = Runner()
         runner.release = self.gate
@@ -686,8 +692,114 @@ class TestNativeRelease(unittest.TestCase):
                 ctl = m.Controller(self.gh, journal,
                     {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"538": self.pilot}},
                     runner)
-                self.assertEqual(ctl.tick(True), "ok")
+                ready = []
+                def on_ready():
+                    self.assertFalse(self.gh.writes)
+                    self.assertFalse(self.gate.marker.exists())
+                    self.assertEqual(self.gh.rows[538][1], m.STATES[0])
+                    ready.append(True)
+                def advance(seconds):
+                    self.assertEqual(ready, [True])
+                    self.t += seconds
+                    self.gh.rows[538] = ("id538", m.QUEUE)
+                self.assertEqual(m.run_window(ctl, 300, 10, monotonic=lambda: self.t,
+                                              sleep=advance, on_ready=on_ready), "ok")
                 self.assertEqual(runner.calls, 1)
                 self.assertEqual(self.gh.rows[538][1], m.AUDIT)
             finally:
                 journal.close()
+
+    def observer(self, state=m.STATES[0]):
+        self.gh.rows = {538: ("id538", state), 539: ("id539", m.QUEUE)}
+        self.gh.comments = {538: [self.comment]}
+        runner = Runner()
+        runner.release = self.gate
+        runner.result["cleanup_confirmed"] = True
+        journal = m.Journal(self.root / "journal")
+        self.addCleanup(journal.close)
+        ctl = m.Controller(self.gh, journal,
+            {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"538": self.pilot}}, runner)
+        return ctl, runner
+
+    def test_initial_queue_never_dispatches(self):
+        ctl, runner = self.observer(m.QUEUE)
+        with self.assertRaises(m.Blocked):
+            m.run_window(ctl, 300, 10, monotonic=lambda: self.t)
+        self.assertEqual(runner.calls, 0)
+        self.assertFalse(self.gh.writes)
+        self.assertFalse(self.gate.marker.exists())
+
+    def test_window_ends_without_transition_and_other_item_untouched(self):
+        ctl, runner = self.observer()
+        def advance(seconds):
+            self.t += seconds
+        self.assertEqual(m.run_window(ctl, 120, 10, monotonic=lambda: self.t, sleep=advance),
+                         "window_ended")
+        self.assertEqual(runner.calls, 0)
+        self.assertFalse(self.gh.writes)
+        self.assertFalse(self.gate.marker.exists())
+
+    def test_late_transition_not_consumed(self):
+        ctl, runner = self.observer()
+        def advance(seconds):
+            self.t += seconds
+            self.gh.rows[538] = ("id538", m.QUEUE)
+        with self.assertRaises(m.Blocked):
+            m.run_window(ctl, 120, 10, monotonic=lambda: self.t, sleep=advance)
+        self.assertEqual(runner.calls, 0)
+        self.assertFalse(self.gh.writes)
+        self.assertFalse(self.gate.marker.exists())
+
+    def test_revocation_and_conflict_before_transition(self):
+        for conflict in ("revocation", "item"):
+            with self.subTest(conflict=conflict):
+                self.t = 0
+                self.gate = self.new()
+                ctl, runner = self.observer()
+                def advance(seconds):
+                    self.t += seconds
+                    self.gh.rows[538] = ("other" if conflict == "item" else "id538", m.QUEUE)
+                    if conflict == "revocation":
+                        self.gh.comments[538].append({"id": 9999, "user": {"login": OWNER}, "body": "revoked"})
+                with self.assertRaises(m.Blocked):
+                    m.run_window(ctl, 300, 10, monotonic=lambda: self.t, sleep=advance)
+                self.assertEqual(runner.calls, 0)
+                self.assertFalse(self.gh.writes)
+                self.assertFalse(self.gate.marker.exists())
+                ctl.j.close()
+
+    def test_stopped_before_transition(self):
+        ctl, runner = self.observer()
+        def advance(seconds):
+            self.t += seconds
+        self.assertEqual(m.run_window(ctl, 300, 10, monotonic=lambda: self.t, sleep=advance,
+                                      stopped=lambda: self.t >= 1), "window_ended")
+        self.assertEqual(runner.calls, 0)
+        self.assertFalse(self.gate.marker.exists())
+        self.assertFalse(self.gh.writes)
+
+    def test_replayed_release_rejected_before_observation(self):
+        self.reserve()
+        self.gate = self.new()
+        ctl, runner = self.observer()
+        with self.assertRaises(m.Blocked):
+            m.run_window(ctl, 300, 10, monotonic=lambda: self.t)
+        self.assertEqual(runner.calls, 0)
+        self.assertFalse(self.gh.writes)
+
+    def test_read_group_propagates_deadline_failure(self):
+        deadline = time.monotonic()+4
+        def read():
+            self.assertEqual(m.COMMAND_DEADLINE.get(), deadline)
+            raise subprocess.TimeoutExpired("synthetic-read", 4)
+        with m.command_window(deadline):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                m.read_group(lambda: "ok", read)
+
+    def test_live_once_without_observer_is_blocked(self):
+        ctl, runner = self.observer(m.QUEUE)
+        with self.assertRaises(m.Blocked):
+            ctl.tick(True)
+        self.assertFalse(self.gh.writes)
+        self.assertFalse(self.gate.marker.exists())
+        self.assertEqual(runner.calls, 0)

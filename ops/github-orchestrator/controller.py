@@ -1,6 +1,8 @@
 """Single-slot, documentary-pilot-only candidate. No autonomous approval."""
 import argparse
 import contextvars
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -29,6 +31,11 @@ NATIVE_CHECKS = {
     "CodeQL": 57789, "distributed-postgres": 4982054, "distributed-python": 4982054,
 }
 NATIVE_RELEASE_ROOT = Path("/var/lib/andy-orchestrator/one-shot")
+NATIVE_SYNTHETIC_ID = "ANDY-PILOTO-FILA-8B42"
+NATIVE_CLAIM_RESERVE = 24
+NATIVE_RUN_MIN = 50
+NATIVE_RETURN_RESERVE = 16
+NATIVE_TOTAL_MIN = NATIVE_CLAIM_RESERVE + NATIVE_RUN_MIN + NATIVE_RETURN_RESERVE
 RECEIPT_OUTCOMES = ("ok", "timeout", "failed", "invalid_output", "blocked_or_failed")
 
 
@@ -65,6 +72,29 @@ def pages(fetch):
 
 
 COMMAND_DEADLINE = contextvars.ContextVar("command_deadline", default=None)
+
+
+@contextmanager
+def command_window(deadline):
+    previous = COMMAND_DEADLINE.get()
+    token = COMMAND_DEADLINE.set(deadline if previous is None else min(previous, deadline))
+    try:
+        yield
+    finally:
+        COMMAND_DEADLINE.reset(token)
+
+
+def read_group(*calls):
+    """Fresh independent reads, concurrent, same absolute command deadline; no cache."""
+    deadline = COMMAND_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise Blocked("control_plane_deadline")
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        tasks = [pool.submit(contextvars.copy_context().run, call) for call in calls]
+        result = tuple(task.result() for task in tasks)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise Blocked("control_plane_deadline")
+    return result
 
 
 def cmd(args, **kwargs):
@@ -159,13 +189,18 @@ class GitHub:
     def native_checks(self, sha):
         if not SHA.fullmatch(sha):
             raise Blocked("native_implementation_sha")
-        pr = json.loads(cmd(["gh", "api", f"repos/{self.repo}/pulls/537"]))
+        def get(path):
+            return json.loads(cmd(["gh", "api", f"repos/{self.repo}/{path}"]))
+        pr, protection, rules, payload = read_group(
+            lambda: get("pulls/537"),
+            lambda: get("branches/main/protection/required_status_checks"),
+            lambda: get("rules/branches/main"),
+            lambda: get(f"commits/{sha}/check-runs?filter=latest&per_page=100"),
+        )
         if (pr["state"] != "open" or pr["head"]["sha"] != sha
                 or pr["head"]["repo"]["full_name"] != self.repo
                 or pr["base"]["ref"] != "main"):
             raise Blocked("native_pr_drift")
-        protection = json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main/protection/required_status_checks"]))
-        rules = json.loads(cmd(["gh", "api", f"repos/{self.repo}/rules/branches/main"]))
         expected = {name.casefold(): app for name, app in NATIVE_CHECKS.items()}
         actual = {}
         if protection.get("strict") is not True or not protection.get("checks"):
@@ -188,7 +223,6 @@ class GitHub:
                  "distributed-postgres", "distributed-python"} <= set(actual)
                 or any(expected.get(k) != v for k, v in actual.items())):
             raise Blocked("native_protection_drift")
-        payload = json.loads(cmd(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?filter=latest&per_page=100"]))
         rows = payload["check_runs"]
         if payload["total_count"] != len(rows):
             raise Blocked("native_checks_incomplete")
@@ -452,7 +486,8 @@ class NativeRelease:
                  monotonic=time.monotonic, checkout=None):
         if (type(release_id) is not int or release_id != pilot.get("comment_id")
                 or not SHA.fullmatch(pilot.get("implementation_sha", ""))
-                or type(pilot.get("max_seconds")) is not int or not 6 <= pilot["max_seconds"] <= 120):
+                or type(pilot.get("max_seconds")) is not int or not NATIVE_TOTAL_MIN <= pilot["max_seconds"] <= 120
+                or pilot.get("synthetic_id") != NATIVE_SYNTHETIC_ID):
             raise Blocked("native_release_not_pinned")
         self.gh, self.pilot, self.id = gh, pilot, release_id
         self.root, self.clock, self.monotonic = Path(root), clock, monotonic
@@ -461,6 +496,32 @@ class NativeRelease:
         self.active = None
         self.deadline = None
         self.launched = False
+        self.observation = None
+        self.transition = False
+
+    def begin_observation(self, item, status, sha, deadline):
+        if (self.observation is not None or not item or status != STATES[0]
+                or self.marker.exists() or deadline-self.monotonic() < self.pilot["max_seconds"]):
+            raise Blocked("native_initial_state_or_replay")
+        self.check_root()
+        self.observation = (item, status, sha, deadline)
+
+    def observe(self, item, status, sha):
+        if (self.observation is None or self.transition or self.active is not None
+                or self.marker.exists()):
+            raise Blocked("native_observer_not_fresh")
+        initial_item, initial_status, initial_sha, deadline = self.observation
+        if (item != initial_item or sha != initial_sha or status not in (initial_status, QUEUE)
+                or self.monotonic() >= deadline):
+            raise Blocked("native_observation_drift")
+        if status == QUEUE:
+            self.transition = True
+
+    def check_root(self):
+        st = self.root.stat()
+        if (self.root.resolve() != self.root or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or not self.root.is_dir()):
+            raise Blocked("native_release_directory_not_private")
 
     def verify_checkout(self):
         here = Path(__file__).resolve().parent
@@ -470,27 +531,34 @@ class NativeRelease:
                 or cmd(["git", "-C", str(top), "status", "--porcelain", "--untracked-files=all"]).strip()):
             raise Blocked("native_checkout_drift")
 
-    def verify(self, issue, comments, sha, marker=None):
+    def verify_authority(self, issue, comments, sha, marker=None):
         if (issue.get("number") != 538 or not authorized(issue, comments, self.pilot,
                 "escossio", sha, self.clock(), marker)):
             raise Blocked("native_release_revoked_or_expired")
         if self.deadline is not None and self.monotonic() >= self.deadline:
             raise Blocked("native_release_window_elapsed")
+        if self.observation is not None and self.monotonic() >= self.observation[3]:
+            raise Blocked("native_observation_elapsed")
+
+    def verify_checks(self):
         self.checkout()
         self.gh.native_checks(self.pilot["implementation_sha"])
 
-    def reserve(self, issue, comments, sha):
-        if self.active is not None:
-            raise Blocked("native_release_already_consumed")
+    def verify(self, issue, comments, sha, marker=None):
+        self.verify_authority(issue, comments, sha, marker)
+        self.verify_checks()
+        self.verify_authority(issue, comments, sha, marker)
+
+    def reserve(self, issue, comments, sha, stopped=lambda: False):
+        if self.active is not None or not self.transition or self.observation is None:
+            raise Blocked("native_release_without_transition_or_consumed")
         self.verify(issue, comments, sha)
-        st = self.root.stat()
-        if (self.root.resolve() != self.root or st.st_uid != os.geteuid()
-                or st.st_mode & 0o077 or not self.root.is_dir()):
-            raise Blocked("native_release_directory_not_private")
+        self.check_root()
         decision = next(c for c in comments if c["id"] == self.id)
         expires = dt.datetime.fromisoformat(json.loads(decision["body"])["expires_at"])
-        seconds = min(self.pilot["max_seconds"], (expires-self.clock()).total_seconds())
-        if seconds < 6:
+        seconds = self.pilot["max_seconds"]
+        consume_deadline = self.monotonic()+seconds
+        if stopped() or min((expires-self.clock()).total_seconds(), self.observation[3]-self.monotonic()) < seconds:
             raise Blocked("native_release_insufficient_window")
         # Global per-decision marker: O_EXCL prohibits retry even in a different journal.
         value = {"issue": 538, "decision": self.id, "main": sha,
@@ -509,15 +577,15 @@ class NativeRelease:
         finally:
             os.close(fd)
         self.active = value
-        self.deadline = self.monotonic()+seconds
+        self.deadline = min(consume_deadline, self.observation[3])
 
     def remaining(self, context, seconds):
         if (self.launched or self.active is None or context["issue"] != 538
                 or context["sha"] != self.active["main"]
                 or context["authorization_id"] != self.id):
             raise Blocked("native_release_context_mismatch")
-        left = min(seconds, int(self.deadline-self.monotonic()))
-        if left < 6:
+        left = min(seconds, int(self.deadline-self.monotonic()-NATIVE_RETURN_RESERVE))
+        if left < NATIVE_RUN_MIN:
             raise Blocked("native_release_window_elapsed")
         self.launched = True
         return left
@@ -589,18 +657,27 @@ class Controller:
         return items
 
     def ensure_open_window(self):
-        if self.stop():
+        gate = getattr(self.runner, "release", None)
+        if self.stop() or (gate is not None and gate.deadline is not None
+                           and gate.monotonic() >= gate.deadline):
             raise Blocked("pilot_window_stopped")
 
     def check(self, n, pilot, sha, status, marker=None):
-        item, observed = self.read_items().get(n, (None, None))
-        issue, comments = self.gh.issue(n)
-        if observed != status or self.gh.main() != sha or not authorized(
-                issue, comments, pilot, self.c["authority"], sha, self.clock(), marker):
-            raise Ineligible("eligibility_changed")
         gate = getattr(self.runner, "release", None)
         if gate is not None:
-            gate.verify(issue, comments, sha, marker)
+            with command_window(time.monotonic()+4):
+                items, record, current, _ = read_group(self.read_items, lambda: self.gh.issue(n),
+                                                       self.gh.main, gate.verify_checks)
+            item, observed = items.get(n, (None, None))
+            issue, comments = record
+            gate.verify_authority(issue, comments, sha, marker)
+        else:
+            item, observed = self.read_items().get(n, (None, None))
+            issue, comments = self.gh.issue(n)
+            current = self.gh.main()
+        if observed != status or current != sha or not authorized(
+                issue, comments, pilot, self.c["authority"], sha, self.clock(), marker):
+            raise Ineligible("eligibility_changed")
         if marker and sum(c["body"] == marker for c in comments) != 1:
             raise Blocked("claim_not_confirmed")
         return item
@@ -608,8 +685,19 @@ class Controller:
     def return_result(self, key, r):
         # Only reconcile exact own claim and result; never retry an uncertain POST.
         n = r["number"]
-        item, status = self.read_items().get(n, (None, None))
-        issue, comments = self.gh.issue(n)
+        gate = getattr(self.runner, "release", None)
+        if gate is not None:
+            self.ensure_open_window()
+        if gate is not None and r.get("outcome") == "ok":
+            with command_window(time.monotonic()+4):
+                items, record, current, _ = read_group(self.read_items, lambda: self.gh.issue(n),
+                                                       self.gh.main, gate.verify_checks)
+            item, status = items.get(n, (None, None))
+            issue, comments = record
+        else:
+            item, status = self.read_items().get(n, (None, None))
+            issue, comments = self.gh.issue(n)
+            current = self.gh.main() if r.get("outcome") == "ok" else None
         if issue.get("state") != "open" or item != r["item"]:
             raise Blocked("return_target_drift")
         bodies = [c["body"] for c in comments if c["user"]["login"] == self.c["authority"]]
@@ -623,19 +711,21 @@ class Controller:
         if r.get("outcome") == "ok":
             pilot = self.c["pilots"].get(str(n))
             decision_comments = [c for c in comments if not (c["user"]["login"] == self.c["authority"] and c["body"] == r["return_body"])]
-            if pilot is None or self.gh.main() != r["sha"] or not authorized(issue, decision_comments, pilot, self.c["authority"], r["sha"], self.clock(), r["marker"]):
+            if pilot is None or current != r["sha"] or not authorized(issue, decision_comments, pilot, self.c["authority"], r["sha"], self.clock(), r["marker"]):
                 self.j.save(key, phase=r["phase"], disposition="authority_changed_before_return")
                 raise Blocked("authority_changed_before_return")
             gate = getattr(self.runner, "release", None)
             if "implementation_sha" in pilot and (gate is None or gate.active is None):
                 raise Blocked("native_release_return_requires_manual_reconciliation")
             if gate is not None:
-                gate.verify(issue, decision_comments, r["sha"], r["marker"])
+                gate.verify_authority(issue, decision_comments, r["sha"], r["marker"])
         if bodies.count(r["return_body"]) > 1:
             raise Blocked("duplicate_return")
         if r["phase"] == "result":
             if status != RUN or r["return_body"] in bodies:
                 raise Blocked("return_state")
+            if gate is not None:
+                self.ensure_open_window()
             self.j.save(key, phase="return_attempted")
             self.gh.comment(n, r["return_body"])
             return self.return_result(key, r)
@@ -644,6 +734,8 @@ class Controller:
         if status == AUDIT:
             self.j.save(key, phase="done")
         elif status == RUN:
+            if gate is not None:
+                self.ensure_open_window()
             self.j.save(key, phase="move_return_attempted")
             self.gh.move(item, AUDIT)
             if self.read_items().get(n) != (item, AUDIT):
@@ -653,8 +745,13 @@ class Controller:
             raise Blocked("return_status_drift")
 
     def tick(self, live=False):
+        gate = getattr(self.runner, "release", None)
+        if live and gate is not None and (gate.observation is None or set(self.c["pilots"]) != {"538"}):
+            raise Blocked("native_observer_required")
         pending = [(k, r) for k, r in self.j.data.items() if r["phase"] != "done"]
         if pending:
+            if gate is not None and live:
+                raise Blocked("native_reconciliation_manual")
             if not live:
                 return "reconciliation_required"
             for key, r in pending:
@@ -677,6 +774,13 @@ class Controller:
             return "reconciled"
         items = self.read_items()
         sha = self.gh.main()
+        if gate is not None and live:
+            item, state = items.get(538, (None, None))
+            gate.observe(item, state, sha)
+            if state != QUEUE:
+                self.check(538, self.c["pilots"]["538"], sha, state)
+                self.publish("idle")
+                return "idle"
         for n, (item, state) in sorted(items.items()):
             pilot = self.c["pilots"].get(str(n))
             if state != QUEUE or pilot is None:
@@ -687,6 +791,8 @@ class Controller:
             try:
                 self.check(n, pilot, sha, QUEUE)
             except Ineligible:
+                if gate is not None and live:
+                    raise
                 continue
             if not live:
                 return "eligible_dry_run"
@@ -695,7 +801,11 @@ class Controller:
             if gate is not None:
                 self.ensure_open_window()
                 issue, comments = self.gh.issue(n)
-                gate.reserve(issue, comments, sha)
+                gate.reserve(issue, comments, sha, self.stop)
+                # Constrain all subsequent control-plane operations to the consumed window.
+                previous = COMMAND_DEADLINE.get()
+                absolute = time.monotonic()+max(0, gate.deadline-gate.monotonic())
+                COMMAND_DEADLINE.set(absolute if previous is None else min(previous, absolute))
             self.runner.preflight()
             self.ensure_open_window()
             marker = f"EXECUÇÃO — EM EXECUÇÃO — #{n} — piloto documental {uuid.uuid4().hex}; baseline {sha}; autorização {pilot['comment_id']}; sem aprovação automática."
@@ -918,7 +1028,8 @@ def sanitize_warnings(warnings):
     return [expected] if warnings == [expected] else []
 
 
-def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, sleep=time.sleep, stopped=lambda: False):
+def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, sleep=time.sleep,
+               stopped=lambda: False, on_ready=lambda: None):
     """One explicit pilot window. Never repeat a live attempt or start a daemon."""
     if type(seconds) is not int or not 1 <= seconds <= 900 or len(controller.c["pilots"]) != 1:
         raise Blocked("pilot_window_or_allowlist")
@@ -926,7 +1037,22 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
     controller.stop = lambda: stopped() or monotonic() >= deadline
     controller.mode = "isolated_pilot"
     failed = False
+    gate = getattr(getattr(controller, "runner", None), "release", None)
+    token = COMMAND_DEADLINE.set(time.monotonic()+seconds if gate is not None else COMMAND_DEADLINE.get())
     try:
+        if gate is not None:
+            if (set(controller.c["pilots"]) != {"538"} or not 10 <= poll_seconds <= 60
+                    or seconds < gate.pilot["max_seconds"] or controller.j.data):
+                raise Blocked("native_observer_scope_or_pending_journal")
+            controller.ensure_open_window()
+            items, sha = read_group(controller.read_items, controller.gh.main)
+            item, state = items.get(538, (None, None))
+            gate.begin_observation(item, state, sha, deadline)
+            if controller.check(538, gate.pilot, sha, state) != item:
+                raise Blocked("native_initial_item_drift")
+            controller.ensure_open_window()
+            controller.publish("idle")
+            on_ready()
         while not controller.stop():
             outcome = controller.tick(live=True)
             if outcome != "idle":
@@ -939,6 +1065,7 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
         failed = True
         raise
     finally:
+        COMMAND_DEADLINE.reset(token)
         controller.mode = "inactive"
         controller.active = None
         controller.publish("blocked" if failed or any(r["phase"] != "done" for r in controller.j.data.values()) else "idle")
@@ -969,15 +1096,21 @@ def main():
     args = parser.parse_args()
     config_path = Path(args.config)
     live = args.live_once or args.pilot_window_seconds is not None
-    if live and (config_path.is_symlink() or config_path.stat().st_mode & 0o077):
+    if live and (config_path.resolve() != config_path.absolute() or config_path.stat().st_uid != os.geteuid()
+                 or not config_path.is_file() or config_path.stat().st_mode & 0o077):
         raise Blocked("live_config_not_private")
     config = json.loads(config_path.read_text())
     validate(config)
     if args.native_release_id is not None and (
-            not args.live_once or set(config["pilots"]) != {"538"} or os.geteuid() != 0):
+            args.pilot_window_seconds is None or not 1 <= args.pilot_window_seconds <= 900
+            or set(config["pilots"]) != {"538"} or os.geteuid() != 0):
         raise Blocked("native_release_scope")
     if live and len(config["pilots"]) != 1:
         raise Blocked("one_explicit_pilot_required")
+    if args.native_release_id is not None and (Path(args.state).resolve() != Path(args.state).absolute()
+            or not Path(args.state).is_dir() or Path(args.state).stat().st_uid != 0
+            or Path(args.state).stat().st_mode & 0o077):
+        raise Blocked("native_state_not_private")
     journal = Journal(args.state)
     try:
         github = GitHub(config)
@@ -995,7 +1128,8 @@ def main():
         if args.pilot_window_seconds is not None:
             try:
                 print(run_window(controller, args.pilot_window_seconds, config["poll_seconds"],
-                                 stopped=lambda: stop_requested), flush=True)
+                                 stopped=lambda: stop_requested,
+                                 on_ready=lambda: print("native_observer_ready: #538 Planejado", flush=True)), flush=True)
                 return 0
             except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
                 print("blocked:", type(e).__name__, flush=True)
