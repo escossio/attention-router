@@ -9,7 +9,7 @@
 | Arquivo | SHA256 |
 |---|---|
 | ops/github-orchestrator/controller.py | db2c08b169f1167c1c87cddfb1dc188dfc838b816dc1b24249f6e4d88284dbac |
-| tests/test_github_orchestrator.py | 9dfacc93eaee94b6e20207850364dcd70dc56059e10c5fe11f7d1bf06b1d83d3 |
+| tests/test_github_orchestrator.py | c68c7fc328d41c2930033528bf8bee5f6829bd4e0442b61b9e9bec13d6b8f5bd |
 | docs/operations/github-orchestrator-pilot-v1.md | 4eb16dea1fa6c73450711839b5f4a69418b60535459b9b17bcd685f4d601011e |
 
 ## Validação
@@ -18,3 +18,6 @@ Proxy de latência GitHub somente leitura, usando os SHAs históricos: oito cons
 
 ## Limitações e retomada
 CI oficial deve verificar o head do PR sucessor e, só após integração separadamente aprovada, o SHA resultante. A auditoria deve verificar a restrição de dependências vazias e merge com ancestralidade (squash/rebase não aceitos), a janela real e o slot local durável; nenhuma garantia distribuída universal. Escopo exclusivamente documental. Sem novo piloto, credencial, serviço, deploy, alteração no AGT operacional, produto, projeção v1, #538 ou R30. Nenhuma decisão de integração neste manifesto. A auditoria decide entre os candidatos após checks por SHA; proprietário decide autorização operacional posterior.
+
+## Retomada após CI do SHA e18a14b1bc9f059c4563abb9a4a2f8a8fd4e9d37
+Job python-tests 158018338982 falhou no Ruff (7 E701/E702/E731 exclusivamente no novo teste); corrigida apenas formatação, sem alteração de comportamento. Repetição local dos 60 testes: rc=0, 2.475 s; py_compile rc=0. Novo SHA deve receber todos os checks próprios; não reutilizar o anterior. Coordenação #324 atualizada para evitar dispatch do SHA obsoleto.

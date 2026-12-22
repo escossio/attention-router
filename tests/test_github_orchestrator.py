@@ -847,16 +847,21 @@ class TestNativeRelease(unittest.TestCase):
               "base":{"ref":"main","repo":{"full_name":gh.repo}}}
         comparison = {"status":"ahead","merge_base_commit":{"sha":head}}
         commit = {"sha":SHA,"tree":{"sha":"c"*40}}
-        checks = lambda rev: [{"id": i+1,"name":n,"app":{"id":a}, "head_sha":rev,
-                 "status":"completed","conclusion":"success"} for i,(n,a) in enumerate(m.NATIVE_CHECKS.items())]
+        def checks(rev):
+            return [{"id": i+1,"name":n,"app":{"id":a}, "head_sha":rev,
+                     "status":"completed","conclusion":"success"} for i,(n,a) in enumerate(m.NATIVE_CHECKS.items())]
         head_rows, main_rows = checks(head),checks(SHA)
         original = m.cmd
         def fake(args):
             path = args[-1]
-            if "pulls/544" in path: return json.dumps(pr)
-            if "git/commits/" in path: return json.dumps(commit)
-            if "compare/" in path: return json.dumps(comparison)
-            if path == f"repos/{gh.repo}/branches/main": return json.dumps({"commit":{"sha":SHA}})
+            if "pulls/544" in path:
+                return json.dumps(pr)
+            if "git/commits/" in path:
+                return json.dumps(commit)
+            if "compare/" in path:
+                return json.dumps(comparison)
+            if path == f"repos/{gh.repo}/branches/main":
+                return json.dumps({"commit":{"sha":SHA}})
             if "protection/" in path:
                 return json.dumps({"strict":True,"checks":[{"context":n,"app_id":a} for n,a in m.NATIVE_CHECKS.items()]})
             if "rules/" in path:
@@ -870,8 +875,10 @@ class TestNativeRelease(unittest.TestCase):
             for target,key,value in ((pr,"merged",False),(commit,"tree",{"sha":"d"*40}),
                     (comparison,"status","diverged"),(main_rows[0],"app",{"id":0}),
                     (head_rows[0],"head_sha",SHA)):
-                old=target[key];target[key]=value
-                with self.assertRaises(m.Blocked): gh.native_checks(head,self.pilot)
+                old=target[key]
+                target[key]=value
+                with self.assertRaises(m.Blocked):
+                    gh.native_checks(head,self.pilot)
                 target[key]=old
         finally:
             m.cmd=original
