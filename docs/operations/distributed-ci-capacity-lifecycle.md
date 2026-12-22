@@ -36,3 +36,79 @@ O lock singleton do publisher é mantido pelo processo, em inode estável no dir
 4. Em erro no smoke anterior à retomada, restaurar o conjunto anterior e hashes, conferir SQLite e reiniciar os publishers autorizados. Se já houver atividade no candidato, preservar os eventos e resultados posteriores ao backup. Antes de voltar, drenar ou reconciliar as linhas novas ainda em `PENDING` com check, `RUNNING` ou `FINALIZING`. O código antigo não sabe reutilizar sua identidade. As colunas aditivas podem permanecer durante rollback de código. Restaurar arquivo de banco é decisão própria e requer prova de que nenhum evento posterior será perdido. Manter os locks enquanto qualquer processo os usa e preservar o histórico no GitHub.
 
 Esta janela de CI é independente da implantação contextual. [Governança do CI](https://github.com/escossio/attention-router/issues/430#issuecomment-7133404133) · [E5 e sequência contextual](https://github.com/escossio/attention-router/issues/428#issuecomment-7132989322)
+
+## Candidate: explicit suite authorization and physical admission (#519)
+
+This proposal does **not** activate a worker, migrate the live registry or
+certify concurrent load. The persisted registry selection policy defaults
+to `legacy` for old installations. All three updated entrypoints (generic,
+exclusive PostgreSQL and reprofile) read the same policy. `shadow` compares
+eligible pools without dispatch or health changes; use an isolated registry
+copy. `explicit` cannot fall back to the generic or PostgreSQL capability
+for a generic suite. An environment override cannot switch an explicit
+registry back to legacy. The PostgreSQL capability remains exclusively
+assigned to the configured PostgreSQL worker.
+
+The explicit mapping uses repo/suite-specific capabilities:
+`ci-attention-router-python`, `ci-attention-router-transport`,
+`ci-attention-router-docker`, and `ci-andy-android-android`. Eligibility
+requires an enabled registry host with the precise capability, not a
+benchmark, probe or previously reported direct receipt. Keep CI01/CI04
+unregistered/disabled until their independent configuration and certification
+gates; CI01's Python validation and MGMT collection are independent. Do not
+grant Docker/Android/PostgreSQL to them by inference.
+
+A private JSON configuration, supplied to every scheduler using
+`ANDY_CI_SUITE_CONFIG`, contains `notebook_capacity_host` (registry identity
+of the independently reachable physical host) and `workers` keyed by
+registry ID, each with `runner_sha256` and for Transport `node_bin_dir`
+(absolute service toolchain directory). No actual addresses, keys, paths or
+digests belong in Git. SSH explicitly requires strict host-key checking and
+expected hostname; the candidate verifies runner digest and suite
+prerequisites, including Python 3.12/venv/FFmpeg and Node >=22.12/npm using
+the same isolated PATH for preflight and execution. Missing configuration
+or identity blocks. Health/benchmark observations remain advisory; live
+checks do not replace certification.
+
+The additive registry table `ci_group_admissions` reserves one group
+atomically before a runner invocation. CI03/CI04 share the notebook group;
+CI01/CI02 are individual groups. Unknown groups fail closed. Physical
+notebook preflight requires at least 5 GiB available RAM and 25 GiB free
+root disk; guest at least 3 GiB RAM/5 GiB disk. These are provisional
+sequential admission floors, not certified load limits or peak measurements.
+The existing worker flock remains authoritative for the individual worker.
+The common dispatch helper is used for generic, manual PG, publisher PG,
+discovery and reprofile execution. It accepts only the exact runner
+command/repo/suite/SHA and bounded PG flags; no arbitrary remote commands.
+
+On proven pre-admission contention or matching terminal runner receipt
+markers after SSH returns, the owner releases its group. Ambiguous loss or
+partial receipt preserves the durable row, including across restart; the
+scheduler must not retry that ambiguous dispatch. The row is not an
+expiring lease; absence of a process or elapsed time is not proof of safe
+release. Reconcile privately against worker lock, identity, job/receipt,
+publisher lifecycle and check ID, then obtain a separate disposition for
+the exact row before any manual recovery. No automatic force-release is
+provided. This does not itself validate the bytes of the remote receipt or
+replace existing PostgreSQL manifest / publisher check verification.
+
+**Migration/rollback, not executed:** back up registry and verify restore
+in isolation. Reconstruct explicit legacy certifications without promoting
+partial workers. Validate configuration and capacity (including host swap
+trends), compare shadow pools, drain every legacy publisher/manual scheduler
+and direct runner ingress; prove all entrypoints use the same registry and
+install the coordinated set including containers. Only after review,
+official checks and explicit operational approval, set the registry policy
+with `set-selection-policy --mode explicit`. Do not mix versions or use
+alternate registry paths; direct SSH to the runner or a stale binary can
+bypass the coordinator and is outside this candidate's enforcement boundary.
+A completely drained window and restriction of direct access are required
+before enabling CI04. Observe receipt and group state; no overlapping
+CI03/CI04 job is authorized. The group gate covers heavy runner invocations,
+not the lightweight SSH observations and PG shard-file preparation.
+To rollback, stop admissions, drain/reconcile every group and publisher
+lease, restore the previous coordinated binaries and policy only when the
+registry contains no admission row; retain the additive schema/history.
+No automatic deletion of ambiguous rows. Record operational proof and
+separate approval; do not replay old check results. #324 coordinates checks;
+#519 supplies candidate only.

@@ -9,6 +9,10 @@ CAPACITY="${ANDY_CI_CAPACITY_FILE:-$BASE/worker-capacity.json}"
 SSH_BIN="${ANDY_CI_SSH_BIN:-ssh}"
 CAPACITY_WAIT_SECONDS="${ANDY_CI_CAPACITY_WAIT_SECONDS:-300}"
 PERSISTENT_JOB="${ANDY_CI_PERSISTENT_JOB:-0}"
+SELECTION_REQUEST="${ANDY_CI_SELECTION_MODE:-auto}"
+SUITE_CONFIG="${ANDY_CI_SUITE_CONFIG:-}"
+case "$SELECTION_REQUEST" in auto|legacy|shadow|explicit) ;; *) exit 64 ;; esac
+
 if [[ "$PERSISTENT_JOB" == 1 ]]; then CAPACITY_WAIT_SECONDS=0; fi
 
 capacity_pending() {
@@ -57,6 +61,31 @@ registry() {
   python3 "$REGISTRY_CLI" --db "$REGISTRY_DB" "$@"
 }
 
+# The same persisted policy controls official manual and publisher entrypoints.
+POLICY="$(registry selection-policy)" || exit 70
+case "$POLICY" in legacy|explicit) ;; *) echo CI_INVALID_SELECTION_POLICY; exit 70 ;; esac
+SELECTION_MODE="$POLICY"
+if [[ "$SELECTION_REQUEST" == shadow ]]; then
+  SELECTION_MODE=shadow
+elif [[ "$SELECTION_REQUEST" != auto && "$SELECTION_REQUEST" != "$POLICY" ]]; then
+  echo CI_SELECTION_POLICY_MISMATCH
+  exit 70
+fi
+
+STRICT_SSH=()
+[[ "$SELECTION_MODE" != explicit ]] || STRICT_SSH=(-o StrictHostKeyChecking=yes)
+
+dispatch_worker() {
+  local worker="$1" target="$2" remote_command="$3"
+  if [[ "$SELECTION_MODE" == explicit ]]; then
+    registry dispatch-suite --repository "$REPOSITORY" --suite "$SUITE" --sha "$SHA" \
+      --host-id "$worker" --config "$SUITE_CONFIG" --ssh-bin "$SSH_BIN" \
+      --remote-command "$remote_command"
+  else
+    "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" "$remote_command"
+  fi
+}
+
 host_target() {
   registry field --host-id "$1" --name access_target
 }
@@ -66,6 +95,27 @@ set_health() {
 }
 
 load_workers() {
+  if [[ "$SELECTION_MODE" != legacy ]]; then
+    local explicit_workers
+    explicit_workers="$(registry list-suite-workers --repository "$REPOSITORY" --suite "$SUITE")" || exit 70
+    if [[ "$SELECTION_MODE" == shadow ]]; then
+      printf 'CI_EXPLICIT_POOL=%s\n' "$explicit_workers"
+      local legacy_workers
+      legacy_workers="$(registry list-workers --capability "$GENERIC_CAPABILITY")" || exit 70
+      if [[ -z "$legacy_workers" && -n "$FALLBACK_CAPABILITY" ]]; then
+        legacy_workers="$(registry list-workers --capability "$FALLBACK_CAPABILITY")" || exit 70
+      fi
+      printf 'CI_LEGACY_POOL=%s\n' "$legacy_workers"
+      echo CI_SELECTION_SHADOW_NO_DISPATCH
+      exit 69
+    fi
+    CONFIGURED_WORKERS=()
+    [[ -z "$explicit_workers" ]] || mapfile -t CONFIGURED_WORKERS <<< "$explicit_workers"
+    ACTIVE_CAPABILITY="ci-$REPOSITORY-$SUITE"
+    (("${#CONFIGURED_WORKERS[@]}" > 0)) || { echo CI_DISTRIBUTED_STATUS=NO_CONFIGURED_WORKERS; exit 69; }
+    echo "CI_DISTRIBUTED_CAPABILITY=$ACTIVE_CAPABILITY"
+    return
+  fi
   mapfile -t CONFIGURED_WORKERS < <(
     registry list-workers --capability "$GENERIC_CAPABILITY"
   )
@@ -110,7 +160,7 @@ probe_dependency() {
 
   local target
   target="$(host_target "$host")"
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" true >/dev/null 2>&1; then
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" true >/dev/null 2>&1; then
     PROBED_DEPENDENCIES[$host]=READY
     set_health "$host" READY ssh_ready
     return 0
@@ -138,12 +188,12 @@ probe_worker() {
   if [[ "$SUITE" == docker || "$SUITE" == android ]]; then
     preflight+=' && docker info >/dev/null'
   fi
-  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" "$preflight" >/dev/null 2>&1; then
+  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" "$preflight" >/dev/null 2>&1; then
     set_health "$worker" UNAVAILABLE worker_preflight_failed
     return 1
   fi
 
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
       'flock -n /srv/andy-ci/worker.lock -c true' >/dev/null 2>&1; then
     set_health "$worker" READY worker_ready
     return 0
@@ -220,6 +270,10 @@ PY
 classify_attempt() {
   local rc="$1"
   local log="$2"
+  if grep -Fxq CI_GROUP_UNRECONCILED "$log"; then
+    echo GROUP_UNRECONCILED
+    return
+  fi
   if (( rc == 0 )) && grep -q '^CI_STATUS=PASS$' "$log"; then
     echo PASS
     return
@@ -271,7 +325,7 @@ while [[ "$PERSISTENT_JOB" == 1 ]] || (( $(date +%s) < DEADLINE )); do
     log="$RUN_DIR/${attempt}-${worker}.log"
 
     set +e
-    "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+    dispatch_worker "$worker" "$target" \
       "/srv/andy-ci/bin/andy-ci-run '$REPOSITORY' '$SHA' '$SUITE'" \
       >"$log" 2>&1
     rc=$?
@@ -296,6 +350,11 @@ while [[ "$PERSISTENT_JOB" == 1 ]] || (( $(date +%s) < DEADLINE )); do
         set_health "$worker" DEGRADED "${classification,,}"
         FAILURE_CLASS="$classification"
         RETRYABLE=1
+        ;;
+      GROUP_UNRECONCILED)
+        FAILURE_CLASS=GROUP_UNRECONCILED
+        TERMINAL=1
+        break
         ;;
       WORKER_LOST|INFRA_ERROR)
         set_health "$worker" UNAVAILABLE "${classification,,}"
