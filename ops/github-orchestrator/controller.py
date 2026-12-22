@@ -1,5 +1,6 @@
 """Single-slot, documentary-pilot-only candidate. No autonomous approval."""
 import argparse
+import contextvars
 import datetime as dt
 import fcntl
 import hashlib
@@ -56,9 +57,16 @@ def pages(fetch):
         seen.add(cursor)
 
 
+COMMAND_DEADLINE = contextvars.ContextVar("command_deadline", default=None)
+
+
 def cmd(args, **kwargs):
+    deadline = COMMAND_DEADLINE.get()
+    timeout = 30 if deadline is None else min(30, deadline-time.monotonic())
+    if timeout <= 0:
+        raise Blocked("control_plane_deadline")
     return subprocess.run(args, check=True, capture_output=True, text=True,
-                          timeout=30, **kwargs).stdout
+                          timeout=timeout, **kwargs).stdout
 
 
 class GitHub:
@@ -683,8 +691,8 @@ class NativeRunner:
     def run(self, name, context, seconds, guard):
         self.preflight()
         # Deliberately unreachable in the current candidate.
-        from native_harness import run_candidate
-        return self._candidate(name, context, seconds, guard, run_candidate)
+        from native_containment import run_unit
+        return self._candidate(name, context, seconds, guard, run_unit)
 
     def _candidate(self, name, context, seconds, guard, backend):
         if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
@@ -692,12 +700,25 @@ class NativeRunner:
         if type(seconds) is not int or not 1 <= seconds <= 120:
             raise Blocked("invalid_worker_window")
         started = time.monotonic()
-        self.cleaned.add(name)  # this instance has not launched it
+        original_guard = guard
+
+        def guard():
+            token = COMMAND_DEADLINE.set(min(started+seconds, time.monotonic()+4))
+            try:
+                original_guard()
+            finally:
+                COMMAND_DEADLINE.reset(token)
+
         guard()
         directory = self.root / name
         directory.mkdir(mode=0o700)  # no reuse after any uncertain launch
+        self.cleaned.add(name)
         guard()
-        self.gh.documents(context["sha"], directory / "documents")
+        token = COMMAND_DEADLINE.set(started+seconds)
+        try:
+            self.gh.documents(context["sha"], directory / "documents")
+        finally:
+            COMMAND_DEADLINE.reset(token)
         docs = {path: (directory / "documents" / path).read_text() for path in DOCS}
         prompt = documentary_prompt(context, docs)
         (directory / "prompt.txt").write_text(prompt)
@@ -729,6 +750,16 @@ class NativeRunner:
         # native path cannot launch today. An uncertain identity remains blocked.
         if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
             raise Blocked("invalid_worker_identity")
+        directory = self.root / name
+        if (directory / "unit-intent.json").exists():
+            from native_containment import reconcile
+            try:
+                reconcile(directory)
+            except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise Blocked("native_reconciliation_requires_verified_identity") from exc
+            self.uncertain.discard(name)
+            self.cleaned.add(name)
+            return
         if name in self.cleaned and name not in self.uncertain:
             return
         raise Blocked("native_reconciliation_requires_verified_identity")

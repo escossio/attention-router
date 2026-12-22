@@ -1,0 +1,307 @@
+"""Transient systemd/cgroup boundary for the blocked native candidate.
+
+Only the trusted controller can start a private attempt. The worker has a
+finite external lifetime and never receives controller credentials.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+NAME = re.compile(r"andy-doc-[0-9a-f]{32}")
+HEX = re.compile(r"[0-9a-f]{32}")
+CGROOT = Path("/sys/fs/cgroup")
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+LEASE_SECONDS = 6
+STOP_SECONDS = 2
+
+
+class ContainmentError(RuntimeError):
+    pass
+
+
+def atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        os.fchmod(f.fileno(), 0o600)
+        json.dump(data, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+        tmp = f.name
+    os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def load(path):
+    if path.is_symlink() or path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
+        raise ContainmentError("unsafe_identity_file")
+    return json.loads(path.read_text())
+
+
+def private_attempt(root):
+    root = Path(root)
+    if (os.geteuid() != 0 or root.resolve() != root or not NAME.fullmatch(root.name)
+            or root.stat().st_uid != 0 or root.stat().st_mode & 0o077):
+        raise ContainmentError("invalid_attempt_directory")
+    return root
+
+
+def unit_for(root):
+    return root.name + ".service"
+
+
+def cg_for(root):
+    return "/system.slice/" + unit_for(root)
+
+
+def command(args, timeout=2):
+    return subprocess.run(args, text=True, capture_output=True, timeout=timeout,
+                          env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+
+
+def show(root):
+    fields = ("Id", "LoadState", "ActiveState", "InvocationID", "ControlGroup",
+              "Description", "MainPID", "KillMode", "SendSIGKILL", "Restart", "Delegate",
+              "RuntimeMaxUSec", "TimeoutStopUSec")
+    res = command(["/usr/bin/systemctl", "show", unit_for(root),
+                   *["--property=" + field for field in fields]])
+    values = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    if values.get("LoadState") == "not-found":
+        return None
+    if res.returncode or not set(fields) <= set(values):
+        raise ContainmentError("systemd_inspection_failed")
+    return values
+
+
+def kernel_identity(cgroup):
+    p = CGROOT / cgroup.lstrip("/")
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        return [st.st_dev, st.st_ino]
+    finally:
+        os.close(fd)
+
+
+def intent_for(root):
+    record = load(root / "unit-intent.json")
+    if (record.get("unit") != unit_for(root) or record.get("cgroup") != cg_for(root)
+            or record.get("boot") != BOOT.read_text().strip()
+            or record.get("attempt") != root.name
+            or type(record.get("deadline")) not in (int, float)):
+        raise ContainmentError("intent_identity_mismatch")
+    return record
+
+
+def verify_bound(root, bound, info):
+    rec = intent_for(root)
+    if (bound.get("intent") != rec or not HEX.fullmatch(bound.get("invocation", ""))
+            or not isinstance(bound.get("kernel"), list) or len(bound["kernel"]) != 2
+            or info is None or info["Id"] != rec["unit"]
+            or info["InvocationID"] != bound["invocation"]
+            or info["ControlGroup"] != rec["cgroup"]
+            or info["Description"] != "Andy documentary " + root.name
+            or info["KillMode"] != "control-group" or info["SendSIGKILL"] != "yes"
+            or info["Restart"] != "no" or info["Delegate"] != "no"
+            or info["RuntimeMaxUSec"] != rec["runtime_property"]
+            or info["TimeoutStopUSec"] != "2s"
+            or kernel_identity(rec["cgroup"]) != bound["kernel"]):
+        raise ContainmentError("bound_identity_mismatch")
+
+
+def start(root, seconds, job):
+    root = private_attempt(root)
+    if type(seconds) is not int or not 6 <= seconds <= 120:
+        raise ContainmentError("invalid_containment_window")
+    if (root / "unit-intent.json").exists() or show(root) is not None or kernel_identity(cg_for(root)):
+        raise ContainmentError("attempt_reuse")
+    runtime = seconds - STOP_SECONDS
+    # systemctl renders whole minutes using min notation, so preserve the exact
+    # expected representation independently of the configured number of seconds.
+    mins, secs = divmod(runtime, 60)
+    runtime_property = " ".join(x for x in (f"{mins}min" if mins else "",
+                                            f"{secs}s" if secs else "") if x)
+    record = {"attempt": root.name, "unit": unit_for(root), "cgroup": cg_for(root),
+              "boot": BOOT.read_text().strip(), "deadline": time.monotonic()+seconds,
+              "runtime_property": runtime_property}
+    atomic(root / "unit-job.json", job)
+    atomic(root / "unit-intent.json", record)  # durable before the start side effect
+    log = root / "unit-private.log"
+    log.touch(mode=0o600, exist_ok=False)
+    result = command(["/usr/bin/systemd-run", "--quiet", "--no-block", "--collect",
+                      "--unit="+record["unit"], "--description=Andy documentary "+root.name,
+                      "--property=Type=exec", "--property=ExitType=main",
+                      "--property=RuntimeMaxSec="+str(runtime),
+                      "--property=TimeoutStartSec=2s", "--property=TimeoutStopSec=2s",
+                      "--property=KillMode=control-group", "--property=SendSIGKILL=yes",
+                      "--property=Restart=no", "--property=Delegate=no",
+                      "--property=MemoryMax=5G", "--property=TasksMax=256",
+                      "--property=LimitCORE=0", "--property=StandardOutput=append:"+str(log),
+                      "--property=StandardError=append:"+str(log),
+                      "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C",
+                      "/usr/bin/python3", "-B", str(Path(__file__).resolve()), "worker", str(root)])
+    if result.returncode:
+        raise ContainmentError("transient_start_uncertain")
+    # The unit's worker will not create namespace helpers until both the bound
+    # invocation and a fresh controller lease have been durably published.
+    until = min(record["deadline"]-STOP_SECONDS, time.monotonic()+5)
+    while time.monotonic() < until:
+        info = show(root)
+        identity = kernel_identity(record["cgroup"])
+        if info and identity and HEX.fullmatch(info["InvocationID"]) and int(info["MainPID"]) > 0:
+            bound = {"intent": record, "invocation": info["InvocationID"], "kernel": identity}
+            verify_bound(root, bound, info)
+            atomic(root / "unit-bound.json", bound)
+            return bound
+        time.sleep(.05)
+    raise ContainmentError("transient_identity_not_bound")
+
+
+def renew(root, bound):
+    verify_bound(root, bound, show(root))
+    expiry = min(bound["intent"]["deadline"]-STOP_SECONDS, time.monotonic()+LEASE_SECONDS)
+    if expiry <= time.monotonic():
+        raise ContainmentError("lease_expired")
+    atomic(root / "unit-lease.json", {"invocation": bound["invocation"], "expires": expiry})
+
+
+def clean(root):
+    """Proof of absence, not just absence of a remembered PID."""
+    record = intent_for(root)
+    return show(root) is None and kernel_identity(record["cgroup"]) is None
+
+
+def reconcile(root, *, wait=4):
+    """Stop only the exact persisted cgroup; unknown/reused identity blocks."""
+    root = private_attempt(root)
+    rec = intent_for(root)
+    if clean(root):
+        # An unbound attempted start may still be queued; wait for its deadline.
+        if not (root / "unit-bound.json").exists() and time.monotonic() < rec["deadline"]:
+            raise ContainmentError("unbound_start_not_yet_expired")
+        atomic(root / "unit-clean.json", {"attempt": root.name, "boot": rec["boot"], "clean": True})
+        return
+    if not (root / "unit-bound.json").exists():
+        raise ContainmentError("unbound_identity_no_signal")
+    bound = load(root / "unit-bound.json")
+    info = show(root)
+    if info is None and clean(root):
+        atomic(root / "unit-clean.json", {"attempt": root.name, "boot": rec["boot"], "clean": True})
+        return
+    verify_bound(root, bound, info)
+    fd = os.open(CGROOT / rec["cgroup"].lstrip("/"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if [st.st_dev, st.st_ino] != bound["kernel"]:
+            raise ContainmentError("kernel_identity_changed")
+        killfd = os.open("cgroup.kill", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            os.write(killfd, b"1")
+        finally:
+            os.close(killfd)
+    finally:
+        os.close(fd)
+    until = time.monotonic()+wait
+    while time.monotonic() < until:
+        if clean(root):
+            atomic(root / "unit-clean.json", {"attempt": root.name, "boot": rec["boot"], "clean": True})
+            return
+        time.sleep(.05)
+    raise ContainmentError("cgroup_cleanup_unconfirmed")
+
+
+def lease_check(root, bound):
+    rec = intent_for(root)
+    lease = load(root / "unit-lease.json")
+    own = Path("/proc/self/cgroup").read_text().strip()
+    if (own != "0::"+rec["cgroup"] or kernel_identity(rec["cgroup"]) != bound["kernel"]
+            or lease.get("invocation") != bound["invocation"]
+            or time.monotonic() >= min(lease["expires"], rec["deadline"]-STOP_SECONDS)):
+        raise ContainmentError("controller_lease_missing_or_expired")
+
+
+def run_unit(root, dedicated, context, seconds, guard):
+    root = private_attempt(root)
+    guard()
+    result = None
+    try:
+        bound = start(root, seconds, {"mode": "native", "dedicated": str(dedicated), "context": context})
+        while time.monotonic() < bound["intent"]["deadline"]-STOP_SECONDS:
+            if clean(root):
+                break
+            guard()
+            if clean(root):
+                break
+            try:
+                renew(root, bound)
+            except ContainmentError:
+                if clean(root):
+                    break
+                raise
+            time.sleep(.5)
+        if not clean(root):
+            raise ContainmentError("native_unit_window_or_cleanup")
+        result = load(root / "unit-result.json")
+    finally:
+        if (root / "unit-intent.json").exists():
+            reconcile(root)
+    guard()
+    if not isinstance(result, dict) or result.get("cleanup_confirmed") is not True:
+        raise ContainmentError("native_result_missing")
+    return result
+
+
+def worker(root):
+    root = private_attempt(root)
+    rec = intent_for(root)
+    until = min(rec["deadline"]-STOP_SECONDS, time.monotonic()+5)
+    while not (root / "unit-bound.json").exists() or not (root / "unit-lease.json").exists():
+        if time.monotonic() >= until:
+            raise ContainmentError("controller_did_not_release")
+        time.sleep(.05)
+    bound = load(root / "unit-bound.json")
+    lease_check(root, bound)
+    job = load(root / "unit-job.json")
+    if job["mode"] == "native":
+        from native_harness import run_candidate
+        remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
+        result = run_candidate(root, job["dedicated"], job["context"], remaining,
+                               lambda: lease_check(root, bound))
+    elif job["mode"] == "synthetic":
+        # Fixed test payload, no provider and no service outside this unit.
+        import signal
+        resistant = "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(300)"
+        child = subprocess.Popen([sys.executable, "-c",
+            "import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',sys.argv[1]]);time.sleep(300)", resistant])
+        time.sleep(.2)
+        atomic(root / "fixture-ready.json", {"supervisor": os.getpid(), "child": child.pid,
+                                             "phase": job.get("phase")})
+        if job.get("phase") == "cleanup":
+            child.terminate()
+            child.wait(timeout=2)
+            atomic(root / "fixture-cleanup.json", {"cooperative_reaped": True})
+        if job.get("phase") == "timeout":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(300)
+        while True:
+            lease_check(root, bound)
+            time.sleep(.05)
+    else:
+        raise ContainmentError("invalid_worker_mode")
+    atomic(root / "unit-result.json", result)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "worker":
+        raise SystemExit(2)
+    worker(Path(sys.argv[2]))

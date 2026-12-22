@@ -510,3 +510,15 @@ been run against the real provider; the successful smoke precedes it. A
 future audit must assess the integrated environment and crash/recovery
 identity contract (including supervisor loss while helpers exist) before
 any live gate change. No #538 dispatch, #536 change, merge, deploy or service.
+
+### Limite transitório do candidato nativo (#535)
+A porta operacional permanece bloqueada. O backend candidato usa unidade transient
+systemd/cgroup v2 exclusiva por tentativa, com intenção durável antes de iniciar,
+vínculo a boot, invocation ID e inode do cgroup antes de liberar a execução, lease
+curta de autoridade e RuntimeMaxSec independente do supervisor. A limpeza deve
+confirmar ausência da unidade e do cgroup; reconciliação não sinaliza identidade
+desconhecida ou divergente. Não há fallback Docker, serviço permanente nem ativação
+do #538. Os testes de processos reais são sintéticos e opt-in em host root/systemd:
+`ANDY535_SYSTEMD_TESTS=1 python3 -m unittest discover -s tests -p test_native_containment.py -v`.
+A prova autenticada integrada permanece condicionada ao resultado desses testes,
+ao Ruff local e ao CI do SHA exato, sem abrir o gate de produção.

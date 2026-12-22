@@ -3,7 +3,13 @@
 No executable entrypoint; controller operational gate remains closed.
 The port is not another authenticated validation.
 """
-import ipaddress, json, os, signal, subprocess as s, time, selectors
+import ipaddress
+import json
+import os
+import signal
+import subprocess as s
+import time
+import selectors
 from pathlib import Path
 
 def kids(pid):
@@ -64,10 +70,10 @@ def capture_process(a, root, label, expected, deadline, checkpoint, limits, time
     with (root / (label + '.stdout')).open('wb') as o, (root / (label + '.stderr')).open('wb') as e:
         q = s.Popen(a, stdin=inp if inp else s.DEVNULL, stdout=s.PIPE, stderr=s.PIPE, cwd='/', preexec_fn=limits)
         sel = selectors.DefaultSelector()
-        for pipe, dest in [(q.stdout, o), (q.stderr, e)]:
-            sel.register(pipe, selectors.EVENT_READ, dest)
         next_guard = 0
         try:
+            for pipe, dest in [(q.stdout, o), (q.stderr, e)]:
+                sel.register(pipe, selectors.EVENT_READ, dest)
             while sel.get_map() or q.poll() is None:
                 if child is None:
                     child = actual(q, expected)
@@ -159,23 +165,31 @@ def run_candidate(root, dedicated, context, seconds, guard):
 
     def signal_wait(p, fd):
         if p.poll() is None:
+            if fd is None:
+                p.kill()
+                p.wait(timeout=3)
+                return
             signal.pidfd_send_signal(fd, signal.SIGTERM)
             try:
                 p.wait(timeout=2)
             except s.TimeoutExpired:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
                 p.wait(timeout=3)
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
     pre = ['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs', '--bounding-set=-all', 'env', '-i', 'PATH=/usr/bin:/bin', 'HOME=/nonexistent']
-    p = s.Popen(pre + ['unshare', '--user', '--map-root-user', '--net', '--fork', '--kill-child=KILL', '/bin/sleep', '360'], stdout=s.DEVNULL, stderr=s.DEVNULL)
-    fd = os.pidfd_open(p.pid)
+    p = None
+    fd = None
     init = None
     pasta = None
     pfd = None
     tracked = []
     mp = None
     mfd = None
+    mi = None
     try:
+        p = s.Popen(pre + ['unshare', '--user', '--map-root-user', '--net', '--fork', '--kill-child=KILL', '/bin/sleep', str(seconds+2)], stdout=s.DEVNULL, stderr=s.DEVNULL)
+        fd = os.pidfd_open(p.pid)
         for _ in range(40):
             k = kids(p.pid)
             if len(k) == 1:
@@ -186,7 +200,7 @@ def run_candidate(root, dedicated, context, seconds, guard):
             raise RuntimeError('native_control_failed')
         tracked = [(init, ident(init))]
         net = ['nsenter', '-t', str(init), '--net', '--']
-        mp = s.Popen(net + ['unshare', '--mount', '--pid', '--fork', '--kill-child=KILL', '--mount-proc', '/bin/sleep', '350'], stdout=s.DEVNULL, stderr=s.DEVNULL)
+        mp = s.Popen(net + ['unshare', '--mount', '--pid', '--fork', '--kill-child=KILL', '--mount-proc', '/bin/sleep', str(seconds+2)], stdout=s.DEVNULL, stderr=s.DEVNULL)
         mfd = os.pidfd_open(mp.pid)
         for _ in range(40):
             k = kids(mp.pid)
@@ -194,7 +208,7 @@ def run_candidate(root, dedicated, context, seconds, guard):
                 mi = k[0]
                 break
             time.sleep(0.05)
-        if not os.readlink(f'/proc/{mi}/ns/mnt') != os.readlink('/proc/self/ns/mnt'):
+        if mi is None or not os.readlink(f'/proc/{mi}/ns/mnt') != os.readlink('/proc/self/ns/mnt'):
             raise RuntimeError('native_control_failed')
         if not os.readlink(f'/proc/{mi}/ns/net') == os.readlink(f'/proc/{init}/ns/net'):
             raise RuntimeError('native_control_failed')
@@ -206,7 +220,7 @@ def run_candidate(root, dedicated, context, seconds, guard):
         rules = f"table inet andy535 {{\n      set allowed4 {{ type ipv4_addr; elements = {{ {', '.join(ips)} }} }}\n      chain output {{ type filter hook output priority 0; policy drop;\n       meta nfproto ipv4 ct state established accept\n       ip daddr @allowed4 tcp dport 443 counter accept\n       counter drop\n      }}\n      chain input {{ type filter hook input priority 0; policy drop;\n       meta nfproto ipv4 ct state established accept\n       counter drop\n      }}\n     }}"
         (root / 'rules.nft').write_text(rules)
         run(net + ['/usr/sbin/nft', '-f', '-'], input=rules)
-        if not 'policy drop' in out(net + ['/usr/sbin/nft', 'list', 'chain', 'inet', 'andy535', 'output']):
+        if 'policy drop' not in out(net + ['/usr/sbin/nft', 'list', 'chain', 'inet', 'andy535', 'output']):
             raise RuntimeError('native_control_failed')
         args = pre + ['/usr/bin/pasta', '--foreground', '--netns', f'/proc/{init}/ns/net', '--userns', f'/proc/{init}/ns/user', '--config-net', '--ipv4-only', '--no-map-gw', '--no-udp', '--no-icmp', '--no-dhcp', '--no-dhcpv6', '--no-ndp', '--no-ra', '--address', '192.0.2.2', '--netmask', '24', '--gateway', '192.0.2.1', '--ns-ifname', 'pasta535', '-t', 'none', '-u', 'none', '-T', 'none', '-U', 'none']
         log = (root / 'pasta.log').open('w')
@@ -244,7 +258,10 @@ def run_candidate(root, dedicated, context, seconds, guard):
             if r.returncode or r.stdout.split()[1] != '0' or r.stdout.split()[2] != '0':
                 raise RuntimeError('TLS control failed')
         print('policy_counters', out(net + ['/usr/sbin/nft', 'list', 'chain', 'inet', 'andy535', 'output']).splitlines()[-3:], flush=True)
-        import resource, stat, hashlib, textwrap
+        import resource
+        import stat
+        import hashlib
+        import textwrap
         exe = d / 'vendor/bin/codex'
         if not hashlib.file_digest(exe.open('rb'), 'sha256').hexdigest() == 'ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d':
             raise RuntimeError('native_control_failed')
@@ -361,7 +378,7 @@ def run_candidate(root, dedicated, context, seconds, guard):
         rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe, str(cred), str(d / 'work/sentinel')], 'sandbox-control', str(exe))
         if not (rr['exit'] == 0 and rr['reason'] is None):
             raise RuntimeError('native_control_failed')
-        if not b'credential_open_denied' in (root / 'sandbox-control.stdout').read_bytes():
+        if b'credential_open_denied' not in (root / 'sandbox-control.stdout').read_bytes():
             raise RuntimeError('native_control_failed')
         print('credential_sandbox_control PASS', flush=True)
         args = auth + ['exec', '--skip-git-repo-check', '--ephemeral', '--json', '--output-schema', str(d/'work/schema.json'), '--strict-config', '-m', 'gpt-6.2-sol', '-c', f'model_catalog_json="{d}/work/catalog.json"', '-c', 'features.code_mode=false', '-c', 'features.code_mode_only=false', '-c', 'model_provider="openai"', '-c', 'chatgpt_base_url="https://chatgpt.com/backend-api/"', '-c', 'model_reasoning_effort="low"', '-']

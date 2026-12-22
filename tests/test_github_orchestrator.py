@@ -252,7 +252,8 @@ class TestController(unittest.TestCase):
         name="andy-doc-"+"c"*32
         with self.assertRaises(m.Blocked):
             runner._candidate(name,ctx,90,guard,failed_cleanup)
-        with self.assertRaises(m.Blocked):runner.abort(name)
+        with self.assertRaises(m.Blocked):
+            runner.abort(name)
         def timeout(*args):return {"outcome":"timeout","exit":-9,"cleanup_confirmed":True}
         name="andy-doc-"+"d"*32
         self.assertEqual(runner._candidate(name,ctx,90,guard,timeout)["outcome"],"timeout")
@@ -265,7 +266,8 @@ class TestController(unittest.TestCase):
         ctx=m.task_context(536,SHA,{"comment_id":12,"synthetic_id":"ANDY-PILOTO-TEST-536"})
         switched={"revoked":False,"called":0}
         def guard():
-            if switched["revoked"]:raise m.Blocked("revoked")
+            if switched["revoked"]:
+                raise m.Blocked("revoked")
         def revoked(directory,dedicated,context,seconds,check):
             switched["called"]+=1
             switched["revoked"]=True
@@ -274,7 +276,8 @@ class TestController(unittest.TestCase):
         name="andy-doc-"+"e"*32
         with self.assertRaises(m.Blocked):
             runner._candidate(name,ctx,90,guard,revoked)
-        with self.assertRaises(m.Blocked):runner.abort(name)
+        with self.assertRaises(m.Blocked):
+            runner.abort(name)
         self.assertEqual(switched["called"],1)
         self.assertEqual(m.sanitize_warnings([{"code":"arbitrary","message":"secret"}]),[])
         expected={"code":"code_mode_host_disabled_fail_closed","message_sha256":m.CODE_MODE_WARNING_SHA}
@@ -285,9 +288,11 @@ class TestController(unittest.TestCase):
     @unittest.skipUnless(hasattr(os,"pidfd_open") and Path("/proc/self").is_dir(), "native Linux identity")
     def test_native_capture_real_synthetic_process(self):
         spec=importlib.util.spec_from_file_location("native_harness",Path(__file__).parents[1]/"ops/github-orchestrator/native_harness.py")
-        native=importlib.util.module_from_spec(spec);spec.loader.exec_module(native)
+        native=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
         root=Path(self.tmp.name)
-        check=lambda:None
+        def check():
+            return None
         def run(label,script,timeout=5,guard=check):
             return native.capture_process([sys.executable,"-c",script],root,label,sys.executable,
                 time.monotonic()+8,guard,lambda:None,timeout)
@@ -305,7 +310,8 @@ class TestController(unittest.TestCase):
         def revoke():
             nonlocal count
             count+=1
-            if count>1:raise m.Blocked("synthetic_revoke")
+            if count>1:
+                raise m.Blocked("synthetic_revoke")
         with self.assertRaises(m.Blocked):
             run("capture-revoke","import os,time;print(os.getpid(),flush=True);time.sleep(30)",guard=revoke)
         pid=int((root/"capture-revoke.stdout").read_text())
