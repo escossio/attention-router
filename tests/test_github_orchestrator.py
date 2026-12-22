@@ -259,6 +259,36 @@ class TestCorrections(unittest.TestCase):
         with self.assertRaises(m.Blocked):
             runner.preflight()
 
+    def test_abort_by_full_id_even_if_stop_fails(self):
+        from unittest.mock import patch
+        import subprocess
+        name, cid = "andy-doc-" + "a"*32, "b"*64
+        runner = m.ContainerRunner(None, {}, None)
+        for stop in ("", subprocess.TimeoutExpired("docker stop", 30)):
+            with patch.object(m, "cmd", side_effect=[cid, f"{cid} /{name}", stop, "", "", ""]) as mocked:
+                runner.abort(name)
+                calls = [c.args[0] for c in mocked.call_args_list]
+                self.assertEqual(calls[2], ["docker", "stop", "--time", "1", cid])
+                self.assertEqual(calls[3], ["docker", "rm", "-f", cid])
+                self.assertIn("id="+cid, calls[4])
+
+    def test_abort_conflict_and_replacement_fail_closed(self):
+        from unittest.mock import patch
+        name, cid = "andy-doc-" + "a"*32, "b"*64
+        runner = m.ContainerRunner(None, {}, None)
+        for responses in (["short"], [cid, f"{cid} /unrelated"]):
+            with patch.object(m, "cmd", side_effect=responses) as mocked:
+                with self.assertRaisesRegex(m.Blocked, "worker_identity_conflict"):
+                    runner.abort(name)
+                self.assertLessEqual(mocked.call_count, 2)
+        with patch.object(m, "cmd", side_effect=[cid, f"{cid} /{name}", "", "", "", "c"*64]) as mocked:
+            with self.assertRaisesRegex(m.Blocked, "worker_not_stopped"):
+                runner.abort(name)
+            self.assertEqual(mocked.call_args_list[3].args[0], ["docker", "rm", "-f", cid])
+        with patch.object(m, "cmd", return_value="") as mocked:
+            runner.abort(name)
+            self.assertEqual(mocked.call_count, 1)
+
 
 class TestLiveAndProjection(unittest.TestCase):
     setUp = TestController.setUp

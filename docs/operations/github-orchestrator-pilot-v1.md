@@ -78,6 +78,63 @@ left the exact synthetic container alive; reconciled by inspecting identity and
 removing that container, no other effects. This is a further live-run blocker,
 not proof of safe real timeout. Tokens are not cost or franchise indicators.
 
+### Fourth focal investigation: native Linux boundary (not activation)
+
+Evidence: [#535](https://github.com/escossio/attention-router/issues/535),
+audit decision [7942672221](https://github.com/escossio/attention-router/issues/535#issuecomment-7942672221).
+The Debian 13 amd64 Bubblewrap 0.12.0 package was downloaded and matched the
+APT metadata SHA-256
+`70aca4fa8daeacb677ec00e8063eb586f08ae3d94b1f11e684370b5524c43431`;
+only extracted in disposable storage, not installed. The complete Linux
+vendor distribution was extracted from the previously verified candidate
+image; Codex 0.172.0 executable SHA-256
+`ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d`.
+Use the extracted Bubblewrap on PATH, an isolated non-root home outside the
+system temporary directory used by Codex, an empty environment and a
+disposable PID/network namespace. Do not modify host namespace or sandbox
+policy. This CLI's help shows `codex sandbox -P documentary -- COMMAND`;
+`sandbox linux COMMAND` would incorrectly treat linux as the command.
+
+The named profile gave read access only to the fixture workspace, required
+CLI distribution/Bubblewrap and minimal system paths; exact deny for the
+synthetic credential tree and /proc, network disabled. Positive controls
+read the allowed fixture and executed true. The outside-sandbox controls
+could read synthetic credential/lateral files, the synthetic sibling's
+environment and connect to private TCP/Unix fixtures. Inside the sandbox:
+existing credential and a file created after sandbox entry, lateral reads,
+sibling process environment, credential/workspace writes, TCP and Unix
+socket calls were denied. /proc/self/environ remained readable, but contained
+only the sanitized environment, not the sibling sentinel. This is a process
+isolation result, not a claim that /proc is wholly inaccessible. Egress to
+the actual provider and absence of host lateral reach for the trusted
+client remain unproven.
+
+For runtime tool visibility, a documented custom Responses provider pointed
+only to a mock HTTP server on loopback in the disposable network namespace.
+The server collected only tool names and returned HTTP 400; it never made
+an external request. With shell, MCP, plugins and web disabled, the initial
+request still exposed user input, image viewing, multi-agent and goal tools.
+Disabling the additional recognized multi-agent, goals, view_image,
+image_generation, sleep, code-mode host and permission/elicitation features
+reduced the actual schema to `request_user_input`, despite
+`default_mode_request_user_input=false`. The app-server via stdio
+initialize/thread/start/turn/start against the same mock exposed that
+same remaining tool. No real inference, credentials or login were used.
+Do not claim an empty tool surface or perform device login while this
+criterion and provider-only network placement remain unresolved. Prefer
+an officially supported way to disable the remaining tool or an explicitly
+reviewed fail-closed noninteractive client contract; no custom broker or
+private API is introduced. Changing hosts alone does not remove the
+observed tool from this version's request.
+
+Docker recovery now resolves the generated name to a full immutable ID,
+checks the inspected name/ID pair, stops with bounded TERM/KILL escalation,
+force-removes only that ID and checks both ID and name absence. A stop
+failure still attempts exact-ID removal; conflicting/reused names block
+rather than targeting the replacement. This improves recovery, not
+authentication or launch. Native runner integration and authenticated
+turn cancellation remain blocked. #538 is not authorized by this change.
+
 ## Offline and dry-run
 
 ```sh

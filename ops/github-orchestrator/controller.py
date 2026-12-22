@@ -563,12 +563,27 @@ class ContainerRunner:
     def abort(self, name):
         if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
             raise Blocked("invalid_worker_identity")
-        present = cmd(["docker", "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"]).splitlines()
-        if present == [name]:
-            cmd(["docker", "rm", "-f", name])
-        elif present:
+        lookup = ["docker", "ps", "-a", "--no-trunc", "--filter",
+                  "name=^/" + name + "$", "--format", "{{.ID}}"]
+        present = cmd(lookup).splitlines()
+        if not present:
+            return
+        if len(present) != 1 or not DIGEST.fullmatch(present[0]):
             raise Blocked("worker_identity_conflict")
-        if cmd(["docker", "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"]).strip():
+        container_id = present[0]
+        identity = cmd(["docker", "inspect", "--type", "container", "--format",
+                        "{{.Id}} {{.Name}}", container_id]).strip()
+        if identity != f"{container_id} /{name}":
+            raise Blocked("worker_identity_conflict")
+        # Never signal a replacement that merely reused the name. Docker stop
+        # escalates from TERM to KILL; rm -f is the fallback even on stop error.
+        try:
+            cmd(["docker", "stop", "--time", "1", container_id])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        cmd(["docker", "rm", "-f", container_id])
+        if (cmd(["docker", "ps", "-a", "--no-trunc", "--filter", "id=" + container_id,
+                 "--format", "{{.ID}}"]).strip() or cmd(lookup).strip()):
             raise Blocked("worker_not_stopped")
 
 
