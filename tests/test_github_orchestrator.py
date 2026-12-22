@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 spec = importlib.util.spec_from_file_location("pilot_controller", Path(__file__).parents[1] / "ops/github-orchestrator/controller.py")
@@ -258,6 +259,18 @@ class TestCorrections(unittest.TestCase):
         runner = m.ContainerRunner(None, {"isolation_reviewed":True,"codex_home":"/fake"}, None)
         with self.assertRaises(m.Blocked):
             runner.preflight()
+
+    def test_synthetic_tool_policy_does_not_enable_runner(self):
+        path = Path(__file__).parents[1] / "ops/github-orchestrator/fixtures/documentary-tool-policy.toml"
+        policy = tomllib.loads(path.read_text())
+        self.assertEqual(set(policy), {"approval_policy", "web_search", "agents", "features", "tools"})
+        self.assertEqual(policy["approval_policy"], "never")
+        self.assertEqual(policy["web_search"], "disabled")
+        self.assertIs(policy["agents"]["enabled"], False)
+        self.assertTrue(all(value is False for value in policy["features"].values()))
+        self.assertIs(policy["tools"]["experimental_request_user_input"]["enabled"], False)
+        with self.assertRaises(m.Blocked):
+            m.ContainerRunner(None, policy, None).preflight()
 
     def test_abort_by_full_id_even_if_stop_fails(self):
         from unittest.mock import patch

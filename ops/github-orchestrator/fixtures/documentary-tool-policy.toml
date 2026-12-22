@@ -1,0 +1,30 @@
+# Synthetic-only fixture: tool policy, not a complete runtime security profile.
+# No provider, credential, directories, or network permission is granted here.
+approval_policy = "never"
+web_search = "disabled"
+
+[agents]
+enabled = false
+
+[features]
+multi_agent_v2 = false
+goals = false
+view_image = false
+image_generation = false
+sleep_tool = false
+code_mode_host = false
+request_permissions_tool = false
+tool_call_mcp_elicitation = false
+default_mode_request_user_input = false
+shell_tool = false
+plugins = false
+remote_plugin = false
+hooks = false
+skill_mcp_dependency_install = false
+auth_elicitation = false
+tool_suggest = false
+
+# Version-pinned Codex 0.172.0 configuration schema; disabling mode alone
+# does not remove the tool from the request. This removes the registration.
+[tools.experimental_request_user_input]
+enabled = false

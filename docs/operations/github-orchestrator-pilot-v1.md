@@ -228,3 +228,75 @@ endpoint, refresh POST, duplicate monitoring or deploy. Projection failure
 does not change correctness of dispatch. No real authenticated runtime
 snapshot or MGMT integration proven; #536 consumes fixture and validates
 private read-only integration independently. Do not show stale values as live.
+
+## Fifth focal investigation: tool registration and client egress
+
+Audit decision [7943239558](https://github.com/escossio/attention-router/issues/535#issuecomment-7943239558)
+revised the criterion from tool count to effective authority. No authenticated
+run is enabled by this investigation.
+
+The mock Responses provider on a loopback-only disposable network namespace
+returned a fixed documentary answer in a real SSE stream. In both CLI and
+app-server, the positive control produced the expected document without a tool
+call. With the prior residual tool policy, a synthetically injected single,
+repeated or malformed request caused the Codex runtime to return an automatic
+error to the mock provider and continue without a tool event on the stable
+client stream. The mock then returned the fixed document and the runtime
+reported turn completion. The test harness did not propagate a success,
+answer any tool request, or notify the owner.
+
+With the Default-mode user-input feature deliberately enabled in the synthetic
+lab, app-server emitted a server-initiated user-input request for valid calls
+including separate credential and authorization questions. The client sent
+no answer and terminated the actual app-server process by pidfd before the
+mock stream completed; one request, no tool output, no success and no observed
+child process remained. The malformed case still generated an automatic parsing
+error and continued, without an observable server request. This is a
+counterexample to relying on the stable item stream to enforce single-turn
+rejection. An internal-use-only raw-event field in the installed experimental
+schema was not used.
+
+**Registration suppression:** the upstream official release tag
+[`rust-v0.172.0`](https://github.com/openai/codex/tree/3d86e43b075adeba2193ec5c22ac92f55afd82e6)
+defines `tools.experimental_request_user_input.enabled` in config.schema.json
+and uses it for tool registration. Setting it to false, together with the
+other disabled features, produced an empty tools array in real requests from
+both CLI and app-server against the local fixture. The exact versioned
+synthetic-only fragment is
+`ops/github-orchestrator/fixtures/documentary-tool-policy.toml`. The fragment
+does not grant filesystem, network, model-provider or credential access, and
+is not a complete deployment configuration. The positive app-server test
+with this fragment completed with the fixed document and one mock request.
+Adversarial mock responses that deliberately supplied an unadvertised tool
+call still received an automatic unsupported-call result and could finish
+with a valid-looking document; no tool was registered or invoked, but the
+strict criterion of rejecting the entire unexpected turn before any automatic
+reply is not proven. Do not infer authenticated-provider behavior from the
+fixture; do not promote the runner. The CLI synthetic positive emitted the
+expected completed event but required process cleanup in this bounded probe;
+the strict existing parser has not been relaxed to accept warning events.
+
+**Client network:** in the same previously approved disposable native
+network-namespace mechanism, an inet output policy with default drop was
+applied only inside that namespace. Before policy, the same non-root client
+identity could connect to the allowed mock and three synthetic lateral,
+host and metadata endpoints. After policy, only the exact mock TCP endpoint
+was reachable; all three negative controls failed, and the actual app-server
+still completed one documentary request with no advertised tools. There was
+only loopback, no external route, no global firewall modification and no
+real provider or credential. This proves an isolated synthetic client
+egress mechanism, not real destination allowlisting, DNS/redirect or refresh
+behavior. Official device-code instructions identify auth.openai.com and
+the pinned model-provider source identifies chatgpt.com for inference; neither
+is evidence that these two names alone cover the authenticated lifecycle.
+No approved exclusively scoped real egress attachment was identified; no
+operational bridge, host network or new address allocation was used. An
+explicitly approved egress placement and actual credential-free connectivity
+validation are required before the owner login step. No broad domain
+allowlist, TLS interception, API key, token copying or paid fallback.
+
+This increment records the fixture and evidence without changing
+`ContainerRunner.preflight`, dispatch, journal, MGMT or any operational
+authority. The auditor must disposition the out-of-schema provider
+counterexample and the real network boundary before login. No #538 dispatch,
+merge, deploy or permanent service is authorized here.
