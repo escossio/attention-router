@@ -110,7 +110,7 @@ def test_staged_client_session(Session, lab, context_reader, withdrawal):  # noq
         assert events[:2] == ["headers", "session_expired"]
     elif withdrawal != "consent_during":
         def compute(evidence, question):
-            # Both operations use the writer paths and can commit after capture closes.
+            # Withdrawals can commit after capture closes; expiry uses a controlled clock.
             if withdrawal == "consent_before":
                 assert consent.revoke(ids["confirm"])
             elif withdrawal == "postgres_before":

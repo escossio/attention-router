@@ -397,4 +397,3 @@ def test_noncooperative_compute_finishes_before_budget_refusal_and_next_request(
     assert receipt.body_sha256 == sha256(b"new").hexdigest()
     assert authority.events == ["capture", "capture", "final"]
     assert not authority.inside
-
