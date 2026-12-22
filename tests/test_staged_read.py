@@ -344,3 +344,57 @@ def test_asgi_fails_closed(monkeypatch, failure, caplog):
 
     asyncio.run(exercise())
     assert "private" not in caplog.text
+
+@pytest.mark.parametrize(("override", "reason"), [
+    ({"question_digest": "wrong"}, "STAGED_CAPTURE_SCOPE_MISMATCH"),
+    ({"consent_revision": ""}, "STAGED_CAPTURE_AUTHORITY_MISSING"),
+    ({"epoch_token": None}, "STAGED_CAPTURE_AUTHORITY_MISSING"),
+])
+def test_invalid_capture_stamp_never_enters_compute_or_delivery(override, reason):
+    from dataclasses import replace
+
+    class InvalidStampAuthority(Authority):
+        @contextmanager
+        def capture(self, **kwargs):
+            with super().capture(**kwargs) as snapshot:
+                yield replace(snapshot, **override)
+
+    authority = InvalidStampAuthority()
+    with pytest.raises(StagedReadRejected, match=reason):
+        run(authority, lambda *_: pytest.fail("computed"), lambda _: pytest.fail("disclosed"))
+    assert authority.events == ["capture"]
+    assert not authority.inside
+
+
+def test_noncooperative_compute_finishes_before_budget_refusal_and_next_request(monkeypatch):
+    """A deterministic counterexample to preemption, not a wall-clock SLA."""
+    from attention_router.application import staged_read
+
+    authority = Authority()
+    clock = [100.0]
+    monkeypatch.setattr(staged_read, "monotonic", lambda: clock[0])
+    events, delivered = [], []
+
+    def noncooperative(*_):
+        assert not authority.inside
+        events.append("started")
+        clock[0] += 2.0
+        # No checkpoint in this callback; it still executes after the deadline.
+        events.append("finished_after_deadline")
+        return b"late"
+
+    pipeline = StagedRead(authority, noncooperative, compute_budget_seconds=1.0)
+    with pytest.raises(StagedReadRejected, match="STAGED_COMPUTE_EXPIRED"):
+        pipeline.query_and_deliver(
+            bearer="authenticated", scope_ref="scope-1", question="Quando?", deliver=delivered.append,
+        )
+    assert events == ["started", "finished_after_deadline"]
+    assert authority.events == ["capture"] and delivered == [] and not authority.inside
+
+    # The next operation has a fresh capture and budget, not late bytes.
+    receipt = run(authority, lambda *_: b"new", delivered.append)
+    assert delivered == [b"new"]
+    assert receipt.body_sha256 == sha256(b"new").hexdigest()
+    assert authority.events == ["capture", "capture", "final"]
+    assert not authority.inside
+
