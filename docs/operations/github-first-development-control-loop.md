@@ -19,6 +19,138 @@ Uma investigação de falha deve seguir esta ordem:
 
 Nunca usar o runtime como substituto da memória técnica do projeto.
 
+## Protocolo de coordenação entre auditoria e execução
+
+A partir da decisão do proprietário de 2026-12-21, **o GitHub é também o
+único canal oficial de instruções, retornos, decisões e continuidade entre
+auditoria e execução**. Conversas, arquivos privados e checkpoints locais
+podem apoiar o trabalho, mas não são filas concorrentes nem substituem o
+registro oficial. Em caso de divergência, retomar pela issue e pelo contrato
+versionado; não reconstruir contexto a partir da memória do chat.
+
+### Papéis e fluxo
+
+- O proprietário mantém autoridade sobre escopo, decisões arquiteturais e
+  autorizações de efeitos. A auditoria define o plano dentro do escopo
+  autorizado, abre a issue, avalia as evidências e registra a decisão.
+- O executor, ao iniciar ou retomar uma sessão, consulta a `main`, este
+  contrato, as issues abertas e os últimos comentários. Só assume uma
+  atividade com escopo e autorização explícitos; registra a assunção antes
+  de trabalhar. Não interpreta uma issue aberta, atribuição ou rótulo como
+  autorização irrestrita.
+- A autorização é planejada pela auditoria, dentro da delegação expressa
+  do proprietário, e registrada na issue com operações, alvo, condições,
+  limites e critérios de interrupção. A execução não solicita novamente
+  autorização ao proprietário para cada etapa já autorizada, nem após
+  cumprir uma pré-condição prevista no plano: executa, verifica e registra
+  o retorno. Por exemplo, a remoção de originais de um conjunto previamente
+  delimitado pode ser autorizada de forma condicional à confirmação da
+  transferência íntegra, recuperabilidade e ausência de uso ativo.
+- Se surgir divergência material, pré-condição não satisfeita ou operação
+  fora do escopo, o executor registra o fato na issue para análise da
+  auditoria, preserva o alvo afetado e continua as demais etapas autorizadas.
+  Cabe à auditoria resolver a lacuna dentro da delegação e encaminhar ao
+  proprietário somente decisões que excedam essa autoridade. Não transformar
+  a execução em um canal paralelo de solicitações. Esta regra não dispensa
+  aprovações obrigatórias de ferramentas, regras de proteção, autorizações
+  operacionais próprias ou controles institucionais; não contornar bloqueios.
+- A issue é a unidade de trabalho e continuidade. Deve identificar rodada,
+  objetivo, baseline por SHA exato, referências de contrato, limites,
+  critérios de aceitação, entregáveis, dependências e próxima ação. Não
+  duplicar uma atividade em andamento.
+- Quando houver código ou documentação a alterar, usar branch e PR
+  vinculados à issue, com delta verificável, testes aplicáveis e checks
+  vinculados aos SHAs efetivamente testados. Nenhuma mudança de produto
+  diretamente em máquinas operacionais. A auditoria não implementa nem
+  executa ensaios que deve avaliar.
+- O executor entrega o retorno na própria issue: resultado por critério,
+  referências ao PR/commit/checks, evidências e seus hashes quando
+  aplicáveis, falhas, limitações e pendências. A entrega não é aprovação.
+  Não fechar a issue ao terminar a execução.
+- **Todo retorno exige uma resposta registrada pela auditoria**, com
+  decisão fundamentada e próxima ação concreta. Se houver bloqueio, indicar
+  o que verificar, corrigir ou apresentar para desbloquear, responsável e
+  condição de retomada. Se precisar de deliberação do proprietário,
+  identificar a decisão necessária, sem suspender frentes autorizadas
+  independentes. Nunca ordenar uma paralisação sem caminho de continuidade.
+- A auditoria encerra a issue somente após registrar a disposição final
+  (aceite, aceite parcial, rejeição, inconclusão ou cancelamento autorizado)
+  e o destino explícito de cada pendência. Se houver próximo trabalho
+  autorizado, abrir ou vincular a próxima issue; se não houver, registrar a
+  decisão pendente do proprietário. Encerramento da investigação não
+  implica aprovação arquitetural nem autorização de implantação.
+
+### Preflight obrigatório de entrada (inclusive em sessão sem histórico)
+
+A primeira ação da execução, antes de acessar hosts, executar comandos de
+trabalho, editar código ou despachar jobs, é descobrir e ler no repositório
+oficial a `main` atual, `AGENTS.md`, este protocolo, a issue autorizada e
+todos os comentários pertinentes, incluindo a última devolutiva da
+auditoria. Consultas GitHub de descoberta são permitidas sem assunção.
+Quando houver revisão candidata aplicável indicada na issue, conferir
+também o PR e o SHA, distinguindo contrato integrado de proposta.
+
+Registrar na issue, como comentário de assunção ou retomada:
+
+- papel EXECUÇÃO, estado EM EXECUÇÃO, número da issue;
+- SHA integral da main consultada e, se aplicável, SHA do contrato/PR;
+- leitura de AGENTS.md, deste protocolo e referência ao último registro
+  válido da auditoria;
+- objetivo, operações autorizadas (incluindo pré-condições para efeitos),
+  ações fora do escopo e próxima ação concreta;
+- pendências, concorrência e critérios de interrupção, se aplicáveis.
+
+Uma retomada só depende das referências versionadas e do histórico GitHub,
+não de mensagens privadas, memória de sessão ou instrução transportada por
+outro chat. Se não existir issue autorizada aplicável, houver ambiguidade
+de escopo ou não for possível ler as fontes, registrar o bloqueio no
+GitHub quando disponível e não iniciar efeitos. A execução não pede nova
+autorização para uma etapa já autorizada. A auditoria verifica o recibo de
+entrada e responde a toda devolutiva com continuidade.
+
+Este é um controle procedimental, não uma barreira técnica universal.
+Um mecanismo automatizado de autorização de trabalho deverá ser
+especificado e homologado separadamente, sem enfraquecer os gates
+existentes, antes de ser usado como imposição técnica.
+
+### Registro de estado e retomada
+
+Estados procedimentais: PLANEJADO, AUTORIZADO, EM EXECUÇÃO, AGUARDANDO
+AUDITORIA, CORREÇÃO NECESSÁRIA, AGUARDANDO PROPRIETÁRIO, ENCERRADO.
+O corpo da issue estabelece o registro inicial; cada transição ou novo
+retorno é um comentário adicional contendo papel declarado, estado,
+referência ao registro anterior, baseline/head quando pertinente,
+referências às evidências, decisão e próxima ação/responsável.
+Não editar ou apagar retornos históricos para simular uma transição.
+Correções são novos registros. Rótulos e atribuições, se usados, são
+projeções auxiliares; o histórico e o escopo autorizado prevalecem.
+
+Antes de assumir atividade ou registrar transição, reler a issue, os
+comentários e o estado do PR. Se houver retorno novo, assunção concorrente,
+autorização divergente, informação insuficiente ou GitHub indisponível,
+não iniciar novos efeitos; registrar a divergência e a ação de
+reconciliação assim que o canal esteja disponível. Retomar pelo último
+registro válido e não por instrução copiada entre chats. A separação
+dos papéis é procedimental: a mesma conta pode operar ambos, e o fluxo
+não oferece bloqueio atômico, execução exatamente uma vez, identidade
+independente comprovada ou monitoramento autônomo. Qualquer automação
+futura exige autorização e validação próprias.
+
+### Limites de evidência e autoridade
+
+Preservar a distinção entre descoberta, evidência experimental, aprovação
+focal em laboratório, integração versionada e promoção operacional.
+Registrar somente informações saneadas no GitHub público; evidências
+privadas permanecem sob guarda aprovada, com referência opaca e digest
+quando apropriado. Ausência de evidência acessível deve ser declarada,
+não preenchida por inferência. Não publicar credenciais, conversas reais,
+inventários privados ou anexos experimentais sem autorização específica.
+
+Este protocolo coordena trabalho e não substitui, flexibiliza ou concede
+as autorizações, revisões, checks, controles de segurança e promoção da
+issue #428. Escopo novo, alterações de produto, execução em ambiente
+operacional e implantação continuam sujeitos às autorizações próprias.
+
 ## Antes de usar ferramentas
 
 Uma informação nova do operador não dispara automaticamente uma investigação.
