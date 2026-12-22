@@ -78,3 +78,55 @@ grupo/outros; exceção somente para diretório sticky do root, cujos
 filhos selecionados também são verificados. O arquivo deve ser regular,
 sem hardlink, dono/grupo esperados. A origem não pode situar-se na raiz
 estática. Permissões e identidade não dão ao leitor poderes de ação.
+
+## Evidência combinada (continuidade da auditoria de #536)
+
+Checkout descartável local, sem merge remoto: código #539
+c8e470bf3e04df2dad02d7afe91eed676519f8e6, delta #527 desde
+8405d43f2eb3d1590f33e0a17723a983e40a40c7 até
+6e88e96fcdb086c51b9edd7ed6543decf555f87b (primeiro ensaio no head
+c300b46cb5f15cd6a1593b37478bee33032e0504, atualizado após mudança).
+Aplicação three-way sem conflitos; árvore combinada local
+da38b8d641361a33866b35a9a03c520e9ee9b053. Não é commit homologado.
+Testes focais nessa árvore: 8 ORCHESTRATOR, 15 COMPUTE/wrapper,
+3 COMPUTE UI Node, 24 TCPBrain, total 50. Nenhuma suite pesada.
+Para reproduzir, aplicar o delta de #527 por git apply --3way --index
+em worktree descartável do SHA de código #539; executar:
+- python3 -B -m unittest discover -s tests -p test_orchestrator_mgmt.py
+- python3 -B -m unittest discover -s tests -p 'test_andy_ops_panel_compute*.py'
+- node --test tests/test_andy_ops_panel_compute_ui.cjs
+- python3 -B -m unittest discover -s tests -p 'test_tcpbrain_mgmt*.py'
+
+Staging local: OpsHandler real, sampler não iniciado, fixture sintética
+com horário atualizado, demais projeções sintéticas e configuração
+observability vazia. Apache descartável loopback com AuthType Basic,
+Require valid-user e ProxyPass same-origin, equivalentes à configuração
+MGMT existente; arquivo de senha exclusivamente sintético, sem copiar
+credenciais nem tocar proxy existente. Sem auth, raiz e GET do snapshot
+(inclusive query path hostil) 401; senha incorreta 401, auth correto GET
+200 fresh issue 900001; POST 501. Chromium por staging autenticado:
+5 cards do COMPUTE, CI04 desconhecido, 12 abas, navegação das 11
+anteriores, estado sintético ORCHESTRATOR, link fixo, sem overflow
+1440 e 390 px. Um primeiro ensaio da revisão atualizada aguardou
+tempo fixo insuficiente; repetição espera DOM pronto e passou, sem
+alterar app. Capturas marcadas DADOS SINTÉTICOS; o status global pode
+atualizar para AO VIVO ao renderizar os dados de staging, não é runtime
+real. SHA256 combined-desktop.png
+c714397f8b7bb88303a5b22c631fcd3a512a6c995e4fff2bbdb3a8d953a301e8;
+combined-mobile.png 4333f6fac6bfceae4c5c89e0ef07e7a95b5437d56029b2b28b3fccb39ede0ec0.
+Fixture do head #537 byte a byte idêntica SHA256
+87562d6fea265457c44607c990a63af47a278b1e9d77389c385e0667faafb36e.
+Capturas anteriores: SHA256 desktop
+522e183275e074201ab6e132597b73a2515211f153a9059604f685929bc54321;
+mobile f75401446e5fd3466e9692b7d3aaf7d649473643c9ff019e7b7e597b33a62e49.
+
+Prova Unix adicional em diretórios sintéticos: root produtor, grupo do
+leitor não-root real, leitura fresh com 0750/0640, access_denied quando
+arquivo 0600 ou diretório 0700; journal sintético 0700/0600 negado nos
+três casos. Não prova separação no serviço MGMT root existente.
+
+Ordem sugerida à auditoria: integrar #527 primeiro (COMPUTE/wrapper e
+testes próprios), depois atualizar/revalidar #539 na main resultante;
+a composição testada é compatível, não autoriza integração nem publicação.
+Se qualquer head mudar, revalidar o delta. A autenticação de staging não
+é prova de TLS, proxy/ACL de produção, identidade live ou #538.
