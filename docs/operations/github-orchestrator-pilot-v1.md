@@ -300,3 +300,52 @@ This increment records the fixture and evidence without changing
 authority. The auditor must disposition the out-of-schema provider
 counterexample and the real network boundary before login. No #538 dispatch,
 merge, deploy or permanent service is authorized here.
+
+### Sixth focal investigation: temporary native egress and owner handoff
+
+Audit decision [7944072125](https://github.com/escossio/attention-router/issues/535#issuecomment-7944072125)
+accepts the automatic internal unsupported-call error with `tools=[]` in the
+pinned client. It does not accept a registered or executed tool, propagated
+request for authority or credentials, or automatic approval. An out-of-schema
+provider response can trigger an internal retry and apparent successful
+completion; not all anomalies are observable. The result remains untrusted
+and requires the existing strict parser, context validation and manual audit.
+No private SSE interception or parser relaxation is introduced.
+
+The same decision explicitly authorizes a disposable native Pasta network
+attachment. Evidence [7944563280](https://github.com/escossio/attention-router/issues/535#issuecomment-7944563280)
+supersedes the earlier statement that no isolated egress placement was found.
+On AGT, the installed Pasta could not attach to a root-owned network namespace
+after dropping privileges. Creating a user/network namespace owned by the
+unprivileged helper instead, and passing that namespace to Pasta, succeeded.
+The non-root client must have a **different host UID from the user-namespace
+owner**: the same UID could read nftables despite zero effective capabilities.
+The separate UID client (53535 in the laboratory) had zero capabilities, no
+supplementary groups, NoNewPrivs=1, and could not list the nft rules.
+
+The disposable namespace had inet default-drop input/output before attachment,
+no host gateway mapping, no port forwarding, no IPv6 default route, no DNS
+traffic from the client, and only TCP/443 to exact public IPv4 addresses
+resolved by the trusted host for auth.openai.com and chatgpt.com. Resolution
+files were read-only inside a separate mount namespace. Synthetic lateral,
+synthetic gateway, wrong-port and documentation IPv6 attempts failed. The
+fixed official HTTPS paths returned 302 and 404 respectively with TLS
+verification success and no followed redirects. These are transport positives,
+not service authorization or proof of refresh coverage; CDN-shared IPs are
+not absolute domain confinement. No real lateral services were probed. The
+first successful probe cleaned up all tracked processes and Pasta exited
+normally; no host firewall, VLAN, physical route or permanent service was
+changed. AGT private evidence manifest SHA-256:
+`f488ddd6b774386a1cdcac51415fdf6a925abc0da02a7bedc8c5a0ad8a44fd3f`.
+
+After those controls passed, the same tests were repeated before starting
+the pinned official device-auth CLI in a fresh non-root home, without root
+credentials, GitHub/SSH credentials, API keys or model turns. The private
+verification prompt is owner-only, with a bounded 600-second login window;
+no code or token is recorded here. Expiry requires a new isolated login
+attempt. An authenticated smoke, verified cancellation by runner identity,
+credential-context separation and strict documentary validation remain
+pending; this is not authenticated homologation. Never extend egress
+silently to resolve an authentication failure. The owner handoff does not
+enable ContainerRunner, real issue dispatch, #538, paid fallback,
+automatic audit, merge, deploy or permanent operation.
