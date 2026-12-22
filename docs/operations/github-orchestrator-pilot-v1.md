@@ -573,3 +573,56 @@ sem contexto ativo exige reconciliação manual. Não executar #538 neste PR de 
    para guarda e lease externo 6s; erro de rede/check/identidade cancela.
    Acompanhamento e aprovação continuam manuais. A mera configuração, mudança de
    status, aprovação focal ou procedimento documentado não constituem liberação.
+
+### #541 — sucessor pós-main (candidato inativo, não autorização)
+
+O procedimento v2 acima é histórico, preservado para interpretar #538 e
+o head efdcb34133627b7810e4ee418297edf64e69165d. Não rearmar #538, não
+reutilizar autorização, marker, checkout ou evidências. O novo caminho
+recusa #538 inclusive com outra decisão. O default permanece sem pilotos.
+
+O caminho nativo v3 aceita uma única issue futura, explicitamente indicada
+(em configuração privada e comentário imutável do proprietário), de leitura
+documental e dependências **vazias**; trabalhos com dependências não vazias,
+escopos não documentais ou PR sem ancestralidade comprovável são bloqueados,
+não inferidos. O PR deve estar integrado por merge que preserve ancestralidade
+do head revisado; o merge commit deve ser exatamente a main, com árvore
+pinada. Squash/rebase e main que avançou exigem nova avaliação, não fallback.
+O candidato histórico é preservado; somente um PR será escolhido pela auditoria.
+
+A configuração é pinada em `issue`, `pr`, `implementation_sha` (head
+revisado), `integrated_sha` (main/checkout limpo), `integrated_tree`,
+`issue_sha256`, `audit_id`, `audit_sha256` (último comentário de auditoria
+imutável anterior à autorização), `document_sha256` (mapa dos três DOCS),
+`repo`, `comment_id`, `body_sha256`, `synthetic_id` novo e `max_seconds`.
+A futura autorização específica v3 conserva campos v1; acrescenta
+`implementation_sha`, `one_shot=true`, `pr`, `required_checks` (lista
+ordenada NATIVE_CHECKS), `integrated_tree`, `issue_sha256`, `audit_id`,
+`audit_sha256`, `document_sha256`, `delegation="owner_documentary_only"`.
+O campo `sha` é o SHA integrado. Não se cria autorização v3 neste PR.
+Digests são SHA256 UTF-8 do conteúdo exato da API; nenhum NLP concede autoridade.
+
+Antes de consumir, materializar os três documentos de main, comparar hashes,
+reler issue/comentários/item/main/PR/checks e confirmar decisão e janela.
+Checks requeridos devem corresponder aos Apps fixados, no head e na main
+integrada. O recibo de entrada é determinístico e persistido exato para
+reconciliação; o retorno inclui resultado por critério, hashes, referencial
+de CI, cleanup e revisão humana obrigatória. O parser e rc não são juízo
+semântico. Nenhum prompt/log privado é publicado.
+
+O slot de observação usa lock exclusivo no diretório global privado. O
+marker de decisão continua O_EXCL e irrecuperável; um marker global
+`active-slot.pending` impede outras decisões entre consumo e retorno
+confirmado com cleanup. Se houver crash, retorno não confirmado ou cleanup
+incerto, não apagar o marker, não reexecutar, não iniciar outra observação:
+auditoria deve reconciliar evidências e identidade antes de qualquer decisão
+de retomada. O lock é local, não um contrato distribuído ou garantia de
+atomicidade com GitHub. Nenhuma mudança na projeção v1.
+
+Janela e reservas anteriores: 900s observação, 90–120s consumo, 24s claim,
+50s candidato, 16s retorno, guarda 4s e lease 6s. Leituras independentes são
+paralelas, sem cache de autoridade; documentos já verificados são reutilizados
+no worker. Não ampliar timeout se latência real exceder orçamento. O teste
+offline mede apenas execução sintética; latência oficial pós-main e prova
+de contenção no host homologado são gates pendentes, antes de qualquer
+liberação. Nenhum segundo piloto, serviço, merge ou deploy é autorizado.
