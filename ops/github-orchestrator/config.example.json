@@ -6,9 +6,6 @@
   "poll_seconds": 60,
   "pilots": {},
   "worker": {
-    "isolation_reviewed": false,
-    "image": "",
-    "egress_network": "",
-    "codex_home": ""
+    "credential_boundary": "blocked_pending_review"
   }
 }

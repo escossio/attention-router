@@ -16,7 +16,8 @@ def approval(n):
     body = json.dumps({"version": 1, "decision": "authorized", "operation": "documentary_read",
                        "issue": n, "repo": "escossio/attention-router", "sha": SHA,
                        "dependencies": [], "documents": list(m.DOCS),
-                       "expires_at": "2099-01-01T00:00:00+00:00", "max_seconds": 30})
+                       "expires_at": "2099-01-01T00:00:00+00:00", "max_seconds": 30,
+                       "objective": m.OBJECTIVE, "synthetic_id": "ANDY-PILOTO-TEST-"+str(n)})
     return {"id": n, "user": {"login": OWNER}, "created_at": "same", "updated_at": "same", "body": body}
 
 
@@ -57,7 +58,8 @@ class Runner:
     def preflight(self):
         if self.failure == "login":
             raise m.Blocked("login")
-    def run(self, name, sha, timeout, guard):
+    def run(self, name, context, timeout, guard):
+        self.context = context
         self.calls += 1
         guard()
         if self.failure == "crash":
@@ -75,7 +77,7 @@ class TestController(unittest.TestCase):
         self.runner = Runner()
         self.c = {"repo": "escossio/attention-router", "authority": OWNER,
                   "pilots": {str(n): {"repo":"escossio/attention-router", "comment_id": n,
-                  "body_sha256":m.digest(approval(n)["body"]), "max_seconds":30}
+                  "body_sha256":m.digest(approval(n)["body"]), "max_seconds":30, "synthetic_id": "ANDY-PILOTO-TEST-"+str(n)}
                   for n in self.gh.rows}}
         self.restart()
     def restart(self):
@@ -205,6 +207,152 @@ class TestPagination(unittest.TestCase):
     def test_partial(self):
         with self.assertRaises(m.Blocked):
             list(m.pages(lambda _: {"nodes":[1], "pageInfo":{"hasNextPage":True, "endCursor":"x"}}))
+
+
+class TestCorrections(unittest.TestCase):
+    def test_rest_multiple_pages(self):
+        from unittest.mock import patch
+        issue = {"number": 535, "id": 10, "comments": 5, "updated_at": "same", "state": "open"}
+        payloads = [issue, [{"id": 1}, {"id": 2}], [{"id": 3}, {"id": 4}], [{"id": 5}], issue]
+        with patch.object(m, "cmd", side_effect=[json.dumps(x) for x in payloads]) as mocked:
+            g = m.GitHub({"repo": "escossio/attention-router", "project": 1})
+            actual, comments = g.issue(535, page_size=2)
+            self.assertEqual(actual, issue)
+            self.assertEqual([c["id"] for c in comments], [1, 2, 3, 4, 5])
+            self.assertNotIn("--slurp", str(mocked.call_args_list))
+
+    def test_rest_incomplete_and_drift(self):
+        from unittest.mock import patch
+        issue = {"number": 535, "id": 10, "comments": 2, "updated_at": "same"}
+        for payloads in [
+            [issue, [{"id": 1}]],
+            [issue, [{"id": 1}, {"id": 2}], [], {**issue, "updated_at": "changed"}],
+            [issue, [{"id": 1}, {"id": 1}], []],
+            [issue, [{"id": 1}, {"id": 2}], [{"id": 3}]],
+        ]:
+            with patch.object(m, "cmd", side_effect=[json.dumps(x) for x in payloads]):
+                g = m.GitHub({"repo": "escossio/attention-router", "project": 1})
+                with self.assertRaises(m.Blocked):
+                    g.issue(535, page_size=2)
+
+    def test_context_and_events(self):
+        ctx = m.task_context(536, SHA, {"comment_id": 12, "synthetic_id": "ANDY-PILOTO-TEST-536"})
+        docs = {d: "synthetic test document" for d in m.DOCS}
+        prompt = m.documentary_prompt(ctx, docs)
+        self.assertIn("ANDY-PILOTO-TEST-536", prompt)
+        self.assertIn(SHA, prompt)
+        body = {**ctx, "entry_preflight":"read main", "claim_record":"record authorization",
+                "audit_return":"return evidence", "state_vs_authority":"status is not authority"}
+        def stream(answer, item_type="agent_message"):
+            return ("\n".join(json.dumps(e) for e in [
+                {"type":"thread.started"},
+                {"type":"turn.started"},
+                {"type":"item.completed","item":{"type":item_type,"text":json.dumps(answer)}},
+                {"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":3,"secret":"omit"}}])).encode()
+        self.assertEqual(m.parse_events(stream(body),ctx,0), {"outcome":"ok","exit":0,"usage":{"input_tokens":11,"output_tokens":3}})
+        self.assertEqual(m.parse_events(stream({**body,"issue":537}),ctx,0)["outcome"],"invalid_output")
+        self.assertEqual(m.parse_events(stream(body,"command_execution"),ctx,0)["outcome"],"invalid_output")
+        self.assertEqual(m.parse_events(b'{"type":"turn.failed"}',ctx,1)["outcome"],"failed")
+
+    def test_no_auth_mount_or_login(self):
+        runner = m.ContainerRunner(None, {"isolation_reviewed":True,"codex_home":"/fake"}, None)
+        with self.assertRaises(m.Blocked):
+            runner.preflight()
+
+
+class TestLiveAndProjection(unittest.TestCase):
+    setUp = TestController.setUp
+    tearDown = TestController.tearDown
+    restart = TestController.restart
+    def test_transition_inside_window(self):
+        self.c["pilots"].pop("537")
+        self.gh.rows[536] = ("id536", "Planejado")
+        clock = [0]
+        def advance(seconds):
+            self.assertEqual(self.runner.calls, 0)
+            clock[0] += seconds
+            self.gh.rows[536] = ("id536", m.QUEUE)
+        result = m.run_window(self.ctl, 30, 5, monotonic=lambda:clock[0], sleep=advance)
+        self.assertEqual(result, "ok")
+        self.assertEqual(self.runner.calls, 1)
+        self.assertEqual(self.runner.context["issue"],536)
+        self.assertEqual(self.gh.rows[536][1],m.AUDIT)
+        self.gh.rows[536] = ("id536",m.QUEUE)
+        result = m.run_window(self.ctl, 10, 5, monotonic=lambda:clock[0],
+                              sleep=lambda seconds:clock.__setitem__(0,clock[0]+seconds))
+        self.assertEqual(result,"window_ended")
+        self.assertEqual(self.runner.calls,1)
+
+    def test_revocation_during_execution(self):
+        def revoke(name, context, seconds, guard):
+            guard()
+            self.gh.comments[536].append({"id":9000,"user":{"login":OWNER},"body":"revoked"})
+            guard()
+        self.runner.run = revoke
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
+        receipt = list(self.j.data.values())[0]
+        self.assertEqual(receipt["outcome"], "blocked_or_failed")
+        self.assertEqual(receipt["phase"],"result")
+        self.assertEqual(self.gh.rows[536][1],m.RUN)
+        self.assertEqual(len(self.runner.aborted),1)
+        self.restart()
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
+        self.assertEqual(len(self.runner.aborted),1)
+
+    def test_revocation_after_agent_return(self):
+        def revoke(name, context, seconds, guard):
+            guard()
+            self.gh.comments[536].append({"id":9000,"user":{"login":OWNER},"body":"revoked"})
+            return self.runner.result
+        self.runner.run = revoke
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
+        receipt = list(self.j.data.values())[0]
+        self.assertEqual(receipt["outcome"],"blocked_or_failed")
+        self.assertIn("b"*64,receipt["return_body"])
+
+    def test_projection_atomic_sanitized(self):
+        with tempfile.TemporaryDirectory() as d:
+            projection = m.Projection(d,self.j.root)
+            self.ctl.projection = projection
+            self.assertEqual(self.ctl.tick(True),"ok")
+            data = json.loads(projection.path.read_text())
+            self.assertEqual(data["schema_version"],1)
+            self.assertEqual(data["slot_limit"],1)
+            self.assertEqual(data["running_count"],0)
+            self.assertEqual(data["last_return"]["issue"],536)
+            self.assertEqual(data["last_return"]["tokens"],{"input_tokens":10})
+            self.assertEqual(data["queue"]["counts"][m.AUDIT],1)
+            serialized = json.dumps(data)
+            for prohibited in ("authorization", "comment_id", "marker", "log_sha256", "auth.json", "id536"):
+                self.assertNotIn(prohibited,serialized)
+            self.assertEqual(projection.path.stat().st_mode & 0o777,0o640)
+            self.assertEqual(len(list(Path(d).iterdir())),1)
+
+    def test_fixture_contract(self):
+        path = Path(__file__).parents[1] / "ops/github-orchestrator/fixtures/state-v1.json"
+        fixture = json.loads(path.read_text())
+        with tempfile.TemporaryDirectory() as d:
+            self.ctl.projection = m.Projection(d,self.j.root)
+            self.ctl.tick()
+            observed = json.loads(self.ctl.projection.path.read_text()) if self.ctl.projection.path.exists() else None
+            if observed is None:
+                self.ctl.publish("idle")
+                observed = json.loads(self.ctl.projection.path.read_text())
+            self.assertEqual(set(observed),set(fixture))
+            self.assertEqual(set(observed["queue"]),set(fixture["queue"]))
+            self.assertEqual(set(observed["queue"]["counts"]),set(fixture["queue"]["counts"]))
+
+    def test_projection_failure_does_not_authorize_or_block(self):
+        class BadProjection:
+            def publish(self, snapshot):
+                raise OSError("synthetic write error")
+        self.ctl.projection = BadProjection()
+        self.assertEqual(self.ctl.tick(True),"ok")
+        self.assertGreater(self.ctl.projection_errors,0)
+        self.assertEqual(self.runner.calls,1)
 
 
 if __name__ == "__main__":
