@@ -130,3 +130,37 @@ testes próprios), depois atualizar/revalidar #539 na main resultante;
 a composição testada é compatível, não autoriza integração nem publicação.
 Se qualquer head mudar, revalidar o delta. A autenticação de staging não
 é prova de TLS, proxy/ACL de produção, identidade live ou #538.
+
+## Preparação de ACL/configuração futura (sem publicação)
+
+A origem fica desabilitada por padrão. Na janela autorizada, o operador
+deve identificar os UIDs efetivos e o GID do grupo exclusivo de leitura
+antes de configurar os quatro parâmetros privados:
+
+- ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR: diretório absoluto dedicado, fora
+  de raiz estática, journal, logs e material de autenticação;
+- ANDY_OPS_ORCHESTRATOR_PRODUCER_UID: UID efetivo do produtor;
+- ANDY_OPS_ORCHESTRATOR_PROJECTION_GID: GID efetivo usado na publicação;
+- ANDY_OPS_ORCHESTRATOR_READER_UID: UID efetivo do leitor.
+
+Guardar o ambiente com modo 0600, fora da raiz estática; não incluir
+valores reais em Git. Provisionar diretório 0750 sob dono produtor/grupo
+exclusivo; leitor não-root distinto, membro desse grupo, sem permissão
+de escrita. A publicação atômica deve ocorrer com grupo efetivo
+configurado desde a criação do temporário, modo 0640, e preservar UID/GID
+em cada rename: mudar o grupo apenas do arquivo anterior não basta.
+Não adicionar bit setgid implicitamente (o leitor exige modos exatos).
+Validar ancestrais, UID/GID, modos e ausência de ACL que conceda acesso
+indevido. Journal/credenciais em guarda distinta, sem conceder leitura
+por esse grupo. Não alterar contas, grupos ou serviço MGMT nesta etapa.
+
+Ensaio de preparação em scratch isolado: configuração privada 0600
+com identidades sintéticas, escritor sintético root com EGID do grupo
+de leitura e leitor não-root existente distinto, sem alterar contas.
+Duas publicações sucessivas (temporário, chmod 0640, fsync, rename,
+fsync do diretório), inode mudou, ambas fresh; leitor não pôde abrir
+snapshot para append, criar substituto no diretório, ler journal
+sintético ou ler arquivo de ambiente privado. Não foi invocado
+o produtor #535, não houve credenciais reais nem mudança no proxy ou
+MGMT. A configuração e ACL reais, segregação do MGMT root e integração
+com produtor vivo continuam pendentes de gate e janela próprios.

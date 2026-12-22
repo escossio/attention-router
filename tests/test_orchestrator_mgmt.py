@@ -73,15 +73,20 @@ class OrchestratorTests(unittest.TestCase):
             p = Path(directory) / "state-v1.json"
             with patch.dict(os.environ, source_env(directory)):
                 self.assertEqual(self.read_snapshot(PANEL, NOW)["status"], "unavailable")
-                p.write_text(json.dumps(self.data)); p.chmod(0o640)
+                p.write_text(json.dumps(self.data))
+                p.chmod(0o640)
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"fresh")
                 p.chmod(0o644)
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"invalid")
-                p.unlink(); p.symlink_to("/etc/passwd")
+                p.unlink()
+                p.symlink_to("/etc/passwd")
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"invalid")
-                p.unlink(); os.mkfifo(p)
+                p.unlink()
+                os.mkfifo(p)
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"invalid")
-                p.unlink(); p.write_bytes(b"x"*140000); p.chmod(0o640)
+                p.unlink()
+                p.write_bytes(b"x"*140000)
+                p.chmod(0o640)
                 self.assertEqual(self.read_snapshot(PANEL,NOW)["status"],"invalid")
                 self.assertEqual(self.read_snapshot(Path(directory),NOW)["status"],"invalid")
         with patch.dict(os.environ, {"ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR":""}):
@@ -150,4 +155,6 @@ class OrchestratorTests(unittest.TestCase):
                         self.assertIn(('data-tab="'+tab+'"').encode(), raw)
                         self.assertIn(('id="'+tab+'-view"').encode(),raw)
             finally:
-                http.shutdown(); http.server_close(); thread.join(timeout=2)
+                http.shutdown()
+                http.server_close()
+                thread.join(timeout=2)
