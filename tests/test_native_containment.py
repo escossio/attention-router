@@ -1,6 +1,7 @@
 """Opt-in root/systemd synthetic tests; never invoke a provider."""
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/github-orchestrator"))
 import native_containment as n  # noqa: E402
+from native_harness import PIVOT_COMMAND  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get("ANDY535_SYSTEMD_TESTS") == "1", "explicit systemd fixture host only")
@@ -115,6 +117,23 @@ class Containment(unittest.TestCase):
         self.assertTrue(n.clean(self.root))
         with self.assertRaises(n.ContainmentError):
             n.start(self.root, 12, {"mode": "synthetic"})
+
+    def test_sterile_path_pivot_no_auth(self):
+        jail = self.root / "jail"
+        jail.mkdir()
+        setup = """mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$1"
+mkdir "$1/usr" "$1/.oldroot"
+mount --bind /usr "$1/usr"
+for p in bin sbin lib lib64; do
+    if [ -L "/$p" ]; then ln -s "$(readlink "/$p")" "$1/$p"; fi
+done
+exec /bin/sh -ec "$2" pivot535 "$1" /usr/bin/python3 -c 'import os; assert not os.path.exists("/root"); print("sterile_pivot_PASS")'
+"""
+        result = subprocess.run(["/usr/bin/unshare", "--mount", "--propagation", "private",
+                                 "/bin/sh", "-ec", setup, "setup", str(jail), PIVOT_COMMAND],
+                                env={"PATH": "/usr/bin:/bin", "LANG": "C"}, timeout=5,
+                                capture_output=True, text=True, check=True)
+        self.assertIn("sterile_pivot_PASS", result.stdout)
 
     def test_unknown_unbound_refuses_signal(self):
         with self.assertRaises(FileNotFoundError):

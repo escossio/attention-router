@@ -12,6 +12,9 @@ import time
 import selectors
 from pathlib import Path
 
+# The transient worker intentionally has no sbin in its sterile PATH.
+PIVOT_COMMAND = 'cd "$1"; /usr/sbin/pivot_root . .oldroot; cd /; /usr/bin/umount -l /.oldroot; shift; exec "$@"'
+
 def kids(pid):
     try:
         return [int(v) for v in Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
@@ -332,7 +335,7 @@ def run_candidate(root, dedicated, context, seconds, guard):
             raise RuntimeError('native_control_failed')
         print('state_mount', opts, flush=True)
         mkdir('/.oldroot', '700')
-        client = ns + ['unshare', '--mount', '--propagation', 'private', '/bin/sh', '-ec', 'cd "$1"; pivot_root . .oldroot; cd /; umount -l /.oldroot; shift; exec "$@"', 'pivot535', str(jail), '/usr/bin/setpriv', '--reuid=53535', '--regid=53535', '--clear-groups', '--no-new-privs', '--bounding-set=-all', '/usr/bin/env', '-i', f'HOME={d}/home', f'CODEX_HOME={d}/home/.codex', f'PATH={d}/tools:/usr/bin:/bin', 'TMPDIR=/tmp']
+        client = ns + ['unshare', '--mount', '--propagation', 'private', '/bin/sh', '-ec', PIVOT_COMMAND, 'pivot535', str(jail), '/usr/bin/setpriv', '--reuid=53535', '--regid=53535', '--clear-groups', '--no-new-privs', '--bounding-set=-all', '/usr/bin/env', '-i', f'HOME={d}/home', f'CODEX_HOME={d}/home/.codex', f'PATH={d}/tools:/usr/bin:/bin', 'TMPDIR=/tmp']
         auth = client + [str(exe)]
 
         def limits():
