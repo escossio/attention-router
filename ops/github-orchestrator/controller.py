@@ -186,21 +186,39 @@ class GitHub:
     def main(self):
         return json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main"]))["commit"]["sha"]
 
-    def native_checks(self, sha):
+    def native_checks(self, sha, pilot=None):
         if not SHA.fullmatch(sha):
             raise Blocked("native_implementation_sha")
         def get(path):
             return json.loads(cmd(["gh", "api", f"repos/{self.repo}/{path}"]))
-        pr, protection, rules, payload = read_group(
-            lambda: get("pulls/537"),
+        reads = [
+            lambda: get(f"pulls/{pilot['pr'] if pilot else 537}"),
             lambda: get("branches/main/protection/required_status_checks"),
             lambda: get("rules/branches/main"),
             lambda: get(f"commits/{sha}/check-runs?filter=latest&per_page=100"),
-        )
-        if (pr["state"] != "open" or pr["head"]["sha"] != sha
+        ]
+        integrated = pilot["integrated_sha"] if pilot else None
+        if integrated:
+            reads += [
+                lambda: get(f"git/commits/{integrated}"), self.main,
+                lambda: get(f"compare/{sha}...{integrated}"),
+                lambda: get(f"commits/{integrated}/check-runs?filter=latest&per_page=100"),
+            ]
+        pr, protection, rules, payload, *post_main = read_group(*reads)
+        if (pr["state"] != ("closed" if pilot else "open") or pr["head"]["sha"] != sha
                 or pr["head"]["repo"]["full_name"] != self.repo
                 or pr["base"]["ref"] != "main"):
             raise Blocked("native_pr_drift")
+        if pilot:
+            commit, main, comparison, integrated_runs = post_main
+            if (pr.get("merged") is not True or pr.get("user", {}).get("login") != self.owner
+                    or pr.get("base", {}).get("repo", {}).get("full_name") != self.repo
+                    or pr.get("merge_commit_sha") != integrated
+                    or main != integrated or commit.get("sha") != integrated
+                    or commit.get("tree", {}).get("sha") != pilot["integrated_tree"]
+                    or comparison.get("merge_base_commit", {}).get("sha") != sha
+                    or comparison.get("status") not in ("ahead", "identical")):
+                raise Blocked("native_integration_provenance")
         expected = {name.casefold(): app for name, app in NATIVE_CHECKS.items()}
         actual = {}
         if protection.get("strict") is not True or not protection.get("checks"):
@@ -223,15 +241,25 @@ class GitHub:
                  "distributed-postgres", "distributed-python"} <= set(actual)
                 or any(expected.get(k) != v for k, v in actual.items())):
             raise Blocked("native_protection_drift")
-        rows = payload["check_runs"]
-        if payload["total_count"] != len(rows):
-            raise Blocked("native_checks_incomplete")
-        for name, app in NATIVE_CHECKS.items():
-            matches = [x for x in rows if x["name"] == name]
-            if (len(matches) != 1 or matches[0]["app"]["id"] != app
-                    or matches[0]["head_sha"] != sha or matches[0]["status"] != "completed"
-                    or matches[0]["conclusion"] != "success"):
-                raise Blocked("native_check_missing_or_failed")
+        def checked(data, revision):
+            rows = data["check_runs"]
+            if data["total_count"] != len(rows):
+                raise Blocked("native_checks_incomplete")
+            result = {}
+            for name, app in NATIVE_CHECKS.items():
+                matches = [x for x in rows if x["name"] == name]
+                if (len(matches) != 1 or matches[0]["app"]["id"] != app
+                        or matches[0]["head_sha"] != revision or matches[0]["status"] != "completed"
+                        or matches[0]["conclusion"] != "success"):
+                    raise Blocked("native_check_missing_or_failed")
+                if pilot and (type(matches[0].get("id")) is not int or matches[0]["id"] <= 0):
+                    raise Blocked("native_check_id_missing")
+                result[name] = {"app": app, "id": matches[0].get("id")}
+            return result
+        result = {sha: checked(payload, sha)}
+        if integrated:
+            result[integrated] = checked(integrated_runs, integrated)
+        return result
 
     def comment(self, n, body):
         cmd(["gh", "api", f"repos/{self.repo}/issues/{n}/comments", "-f", "body=" + body])
@@ -241,14 +269,16 @@ class GitHub:
              "--field-id", self.field, "--single-select-option-id", self.options[status]])
 
     def documents(self, sha, workspace):
-        for path in DOCS:
-            content = cmd(["gh", "api", f"repos/{self.repo}/contents/{path}?ref={sha}",
-                           "-H", "Accept: application/vnd.github.raw+json"])
-            if len(content.encode()) > 200_000:
+        def fetch(path):
+            return cmd(["gh", "api", f"repos/{self.repo}/contents/{path}?ref={sha}",
+                        "-H", "Accept: application/vnd.github.raw+json"])
+        contents = read_group(*(lambda path=path: fetch(path) for path in DOCS))
+        for path, content in zip(DOCS, contents):
+            if not content or len(content.encode()) > 200_000:
                 raise Blocked("document_size")
             target = workspace / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content)
+            target.write_bytes(content.encode("utf-8"))
             target.chmod(0o644)
             for parent in target.parents:
                 if parent == workspace:
@@ -292,9 +322,55 @@ class Journal:
         self.lock.close()
 
 
+def native_pin(p):
+    """V3 only: one explicitly identified, nonhistorical documentary pilot."""
+    return (type(p.get("issue")) is int and p["issue"] > 538
+            and type(p.get("pr")) is int and p["pr"] > 537
+            and type(p.get("audit_id")) is int and p["audit_id"] > 0
+            and all(isinstance(p.get(k), str) and SHA.fullmatch(p[k])
+                    for k in ("implementation_sha", "integrated_sha", "integrated_tree"))
+            and all(isinstance(p.get(k), str) and DIGEST.fullmatch(p[k])
+                    for k in ("issue_sha256", "audit_sha256"))
+            and isinstance(p.get("document_sha256"), dict)
+            and set(p["document_sha256"]) == set(DOCS)
+            and all(isinstance(v, str) and DIGEST.fullmatch(v) for v in p["document_sha256"].values())
+            and p.get("synthetic_id") != NATIVE_SYNTHETIC_ID)
+
+
+def claim_receipt(n, sha, pilot, proof):
+    return (f"EXECUÇÃO — EM EXECUÇÃO — #{n}\n"
+            f"main={sha}; PR=#{pilot['pr']}; head={pilot['implementation_sha']}; tree={pilot['integrated_tree']}\n"
+            f"Leitura exata: {json.dumps(proof['documents'], sort_keys=True)}; issue={pilot['issue_sha256']}; "
+            f"auditoria={pilot['audit_id']}/{pilot['audit_sha256']}; autorização={pilot['comment_id']}/{pilot['body_sha256']}\n"
+            "Objetivo: obrigações documentais; delegação exclusiva do proprietário, dependências vazias. "
+            "Pré-condições: decisão imutável, checks por SHA/App, Planejado→Fila de execução, janela e slot único. "
+            "Exclusões: ferramentas, rede do agente, código, produto, merge, deploy, retry e aprovação automática. "
+            "Estado procedimental não concede autoridade. Próxima ação: confirmar assunção e mover, "
+            "revalidar gates e executar uma leitura isolada. Parar em drift, concorrência, revogação, "
+            "timeout ou cleanup incerto; reconciliação pela auditoria, sem nova tentativa.")
+
+
+def native_return(n, sha, pilot, proof, receipt, outcome, duration):
+    cleanup = "confirmado" if receipt.get("cleanup_confirmed") is True else "incerto"
+    log = receipt.get("log_sha256")
+    log = log if isinstance(log, str) and DIGEST.fullmatch(log) else None
+    rc = receipt.get("exit")
+    rc = rc if type(rc) is int else None
+    return (f"EXECUÇÃO — AGUARDANDO AUDITORIA — #{n}\n"
+            f"main={sha}; PR=#{pilot['pr']}; head={pilot['implementation_sha']}; tree={pilot['integrated_tree']}\n"
+            f"Critérios: preflight documental={json.dumps(proof['documents'], sort_keys=True)}; "
+            f"checks pré-claim={json.dumps(proof['checks'], sort_keys=True)}; "
+            f"assunção=confirmada; execução={outcome}; rc={rc}; duração={duration:.3f}s; "
+            f"cleanup={cleanup}; hash log privado={log}. "
+            "Sem prova de mérito semântico pelo parser/rc; revisão humana obrigatória. "
+            "Responsável: auditoria, conferir evidências privadas, limites e resultado por critério; "
+            "se parcial/negado/incerto, reconciliar identidade e estado sem replay, nova decisão específica "
+            "somente após resolução. Sem aprovação, merge ou deploy automático.")
+
+
 def authorized(issue, comments, pilot, owner, sha, stamp, own_marker=None):
     """Only exact owner decision pinned privately; neither text nor status grants authority."""
-    if issue.get("state") != "open" or issue.get("assignees") or issue.get("pull_request"):
+    if issue.get("number") == 538 or issue.get("state") != "open" or issue.get("assignees") or issue.get("pull_request"):
         return False
     matches = [c for c in comments if c.get("id") == pilot["comment_id"]]
     if len(matches) != 1:
@@ -310,10 +386,20 @@ def authorized(issue, comments, pilot, owner, sha, stamp, own_marker=None):
                     "max_seconds": pilot["max_seconds"], "objective": OBJECTIVE,
                     "synthetic_id": pilot["synthetic_id"]}
         if "implementation_sha" in pilot:
-            if issue["number"] != 538 or not SHA.fullmatch(pilot["implementation_sha"]):
+            if not native_pin(pilot) or issue["number"] != pilot["issue"] or sha != pilot["integrated_sha"]:
                 return False
-            expected.update(version=2, implementation_sha=pilot["implementation_sha"],
-                            one_shot=True, pr=537, required_checks=sorted(NATIVE_CHECKS))
+            audit = [x for x in comments if x.get("id") == pilot["audit_id"]]
+            if (digest(issue.get("body", "")) != pilot["issue_sha256"] or len(audit) != 1
+                    or audit[0]["id"] >= c["id"] or audit[0]["user"]["login"] != owner
+                    or audit[0]["created_at"] != audit[0]["updated_at"]
+                    or digest(audit[0]["body"]) != pilot["audit_sha256"]
+                    or any(audit[0]["id"] < x["id"] < c["id"] for x in comments)):
+                return False
+            expected.update(version=3, implementation_sha=pilot["implementation_sha"],
+                            one_shot=True, pr=pilot["pr"], required_checks=sorted(NATIVE_CHECKS),
+                            integrated_tree=pilot["integrated_tree"], issue_sha256=pilot["issue_sha256"],
+                            audit_id=pilot["audit_id"], audit_sha256=pilot["audit_sha256"],
+                            document_sha256=pilot["document_sha256"], delegation="owner_documentary_only")
         expiry = dt.datetime.fromisoformat(d["expires_at"])
         if d != expected or expiry.tzinfo is None or not stamp < expiry or not SYNTHETIC_ID.fullmatch(pilot["synthetic_id"]):
             return False
@@ -323,7 +409,8 @@ def authorized(issue, comments, pilot, owner, sha, stamp, own_marker=None):
     # manual claim, revocation or updated decision. Fail closed, not NLP.
     for other in comments:
         if other["id"] > c["id"]:
-            if not own_marker or other.get("body") != own_marker or other["user"]["login"] != owner:
+            if (not own_marker or other.get("body") != own_marker or other["user"]["login"] != owner
+                    or other.get("created_at") != other.get("updated_at")):
                 return False
     return True
 
@@ -481,29 +568,48 @@ def atomic_json(path, value, mode=0o600):
 
 
 class NativeRelease:
-    """Explicit, owner-pinned, single-use future #538 release. No default arm."""
+    """Explicit, owner-pinned post-integration V3 release. No default arm."""
     def __init__(self, gh, pilot, release_id, *, root=NATIVE_RELEASE_ROOT, clock=now,
                  monotonic=time.monotonic, checkout=None):
         if (type(release_id) is not int or release_id != pilot.get("comment_id")
-                or not SHA.fullmatch(pilot.get("implementation_sha", ""))
+                or not native_pin(pilot)
                 or type(pilot.get("max_seconds")) is not int or not NATIVE_TOTAL_MIN <= pilot["max_seconds"] <= 120
-                or pilot.get("synthetic_id") != NATIVE_SYNTHETIC_ID):
+                or not SYNTHETIC_ID.fullmatch(pilot.get("synthetic_id", ""))):
             raise Blocked("native_release_not_pinned")
         self.gh, self.pilot, self.id = gh, pilot, release_id
         self.root, self.clock, self.monotonic = Path(root), clock, monotonic
         self.checkout = checkout or self.verify_checkout
         self.marker = self.root / f"release-{release_id}.json"
+        self.pending = self.root / "active-slot.pending"
         self.active = None
+        self.proof = None
+        self.documents = None
         self.deadline = None
         self.launched = False
         self.observation = None
         self.transition = False
+        self.slot = None
+
+    def close(self):
+        if self.slot is not None:
+            self.slot.close()
+            self.slot = None
 
     def begin_observation(self, item, status, sha, deadline):
         if (self.observation is not None or not item or status != STATES[0]
                 or self.marker.exists() or deadline-self.monotonic() < self.pilot["max_seconds"]):
             raise Blocked("native_initial_state_or_replay")
         self.check_root()
+        slot = os.open(self.root / "active-slot.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.slot = os.fdopen(slot, "r+")
+        try:
+            fcntl.flock(self.slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            self.close()
+            raise Blocked("native_slot_busy")
+        if self.marker.exists() or self.pending.exists():
+            self.close()
+            raise Blocked("native_replay")
         self.observation = (item, status, sha, deadline)
 
     def observe(self, item, status, sha):
@@ -527,12 +633,12 @@ class NativeRelease:
         here = Path(__file__).resolve().parent
         top = Path(cmd(["git", "-C", str(here), "rev-parse", "--show-toplevel"]).strip()).resolve()
         if (here != top / "ops/github-orchestrator"
-                or cmd(["git", "-C", str(top), "rev-parse", "HEAD"]).strip() != self.pilot["implementation_sha"]
+                or cmd(["git", "-C", str(top), "rev-parse", "HEAD"]).strip() != self.pilot["integrated_sha"]
                 or cmd(["git", "-C", str(top), "status", "--porcelain", "--untracked-files=all"]).strip()):
             raise Blocked("native_checkout_drift")
 
     def verify_authority(self, issue, comments, sha, marker=None):
-        if (issue.get("number") != 538 or not authorized(issue, comments, self.pilot,
+        if (issue.get("number") != self.pilot["issue"] or not authorized(issue, comments, self.pilot,
                 "escossio", sha, self.clock(), marker)):
             raise Blocked("native_release_revoked_or_expired")
         if self.deadline is not None and self.monotonic() >= self.deadline:
@@ -542,7 +648,10 @@ class NativeRelease:
 
     def verify_checks(self):
         self.checkout()
-        self.gh.native_checks(self.pilot["implementation_sha"])
+        checks = self.gh.native_checks(self.pilot["implementation_sha"], self.pilot)
+        if self.proof is not None and checks != self.proof["checks"]:
+            raise Blocked("native_check_receipts_drift")
+        return checks
 
     def verify(self, issue, comments, sha, marker=None):
         self.verify_authority(issue, comments, sha, marker)
@@ -550,18 +659,46 @@ class NativeRelease:
         self.verify_authority(issue, comments, sha, marker)
 
     def reserve(self, issue, comments, sha, stopped=lambda: False):
-        if self.active is not None or not self.transition or self.observation is None:
+        if self.active is not None or not self.transition or self.observation is None or self.slot is None:
             raise Blocked("native_release_without_transition_or_consumed")
-        self.verify(issue, comments, sha)
+        self.verify_authority(issue, comments, sha)
         self.check_root()
+        # Materialize before consumption, then reread authority, item, main and PR/checks.
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            self.gh.documents(sha, Path(folder))
+            documents = {path: (Path(folder) / path).read_bytes().decode("utf-8") for path in DOCS}
+        hashes = {path: digest(content) for path, content in documents.items()}
+        if hashes != self.pilot["document_sha256"]:
+            raise Blocked("native_document_drift")
+        items, record, current, checks = read_group(self.gh.items,
+            lambda: self.gh.issue(self.pilot["issue"]), self.gh.main, self.verify_checks)
+        issue, comments = record
+        if current != sha or items.get(self.pilot["issue"]) != (self.observation[0], QUEUE):
+            raise Blocked("native_preclaim_drift")
+        self.verify_authority(issue, comments, sha)
+        self.documents = documents
+        self.proof = {"documents": hashes, "checks": checks}
+
         decision = next(c for c in comments if c["id"] == self.id)
         expires = dt.datetime.fromisoformat(json.loads(decision["body"])["expires_at"])
         seconds = self.pilot["max_seconds"]
         consume_deadline = self.monotonic()+seconds
         if stopped() or min((expires-self.clock()).total_seconds(), self.observation[3]-self.monotonic()) < seconds:
             raise Blocked("native_release_insufficient_window")
+        # Durable cross-journal unresolved slot. Crash at either boundary blocks
+        # all later native attempts until an independently audited reconciliation.
+        fd = os.open(self.pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"issue": self.pilot["issue"], "decision": self.id}, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         # Global per-decision marker: O_EXCL prohibits retry even in a different journal.
-        value = {"issue": 538, "decision": self.id, "main": sha,
+        value = {"issue": self.pilot["issue"], "decision": self.id, "main": sha,
                  "implementation": self.pilot["implementation_sha"], "consumed_at": self.clock().isoformat()}
         try:
             fd = os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -579,8 +716,22 @@ class NativeRelease:
         self.active = value
         self.deadline = min(consume_deadline, self.observation[3])
 
+    def complete(self, record):
+        if (self.slot is None or self.active is None or record.get("phase") != "done"
+                or record.get("cleanup_confirmed") is not True):
+            return
+        expected = {"issue": self.pilot["issue"], "decision": self.id}
+        if json.loads(self.pending.read_text()) != expected:
+            raise Blocked("native_pending_identity_drift")
+        self.pending.unlink()
+        fd = os.open(self.root, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def remaining(self, context, seconds):
-        if (self.launched or self.active is None or context["issue"] != 538
+        if (self.launched or self.active is None or context["issue"] != self.pilot["issue"]
                 or context["sha"] != self.active["main"]
                 or context["authorization_id"] != self.id):
             raise Blocked("native_release_context_mismatch")
@@ -746,7 +897,7 @@ class Controller:
 
     def tick(self, live=False):
         gate = getattr(self.runner, "release", None)
-        if live and gate is not None and (gate.observation is None or set(self.c["pilots"]) != {"538"}):
+        if live and gate is not None and (gate.observation is None or set(self.c["pilots"]) != {str(gate.pilot["issue"])}):
             raise Blocked("native_observer_required")
         pending = [(k, r) for k, r in self.j.data.items() if r["phase"] != "done"]
         if pending:
@@ -775,10 +926,10 @@ class Controller:
         items = self.read_items()
         sha = self.gh.main()
         if gate is not None and live:
-            item, state = items.get(538, (None, None))
+            item, state = items.get(gate.pilot["issue"], (None, None))
             gate.observe(item, state, sha)
             if state != QUEUE:
-                self.check(538, self.c["pilots"]["538"], sha, state)
+                self.check(gate.pilot["issue"], gate.pilot, sha, state)
                 self.publish("idle")
                 return "idle"
         for n, (item, state) in sorted(items.items()):
@@ -809,8 +960,11 @@ class Controller:
             self.runner.preflight()
             self.ensure_open_window()
             marker = f"EXECUÇÃO — EM EXECUÇÃO — #{n} — piloto documental {uuid.uuid4().hex}; baseline {sha}; autorização {pilot['comment_id']}; sem aprovação automática."
+            if gate is not None:
+                marker = claim_receipt(n, sha, pilot, gate.proof)
             self.j.save(key, phase="reserved", number=n, item=item, marker=marker,
-                        sha=sha, approval_id=pilot["comment_id"])
+                        sha=sha, approval_id=pilot["comment_id"],
+                        preflight=gate.proof if gate is not None else None)
             if self.check(n, pilot, sha, QUEUE) != item:
                 raise Blocked("item_drift")
             self.ensure_open_window()
@@ -840,7 +994,10 @@ class Controller:
                 # Last guard *after* termination, before any validated result.
                 guard()
             except (Blocked, OSError, subprocess.SubprocessError, ValueError):
-                self.runner.abort(worker_name)
+                try:
+                    self.runner.abort(worker_name)
+                except (Blocked, OSError, subprocess.SubprocessError, ValueError):
+                    receipt = {**receipt, "cleanup_confirmed": False}
                 receipt = {**receipt, "outcome": "blocked_or_failed"}
             finally:
                 self.active = None
@@ -866,8 +1023,13 @@ class Controller:
                     f"hash do log privado: {log}; tokens observados: {json.dumps(usage)}; avisos: {json.dumps(warnings)}. "
                     "Sem inferência de cobrança. Sem aprovação, merge ou deploy automático. "
                     "Auditoria: verificar evidência privada e decidir continuidade; nova execução exige nova decisão.")
-            self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage, warnings=warnings)
+            if gate is not None:
+                body = native_return(n, sha, pilot, gate.proof, receipt, outcome, duration)
+            self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage, warnings=warnings,
+                        cleanup_confirmed=receipt.get("cleanup_confirmed") is True)
             self.return_result(key, self.j.data[key])
+            if gate is not None:
+                gate.complete(self.j.data[key])
             self.publish("idle")
             return outcome
         self.publish("idle")
@@ -973,10 +1135,20 @@ class NativeRunner:
         guard()
         token = COMMAND_DEADLINE.set(started+seconds)
         try:
-            self.gh.documents(context["sha"], directory / "documents")
+            if self.release is not None:
+                docs = self.release.documents
+                if docs is None or {path: digest(content) for path, content in docs.items()} != self.release.pilot["document_sha256"]:
+                    raise Blocked("native_prepared_documents_drift")
+                for path, content in docs.items():
+                    target = directory / "documents" / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content.encode("utf-8"))
+                    target.chmod(0o644)
+            else:
+                self.gh.documents(context["sha"], directory / "documents")
         finally:
             COMMAND_DEADLINE.reset(token)
-        docs = {path: (directory / "documents" / path).read_text() for path in DOCS}
+        docs = {path: (directory / "documents" / path).read_bytes().decode("utf-8") for path in DOCS}
         prompt = documentary_prompt(context, docs)
         (directory / "prompt.txt").write_text(prompt)
         (directory / "prompt.txt").chmod(0o600)
@@ -1041,14 +1213,14 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
     token = COMMAND_DEADLINE.set(time.monotonic()+seconds if gate is not None else COMMAND_DEADLINE.get())
     try:
         if gate is not None:
-            if (set(controller.c["pilots"]) != {"538"} or not 10 <= poll_seconds <= 60
+            if (set(controller.c["pilots"]) != {str(gate.pilot["issue"])} or not 10 <= poll_seconds <= 60
                     or seconds < gate.pilot["max_seconds"] or controller.j.data):
                 raise Blocked("native_observer_scope_or_pending_journal")
             controller.ensure_open_window()
             items, sha = read_group(controller.read_items, controller.gh.main)
-            item, state = items.get(538, (None, None))
+            item, state = items.get(gate.pilot["issue"], (None, None))
             gate.begin_observation(item, state, sha, deadline)
-            if controller.check(538, gate.pilot, sha, state) != item:
+            if controller.check(gate.pilot["issue"], gate.pilot, sha, state) != item:
                 raise Blocked("native_initial_item_drift")
             controller.ensure_open_window()
             controller.publish("idle")
@@ -1066,6 +1238,8 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
         raise
     finally:
         COMMAND_DEADLINE.reset(token)
+        if gate is not None:
+            gate.close()
         controller.mode = "inactive"
         controller.active = None
         controller.publish("blocked" if failed or any(r["phase"] != "done" for r in controller.j.data.values()) else "idle")
@@ -1077,9 +1251,9 @@ def validate(config):
     if not 10 <= config["poll_seconds"] <= 3600:
         raise Blocked("poll_interval")
     for n, p in config["pilots"].items():
-        if "implementation_sha" in p and (n != "538" or not SHA.fullmatch(p["implementation_sha"])):
+        if "implementation_sha" in p and (not native_pin(p) or n != str(p["issue"])):
             raise Blocked("native_release_scope")
-        if not n.isdecimal() or int(n) <= 535 or p["repo"] != config["repo"] or not DIGEST.fullmatch(p["body_sha256"]) or type(p["comment_id"]) is not int or not 1 <= p["max_seconds"] <= 120 or not SYNTHETIC_ID.fullmatch(p.get("synthetic_id", "")):
+        if not n.isdecimal() or int(n) == 538 or int(n) <= 535 or p["repo"] != config["repo"] or not DIGEST.fullmatch(p["body_sha256"]) or type(p["comment_id"]) is not int or not 1 <= p["max_seconds"] <= 120 or not SYNTHETIC_ID.fullmatch(p.get("synthetic_id", "")):
             raise Blocked("invalid_pilot")
 
 
@@ -1103,7 +1277,7 @@ def main():
     validate(config)
     if args.native_release_id is not None and (
             args.pilot_window_seconds is None or not 1 <= args.pilot_window_seconds <= 900
-            or set(config["pilots"]) != {"538"} or os.geteuid() != 0):
+            or len(config["pilots"]) != 1 or os.geteuid() != 0):
         raise Blocked("native_release_scope")
     if live and len(config["pilots"]) != 1:
         raise Blocked("one_explicit_pilot_required")
@@ -1115,7 +1289,7 @@ def main():
     try:
         github = GitHub(config)
         projection = Projection(args.projection_dir, journal.root) if args.projection_dir else None
-        release = (NativeRelease(github, config["pilots"]["538"], args.native_release_id)
+        release = (NativeRelease(github, next(iter(config["pilots"].values())), args.native_release_id)
                    if args.native_release_id is not None else None)
         controller = Controller(github, journal, config, NativeRunner(github, config["worker"], journal.root, release),
                                 projection=projection, mode="isolated_pilot" if live else "dry_run")
@@ -1129,7 +1303,7 @@ def main():
             try:
                 print(run_window(controller, args.pilot_window_seconds, config["poll_seconds"],
                                  stopped=lambda: stop_requested,
-                                 on_ready=lambda: print("native_observer_ready: #538 Planejado", flush=True)), flush=True)
+                                 on_ready=lambda: print(f"native_observer_ready: #{release.pilot['issue']} Planejado", flush=True)), flush=True)
                 return 0
             except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
                 print("blocked:", type(e).__name__, flush=True)
