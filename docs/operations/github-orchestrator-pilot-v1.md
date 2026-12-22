@@ -387,3 +387,56 @@ and rerun the same pinned controls. Evidence manifest SHA-256
 `415258cb23931c0a299bdcad94e77a037e3a51be72b6ef9d723b8e0ddf46f4ab`.
 The dedicated authentication is retained for authorized continuation;
 no runner activation, queue dispatch, paid fallback or production change.
+
+### Eighth focal investigation: bounded state corrected; real inference rejected
+
+Audit decision [7955798188](https://github.com/escossio/attention-router/issues/535#issuecomment-7955798188)
+authorized correction of the diagnostic harness, not activation. On AGT the
+256 KiB combined stdout/stderr streaming capture is now independent of
+the 64 MiB per-file limit. A 256 MiB tmpfs (16384 inodes, approximately 8 GiB
+RAM available at preflight) contains the disposable root and all writable
+regular-file locations. In a separate private mount namespace the trusted
+client pivots into that root, detaches the previous root and drops to UID
+53535 with no capabilities. System binaries/configuration and the fixed
+workspace are read-only binds. The original dedicated auth and config are
+read-only file binds at their existing paths; no credential copy or
+manual SQLite edit. The original auth file remains in its private home.
+Temporary state, /tmp, /dev/shm and /run/lock share the same finite volume.
+An initial chroot-only control blocked nested user-namespace creation;
+a private mount namespace with pivot_root resolved that without changing
+host sysctls or relaxing the inner documentary sandbox.
+
+Local controls before the actual request: 1 MiB legitimate state write,
+file limit EFBIG, aggregate ENOSPC on the fifth 60 MiB allocation, capture
+overflow (327680 bytes observed, rejection and exact PID cancellation),
+one-second timeout and cancellation, parser valid/mismatched-context
+controls, login status exit 0, and sandbox credential-open denial.
+Pasta policy and HTTPS positive/negative controls repeated successfully.
+Actual pinned Codex cancellation without supplying a prompt also passed.
+The profile remains identical to the previously verified tools-empty
+fixture-derived configuration; the real request was not intercepted.
+
+One authenticated fixed-document invocation completed in 18.78 s, exit 0,
+3756 captured bytes, no stderr and no timeout or overflow. Client-reported
+usage: input 18417, output 569, cached input 0, reasoning output 0. Private
+state used 9101312 bytes at completion. The actual stream contained
+thread.started, turn.started, two item.completed and turn.completed.
+One item was an agent_message whose JSON had exactly the required fields
+and matching synthetic context; the other was an **error** item with the
+local diagnostic that Code Mode is unavailable because its host is
+disabled. No operational tool item was observed. The strict parser
+correctly returned invalid_output. The document is not accepted even
+though its structure matched. Do not enable code-mode host, filter this
+error, weaken the parser, or claim a successful authenticated smoke.
+No second inference was attempted because useful structured output was
+already produced and the audit requires fail-closed treatment of errors.
+
+The final probe cleaned up all tracked identities and Pasta exited 0.
+The bounded filesystem was not mounted on the host, and the original auth
+retained its 0600/UID 53535 metadata. Private evidence manifest SHA-256
+`3a465907e77ca0303f19c8add0f6a2bafad29b9cba400c1bcd847d5cc8528882`.
+The raw result remains private for independent audit. The next decision
+must distinguish a known disabled-feature diagnostic from an actual tool
+surface, without authorizing that feature or relaxing failure handling
+silently. Controller preflight, dispatch, journal and all product code
+remain unchanged; no #538 dispatch or permanent service.
