@@ -122,7 +122,8 @@ class Containment(unittest.TestCase):
         jail = self.root / "jail"
         jail.mkdir()
         setup = """mount -t tmpfs -o size=16m,nosuid,nodev tmpfs "$1"
-mkdir "$1/usr" "$1/.oldroot"
+mkdir "$1/usr" "$1/.oldroot" "$1/proc"
+mount -t proc -o nosuid,nodev,noexec proc "$1/proc"
 mount --bind /usr "$1/usr"
 for p in bin sbin lib lib64; do
     if [ -L "/$p" ]; then ln -s "$(readlink "/$p")" "$1/$p"; fi
