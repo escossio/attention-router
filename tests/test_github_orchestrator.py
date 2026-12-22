@@ -572,33 +572,46 @@ class TestNativeRelease(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.issue = {"state": "open", "number": 538, "assignees": []}
-        self.comment = approval(538)
+        self.issue = {"state": "open", "number": 542, "assignees": [], "body": "specific scope"}
+        self.audit = {"id": 541, "user": {"login": OWNER}, "created_at": "same", "updated_at": "same", "body": "delegated documentary audit"}
+        self.comment = approval(542)
         body = json.loads(self.comment["body"])
-        body.update(version=2, implementation_sha="b"*40, one_shot=True, pr=537,
-                    required_checks=sorted(m.NATIVE_CHECKS), max_seconds=120, synthetic_id=m.NATIVE_SYNTHETIC_ID)
+        self.pins = {"issue": 542, "pr": 544, "integrated_sha": SHA, "integrated_tree": "c"*40,
+                     "issue_sha256": m.digest(self.issue["body"]), "audit_id": self.audit["id"],
+                     "audit_sha256": m.digest(self.audit["body"]),
+                     "document_sha256": {path: m.digest("fixed "+path) for path in m.DOCS}}
+        body.update(version=3, implementation_sha="b"*40, one_shot=True, pr=544,
+                    required_checks=sorted(m.NATIVE_CHECKS), max_seconds=120,
+                    synthetic_id="ANDY-PILOTO-NEXT-542", delegation="owner_documentary_only",
+                    **{k:v for k,v in self.pins.items() if k not in ("issue","pr","integrated_sha")})
         self.comment["body"] = json.dumps(body)
-        self.pilot = {"repo": "escossio/attention-router", "comment_id": 538,
+        self.pilot = {"repo": "escossio/attention-router", "comment_id": 542,
                       "body_sha256": m.digest(self.comment["body"]), "max_seconds": 120,
-                      "synthetic_id": body["synthetic_id"], "implementation_sha": "b"*40}
+                      "synthetic_id": body["synthetic_id"], "implementation_sha": "b"*40, **self.pins}
         self.gh = GH()
-        self.gh.native_checks = lambda sha: self.assertEqual(sha, "b"*40)
+        self.gh.native_checks = lambda sha, pilot: {"checked": sha}
+        self.gh.documents = lambda sha,folder: [((folder/path).parent.mkdir(parents=True,exist_ok=True),
+            (folder/path).write_text("fixed "+path)) for path in m.DOCS]
+        self.gh.rows = {542: ("id542", m.QUEUE)}
+        self.gh.comments = {542: [self.audit, self.comment]}
+        self.gh.issue = lambda n: (dict(self.issue), list(self.gh.comments[n]))
         self.t = 0
         self.gate = self.new()
-        self.ctx = m.task_context(538, SHA, self.pilot)
+        self.ctx = m.task_context(542, SHA, self.pilot)
 
     def new(self):
-        return m.NativeRelease(self.gh, self.pilot, 538, root=self.root,
+        return m.NativeRelease(self.gh, self.pilot, 542, root=self.root,
                                checkout=lambda: None, monotonic=lambda: self.t)
 
     def tearDown(self):
+        self.gate.close()
         self.tmp.cleanup()
 
     def reserve(self):
         if self.gate.observation is None:
-            self.gate.begin_observation("id538", m.STATES[0], SHA, 900)
-            self.gate.observe("id538", m.QUEUE, SHA)
-        self.gate.reserve(self.issue, [self.comment], SHA)
+            self.gate.begin_observation("id542", m.STATES[0], SHA, 900)
+            self.gate.observe("id542", m.QUEUE, SHA)
+        self.gate.reserve(self.issue, [self.audit, self.comment], SHA)
 
     def test_explicit_release_single_use_across_restart(self):
         self.reserve()
@@ -607,19 +620,19 @@ class TestNativeRelease(unittest.TestCase):
         with self.assertRaises(m.Blocked):
             self.gate.remaining(self.ctx, 30)
         with self.assertRaises(m.Blocked):
-            self.new().reserve(self.issue, [self.comment], SHA)
+            self.new().reserve(self.issue, [self.audit, self.comment], SHA)
 
     def test_wrong_issue_sha_author_revocation_checks_and_checkout(self):
-        self.gate.begin_observation("id538", m.STATES[0], SHA, 900)
-        self.gate.observe("id538", m.QUEUE, SHA)
+        self.gate.begin_observation("id542", m.STATES[0], SHA, 900)
+        self.gate.observe("id542", m.QUEUE, SHA)
         with self.assertRaises(m.Blocked):
-            self.gate.reserve({**self.issue, "number": 536}, [self.comment], SHA)
+            self.gate.reserve({**self.issue, "number": 536}, [self.audit, self.comment], SHA)
         with self.assertRaises(m.Blocked):
-            self.gate.reserve(self.issue, [self.comment], "c"*40)
+            self.gate.reserve(self.issue, [self.audit, self.comment], "c"*40)
         with self.assertRaises(m.Blocked):
-            self.gate.reserve(self.issue, [{**self.comment, "user": {"login": "other"}}], SHA)
+            self.gate.reserve(self.issue, [self.audit, {**self.comment, "user": {"login": "other"}}], SHA)
         with self.assertRaises(m.Blocked):
-            self.gate.reserve(self.issue, [self.comment, {"id": 539, "body": "revoked"}], SHA)
+            self.gate.reserve(self.issue, [self.audit, self.comment, {"id": 543, "body": "revoked"}], SHA)
         def deny(*_):
             raise m.Blocked("check_or_checkout_drift")
         self.gate.checkout = deny
@@ -634,10 +647,10 @@ class TestNativeRelease(unittest.TestCase):
     def test_expiry_and_revocation_after_consumption(self):
         self.reserve()
         with self.assertRaises(m.Blocked):
-            self.gate.verify(self.issue, [self.comment, {"id": 539, "body": "revoked"}], SHA)
+            self.gate.verify(self.issue, [self.audit, self.comment, {"id": 543, "body": "revoked"}], SHA)
         self.t = 121
         with self.assertRaises(m.Blocked):
-            self.gate.verify(self.issue, [self.comment], SHA)
+            self.gate.verify(self.issue, [self.audit, self.comment], SHA)
         with self.assertRaises(m.Blocked):
             self.gate.remaining(self.ctx, 30)
 
@@ -676,8 +689,8 @@ class TestNativeRelease(unittest.TestCase):
             m.cmd = original
 
     def test_controller_consumes_before_claim_and_returns_only_to_audit(self):
-        self.gh.rows = {538: ("id538", m.STATES[0])}
-        self.gh.comments = {538: [self.comment]}
+        self.gh.rows = {542: ("id542", m.STATES[0])}
+        self.gh.comments = {542: [self.audit, self.comment]}
         runner = Runner()
         runner.release = self.gate
         runner.result["cleanup_confirmed"] = True
@@ -690,35 +703,35 @@ class TestNativeRelease(unittest.TestCase):
             journal = m.Journal(state)
             try:
                 ctl = m.Controller(self.gh, journal,
-                    {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"538": self.pilot}},
+                    {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"542": self.pilot}},
                     runner)
                 ready = []
                 def on_ready():
                     self.assertFalse(self.gh.writes)
                     self.assertFalse(self.gate.marker.exists())
-                    self.assertEqual(self.gh.rows[538][1], m.STATES[0])
+                    self.assertEqual(self.gh.rows[542][1], m.STATES[0])
                     ready.append(True)
                 def advance(seconds):
                     self.assertEqual(ready, [True])
                     self.t += seconds
-                    self.gh.rows[538] = ("id538", m.QUEUE)
+                    self.gh.rows[542] = ("id542", m.QUEUE)
                 self.assertEqual(m.run_window(ctl, 300, 10, monotonic=lambda: self.t,
                                               sleep=advance, on_ready=on_ready), "ok")
                 self.assertEqual(runner.calls, 1)
-                self.assertEqual(self.gh.rows[538][1], m.AUDIT)
+                self.assertEqual(self.gh.rows[542][1], m.AUDIT)
             finally:
                 journal.close()
 
     def observer(self, state=m.STATES[0]):
-        self.gh.rows = {538: ("id538", state), 539: ("id539", m.QUEUE)}
-        self.gh.comments = {538: [self.comment]}
+        self.gh.rows = {542: ("id542", state), 543: ("id543", m.QUEUE)}
+        self.gh.comments = {542: [self.audit, self.comment]}
         runner = Runner()
         runner.release = self.gate
         runner.result["cleanup_confirmed"] = True
         journal = m.Journal(self.root / "journal")
         self.addCleanup(journal.close)
         ctl = m.Controller(self.gh, journal,
-            {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"538": self.pilot}}, runner)
+            {"repo": "escossio/attention-router", "authority": OWNER, "pilots": {"542": self.pilot}}, runner)
         return ctl, runner
 
     def test_initial_queue_never_dispatches(self):
@@ -743,7 +756,7 @@ class TestNativeRelease(unittest.TestCase):
         ctl, runner = self.observer()
         def advance(seconds):
             self.t += seconds
-            self.gh.rows[538] = ("id538", m.QUEUE)
+            self.gh.rows[542] = ("id542", m.QUEUE)
         with self.assertRaises(m.Blocked):
             m.run_window(ctl, 120, 10, monotonic=lambda: self.t, sleep=advance)
         self.assertEqual(runner.calls, 0)
@@ -758,9 +771,9 @@ class TestNativeRelease(unittest.TestCase):
                 ctl, runner = self.observer()
                 def advance(seconds):
                     self.t += seconds
-                    self.gh.rows[538] = ("other" if conflict == "item" else "id538", m.QUEUE)
+                    self.gh.rows[542] = ("other" if conflict == "item" else "id542", m.QUEUE)
                     if conflict == "revocation":
-                        self.gh.comments[538].append({"id": 9999, "user": {"login": OWNER}, "body": "revoked"})
+                        self.gh.comments[542].append({"id": 9999, "user": {"login": OWNER}, "body": "revoked"})
                 with self.assertRaises(m.Blocked):
                     m.run_window(ctl, 300, 10, monotonic=lambda: self.t, sleep=advance)
                 self.assertEqual(runner.calls, 0)
@@ -780,6 +793,7 @@ class TestNativeRelease(unittest.TestCase):
 
     def test_replayed_release_rejected_before_observation(self):
         self.reserve()
+        self.gate.close()
         self.gate = self.new()
         ctl, runner = self.observer()
         with self.assertRaises(m.Blocked):
@@ -803,3 +817,112 @@ class TestNativeRelease(unittest.TestCase):
         self.assertFalse(self.gh.writes)
         self.assertFalse(self.gate.marker.exists())
         self.assertEqual(runner.calls, 0)
+
+    def test_v3_preclaim_documents_and_scope_mismatch_no_effects(self):
+        self.gate.begin_observation("id542", m.STATES[0], SHA, 900)
+        self.gate.observe("id542", m.QUEUE, SHA)
+        self.gh.documents = lambda sha,folder: [((folder/path).parent.mkdir(parents=True,exist_ok=True),
+            (folder/path).write_text("wrong")) for path in m.DOCS]
+        with self.assertRaises(m.Blocked):
+            self.reserve()
+        self.assertFalse(self.gate.marker.exists())
+        self.assertFalse(self.gh.writes)
+        self.assertFalse(m.authorized({**self.issue, "body": "changed"}, [self.audit,self.comment],
+                                      self.pilot, OWNER, SHA, m.now()))
+        self.assertFalse(m.authorized({**self.issue, "number": 538}, [self.audit,self.comment],
+                                      self.pilot, OWNER, SHA, m.now()))
+
+    def test_global_slot_conflict(self):
+        self.gate.begin_observation("id542", m.STATES[0], SHA, 900)
+        other = self.new()
+        with self.assertRaises(m.Blocked):
+            other.begin_observation("id542", m.STATES[0], SHA, 900)
+        self.assertFalse(self.gate.marker.exists())
+
+    def test_v3_integrated_provenance_and_checks(self):
+        gh = m.GitHub({"repo":"escossio/attention-router", "project":1})
+        head = "b"*40
+        pr = {"state":"closed","merged":True,"merge_commit_sha":SHA,"user":{"login":OWNER},
+              "head":{"sha":head,"repo":{"full_name":gh.repo}},
+              "base":{"ref":"main","repo":{"full_name":gh.repo}}}
+        comparison = {"status":"ahead","merge_base_commit":{"sha":head}}
+        commit = {"sha":SHA,"tree":{"sha":"c"*40}}
+        checks = lambda rev: [{"id": i+1,"name":n,"app":{"id":a}, "head_sha":rev,
+                 "status":"completed","conclusion":"success"} for i,(n,a) in enumerate(m.NATIVE_CHECKS.items())]
+        head_rows, main_rows = checks(head),checks(SHA)
+        original = m.cmd
+        def fake(args):
+            path = args[-1]
+            if "pulls/544" in path: return json.dumps(pr)
+            if "git/commits/" in path: return json.dumps(commit)
+            if "compare/" in path: return json.dumps(comparison)
+            if path == f"repos/{gh.repo}/branches/main": return json.dumps({"commit":{"sha":SHA}})
+            if "protection/" in path:
+                return json.dumps({"strict":True,"checks":[{"context":n,"app_id":a} for n,a in m.NATIVE_CHECKS.items()]})
+            if "rules/" in path:
+                return json.dumps([{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":True,
+                    "required_status_checks":[{"context":n,"integration_id":a} for n,a in m.NATIVE_CHECKS.items()]}}])
+            rows = head_rows if head in path else main_rows
+            return json.dumps({"total_count":len(rows),"check_runs":rows})
+        try:
+            m.cmd = fake
+            self.assertEqual(set(gh.native_checks(head,self.pilot)),{head,SHA})
+            for target,key,value in ((pr,"merged",False),(commit,"tree",{"sha":"d"*40}),
+                    (comparison,"status","diverged"),(main_rows[0],"app",{"id":0}),
+                    (head_rows[0],"head_sha",SHA)):
+                old=target[key];target[key]=value
+                with self.assertRaises(m.Blocked): gh.native_checks(head,self.pilot)
+                target[key]=old
+        finally:
+            m.cmd=original
+
+    def test_receipts_deterministic_and_sanitized(self):
+        self.reserve()
+        proof=self.gate.proof
+        claim=m.claim_receipt(542,SHA,self.pilot,proof)
+        self.assertEqual(claim,m.claim_receipt(542,SHA,self.pilot,proof))
+        self.assertIn("Estado procedimental não concede autoridade",claim)
+        body=m.native_return(542,SHA,self.pilot,proof,{"exit":0,"log_sha256":"x","private":"secret"},
+                             "invalid_output",1.0)
+        self.assertIn("cleanup=incerto",body)
+        self.assertIn("revisão humana obrigatória",body)
+        self.assertNotIn("secret",body)
+
+    def test_preflight_read_failure_and_timeout_never_consume(self):
+        self.gate.begin_observation("id542",m.STATES[0],SHA,900)
+        self.gate.observe("id542",m.QUEUE,SHA)
+        for error in (m.Blocked("read_failure"),subprocess.TimeoutExpired("read",4)):
+            def fail(*_): raise error
+            self.gh.documents=fail
+            with self.assertRaises(type(error)):
+                self.reserve()
+            self.assertFalse(self.gate.marker.exists())
+            self.assertFalse(self.gate.pending.exists())
+            self.assertFalse(self.gh.writes)
+
+    def test_pending_survives_uncertain_cleanup_and_block_other_decision(self):
+        self.reserve()
+        self.gate.complete({"phase":"done","cleanup_confirmed":False})
+        self.assertTrue(self.gate.pending.exists())
+        self.gate.close()
+        other=m.NativeRelease(self.gh,{**self.pilot,"comment_id":999},999,root=self.root,
+                              checkout=lambda:None,monotonic=lambda:self.t)
+        with self.assertRaises(m.Blocked):
+            other.begin_observation("id542",m.STATES[0],SHA,900)
+        self.assertTrue(self.gate.marker.exists())
+
+    def test_authority_audit_and_decision_are_pinned(self):
+        for comments in ([self.comment], [{**self.audit,"body":"changed"},self.comment],
+                         [self.audit,{**self.comment,"updated_at":"edited"}],
+                         [self.audit,self.comment,{"id":543,"body":"revoked"}]):
+            self.assertFalse(m.authorized(self.issue,comments,self.pilot,OWNER,SHA,m.now()))
+
+    def test_preflight_synthetic_budget_and_exact_receipt(self):
+        start=time.monotonic()
+        self.reserve()
+        self.assertLess(time.monotonic()-start,4)
+        self.assertEqual(self.gate.proof["documents"],self.pilot["document_sha256"])
+        self.assertTrue(self.gate.pending.exists())
+        self.gate.complete({"phase":"done","cleanup_confirmed":True})
+        self.assertFalse(self.gate.pending.exists())
+        self.assertTrue(self.gate.marker.exists())
