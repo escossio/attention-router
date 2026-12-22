@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="ar1001-card.css">
   <link rel="stylesheet" href="tcpbrain-mgmt.css">
+  <link rel="stylesheet" href="orchestrator.css">
 </head>
 <body>
   <header class="topbar">
@@ -24,6 +25,7 @@
 
   <nav class="tabs" aria-label="Painéis">
     <button class="tab is-active" data-tab="compute" type="button">COMPUTE</button>
+    <button class="tab" data-tab="orchestrator" type="button">ORCHESTRATOR</button>
     <button class="tab" data-tab="context-performance" type="button">CONTEXT / PERFORMANCE</button>
     <button class="tab" data-tab="ar1001" type="button">FALHAS / AR-1001</button>
     <button class="tab" data-tab="chat" type="button">CHAT / CONSOLE</button>
@@ -382,6 +384,10 @@
       </section>
     </section>
 
+    <section id="orchestrator-view" class="view" aria-label="Orquestrador">
+      <div id="orchestrator-content" class="orc-shell"><p>Selecione a aba para consultar a projeção de leitura.</p></div>
+    </section>
+
     <section id="error-panel" class="error-panel" hidden></section>
   </main>
 
@@ -389,5 +395,6 @@
   <script src="context-performance.js" defer></script>
   <script src="ar1001-card.js" defer></script>
   <script src="tcpbrain-mgmt.js" defer></script>
+  <script src="orchestrator.js" defer></script>
 </body>
 </html>

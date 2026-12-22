@@ -1,0 +1,139 @@
+"""Read-only consumer of the sanitized #535 snapshot. No controller dependency."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+STATES = ("Planejado", "Fila de execução", "Em execução", "Fila de auditoria",
+          "Aguardando proprietário", "Concluído")
+TOKEN_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
+LIMIT = 128 * 1024
+
+
+def integer(v):
+    if type(v) is not int or not 0 <= v <= 2**53 - 1:
+        raise ValueError("integer")
+    return v
+
+
+def choice(v, allowed):
+    if v not in allowed:
+        raise ValueError("enum")
+    return v
+
+
+def stamp(v):
+    t = dt.datetime.fromisoformat(v)
+    if t.utcoffset() != dt.timedelta(0):
+        raise ValueError("UTC required")
+    return t
+
+
+def time_value(v):
+    return None if v is None else stamp(v).isoformat()
+
+
+def tokens(v):
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        raise ValueError("usage")
+    return {k: integer(v[k]) for k in TOKEN_KEYS if k in v and v[k] is not None} or None
+
+
+def issue(v):
+    n = integer(v)
+    if not n:
+        raise ValueError("issue")
+    return n
+
+
+def entry(v, returned=False):
+    if v is None:
+        return None
+    sha = v["sha"]
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("sha")
+    result = {"issue": issue(v["issue"]), "sha": sha, "tokens": tokens(v["tokens"])}
+    if returned:
+        duration = v["duration_seconds"]
+        if duration is not None and (type(duration) not in (int, float) or not 0 <= duration <= 86400):
+            raise ValueError("duration")
+        result.update(outcome=choice(v["outcome"], ("ok", "timeout", "failed",
+                      "invalid_output", "blocked_or_failed", "unknown")),
+                      at=time_value(v["at"]), duration_seconds=duration)
+    else:
+        result["started_at"] = time_value(v["started_at"])
+    return result
+
+
+def sanitize(raw, now):
+    if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
+        raise ValueError("schema")
+    observed, valid = stamp(raw["observed_at"]), stamp(raw["valid_until"])
+    if valid <= observed or observed > now:
+        raise ValueError("snapshot time")
+    if now > valid:
+        return {"status": "stale", "observed_at": observed.isoformat(),
+                "valid_until": valid.isoformat()}
+    running = entry(raw["running"])
+    count, slots = integer(raw["running_count"]), integer(raw["slot_limit"])
+    if slots != 1 or count != int(running is not None):
+        raise ValueError("slots")
+    queue = raw["queue"]
+    if queue is not None:
+        pilots = queue["pilots"]
+        if not isinstance(pilots, list) or len(pilots) > 1000:
+            raise ValueError("pilots")
+        pilots = [{"issue": issue(p["issue"]), "state": choice(p["state"], STATES)} for p in pilots]
+        if len({p["issue"] for p in pilots}) != len(pilots):
+            raise ValueError("duplicate pilot")
+        queue = {"counts": {k: integer(queue["counts"][k]) for k in STATES}, "pilots": pilots}
+    poll = raw["last_poll"]
+    return {"status": "fresh", "schema_version": 1, "observed_at": observed.isoformat(),
+            "valid_until": valid.isoformat(), "mode": choice(raw["mode"], ("inactive", "dry_run", "isolated_pilot")),
+            "health": choice(raw["health"], ("idle", "running", "blocked", "unknown")),
+            "running_count": count, "slot_limit": slots,
+            "pending_reconciliation_count": integer(raw["pending_reconciliation_count"]),
+            "last_poll": {"at": time_value(poll["at"]), "outcome": choice(poll["outcome"], (None, "ok", "error"))},
+            "queue": queue, "running": running, "last_return": entry(raw["last_return"], True)}
+
+
+def read_snapshot(static_root, now=None):
+    """Only a fixed filename in a privately configured local directory.
+    No query/path inputs, symlinks, FIFOs, network requests or raw errors.
+    """
+    configured = os.environ.get("ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR")
+    if not configured:
+        return {"status": "disabled"}
+    try:
+        directory = Path(configured)
+        if not directory.is_absolute() or directory.is_symlink():
+            raise ValueError("directory")
+        directory = directory.resolve(strict=True)
+        root = Path(static_root).resolve()
+        if directory == root or root in directory.parents:
+            raise ValueError("static root")
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if stat.S_IMODE(os.fstat(fd).st_mode) not in (0o700, 0o750):
+                raise PermissionError("directory permissions")
+            f = os.open("state-v1.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(f, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) not in (0o600, 0o640) or info.st_size > LIMIT:
+                    raise ValueError("file boundary")
+                data = stream.read(LIMIT + 1)
+                if len(data) > LIMIT:
+                    raise ValueError("size")
+        finally:
+            os.close(fd)
+        return sanitize(json.loads(data), now or dt.datetime.now(dt.timezone.utc))
+    except FileNotFoundError:
+        return {"status": "unavailable"}
+    except PermissionError:
+        return {"status": "access_denied"}
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+        return {"status": "invalid"}
