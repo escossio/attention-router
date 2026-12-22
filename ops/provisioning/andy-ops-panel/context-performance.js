@@ -108,10 +108,10 @@
     const node = state.lastPayload?.nodes?.find((host) => host.id.toLowerCase() === worker?.toLowerCase());
     const box = find("worker");
     box.replaceChildren();
-    if (node) box.append(nodeCard(node));
+    if (node) box.append(nodeCard(computeNode(node)));
     const note = element("small", node ?
       "COMPUTE reutilizado · última coleta " + fmtTime(state.lastPayload.generated_at) +
-      " · memória do host indisponível nesta fonte" : "COMPUTE do worker indisponível", "muted");
+      " · memória do host conforme amostra COMPUTE" : "COMPUTE do worker indisponível", "muted");
     note.dataset.contextUnavailable = "true";
     box.append(note);
   }

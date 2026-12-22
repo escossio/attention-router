@@ -95,7 +95,7 @@ def test_server_keeps_process_backed_ci_state_and_runtime_observers():
     source = SERVER.read_text()
     assert "from transport_observability import sample_transport_observability" in source
     assert "from message_tracing import sample_message_traces" in source
-    assert "_recent_dispatches(active_sha_shorts=active_sha_shorts)" in source
+    assert "_recent_dispatches()" in source
     assert '"transport_observability": transport_observability' in source
     assert '"message_traces": message_traces' in source
 
