@@ -82,6 +82,25 @@ function buildBlocks(value, count, className) {
   return holder;
 }
 
+// Age measures observation freshness, not SSH latency. Never keep an old
+// successful sample looking live after the collector or HTTP refresh stalls.
+const COMPUTE_STALE_MS = 15000;
+function computeNode(node, now = Date.now(), forceStale = false) {
+  const stamp = node.sampled_at ? Date.parse(node.sampled_at) : NaN;
+  const age = Number.isFinite(stamp) ? (stamp <= now ? Math.floor((now - stamp) / 1000) : null) : null;
+  const stale = node.reachable && (forceStale || !Number.isFinite(stamp) || stamp > now || now - stamp > COMPUTE_STALE_MS);
+  return {
+    ...node, sample_age_seconds: age,
+    ...(stale ? {reachable: false, state: "STALE", cpu_percent: null, cores: [],
+      logical_cpus: null, memory_total_bytes: null, memory_available_bytes: null,
+      temperature_c: null, task: null} : {}),
+  };
+}
+
+function gibibytes(bytes) {
+  return Number.isFinite(bytes) && bytes >= 0 ? (bytes / 1073741824).toFixed(1) + " GiB" : "—";
+}
+
 function nodeCard(node) {
   const article = document.createElement("article");
   article.className = "node-card " + (node.reachable ? String(node.state || "idle").toLowerCase() : "offline");
@@ -94,7 +113,7 @@ function nodeCard(node) {
   title.querySelector(".node-role").textContent = node.role;
 
   const pill = document.createElement("span");
-  const displayState = node.reachable ? (node.state || "IDLE") : "OFFLINE";
+  const displayState = node.state || "UNKNOWN";
   pill.className = "state-pill " + displayState.toLowerCase();
   pill.textContent = displayState;
   head.append(title, pill);
@@ -139,18 +158,27 @@ function nodeCard(node) {
   temp.innerHTML = "<small>TEMPERATURA</small><strong></strong>";
   temp.querySelector("strong").textContent = node.temperature_c === null || node.temperature_c === undefined ? "N/A" : Number(node.temperature_c).toFixed(1) + " °C";
   const sample = document.createElement("div");
-  sample.innerHTML = "<small>AMOSTRA</small><strong></strong>";
-  sample.querySelector("strong").textContent = node.sample_ms ? node.sample_ms + " ms" : "—";
-  meta.append(temp, sample);
+  sample.innerHTML = "<small>IDADE DA AMOSTRA</small><strong></strong>";
+  sample.querySelector("strong").textContent = fmtAge(node.sample_age_seconds);
+  const cpus = document.createElement("div");
+  cpus.innerHTML = "<small>CPUS LÓGICAS</small><strong></strong>";
+  cpus.querySelector("strong").textContent = Number.isInteger(node.logical_cpus) ? node.logical_cpus : "—";
+  const ram = document.createElement("div");
+  ram.innerHTML = "<small>RAM DISP. / TOTAL</small><strong></strong>";
+  ram.querySelector("strong").textContent = gibibytes(node.memory_available_bytes) + " / " + gibibytes(node.memory_total_bytes);
+  const latency = document.createElement("div");
+  latency.innerHTML = "<small>DURAÇÃO DA COLETA</small><strong></strong>";
+  latency.querySelector("strong").textContent = Number.isFinite(node.sample_ms) ? node.sample_ms + " ms" : "—";
+  meta.append(temp, sample, cpus, ram, latency);
 
   const task = document.createElement("div");
   task.className = "task-box " + (node.task ? "" : "idle");
   const taskTitle = document.createElement("span");
   taskTitle.className = "task-title";
-  taskTitle.textContent = node.task ? node.task.label : "Nenhum teste detectado agora";
+  taskTitle.textContent = node.task ? node.task.label : node.reachable ? "Nenhum teste detectado agora" : "Estado da tarefa desconhecido";
   const taskTime = document.createElement("span");
   taskTime.className = "task-time";
-  taskTime.textContent = node.task ? fmtDuration(node.task.elapsed_seconds) : "SEM JOB";
+  taskTime.textContent = node.task ? fmtDuration(node.task.elapsed_seconds) : node.reachable ? "SEM JOB" : "SEM AMOSTRA VÁLIDA";
   task.append(taskTitle, taskTime);
 
   article.append(head, overall, blocks, cores, meta, task);
@@ -184,7 +212,7 @@ function nodeCard(node) {
 function renderNodes(nodes) {
   const grid = $("#node-grid");
   grid.replaceChildren();
-  (nodes || []).forEach((node) => grid.append(nodeCard(node)));
+  (Array.isArray(nodes) ? nodes : []).forEach((node) => grid.append(nodeCard(node)));
 }
 
 function renderDispatch(payload) {
@@ -195,17 +223,18 @@ function renderDispatch(payload) {
   if (stripLabel) stripLabel.textContent =
     dispatch && dispatch.status === "RUNNING" ? "EXECUÇÃO ATUAL" : "ÚLTIMO DESPACHO";
 
-  ["ci01", "ci02", "ci03"].forEach((id) => {
+  ["ci01", "ci02", "ci03", "ci04"].forEach((id) => {
     const el = $("#flow-" + id);
     el.className = "flow-node";
     const node = (payload.nodes || []).find((item) => item.id === id);
-    if (node && node.task) el.classList.add("running");
-    else if (node && !node.reachable) el.classList.add("fail");
+    if (!node || node.state === "UNKNOWN" || node.state === "STALE") el.classList.add("unknown");
+    else if (!node.reachable) el.classList.add("fail");
+    else if (node.task) el.classList.add("running");
   });
 
   if (!dispatch) {
-    title.textContent = "Nenhum trabalho distribuído em execução";
-    meta.textContent = "AGT aguardando demanda";
+    title.textContent = payload.computeUnavailable ? "Estado do despacho desconhecido" : "Nenhum trabalho distribuído em execução";
+    meta.textContent = payload.computeUnavailable ? "Sem amostra vigente do despacho" : "AGT aguardando demanda";
     return;
   }
 
@@ -215,7 +244,7 @@ function renderDispatch(payload) {
   } else {
     title.textContent = "Último despacho: " + String(dispatch.status || "—");
     const worker = dispatch.selected_worker ? " · " + dispatch.selected_worker.toUpperCase() : "";
-    meta.textContent = "Fim registrado " + fmtTime(dispatch.finished_at) + worker
+    meta.textContent = (dispatch.finished_at ? "Fim registrado " + fmtTime(dispatch.finished_at) : "Sem recibo terminal") + worker
       + " · teste " + fmtDuration(dispatch.worker_duration_seconds)
       + " · total " + fmtDuration(dispatch.elapsed_seconds);
   }
@@ -651,19 +680,38 @@ function renderInvestigator(obs) {
   });
 }
 
+function matchesLiveTask(node, job) {
+  const task = node.task;
+  return Boolean(node.reachable && task && job &&
+    /^[0-9a-f]{40}$/.test(job.sha || "") && task.sha === job.sha &&
+    task.repository === job.repository && task.suite === job.suite &&
+    (!job.selected_worker || node.id === job.selected_worker));
+}
+
+function computeDispatchUnavailable(nodes, dispatch) {
+  const agtReachable = nodes.some(node => node.id === "agt" && node.reachable);
+  const anyLiveTask = nodes.some(node => node.reachable && node.task);
+  return !agtReachable || (!dispatch && anyLiveTask) ||
+    (dispatch?.status === "RUNNING" && !nodes.some(node => matchesLiveTask(node, dispatch)));
+}
+
 function render(payload) {
-  state.lastPayload = payload;
-  renderNodes(payload.nodes || []);
-  renderDispatch(payload);
-  renderDispatchHistory(payload.recent || []);
+  const nodes = (Array.isArray(payload.nodes) ? payload.nodes : []).map((node) => computeNode(node));
+  state.lastPayload = {...payload, nodes};
+  renderNodes(nodes);
+  const dispatch = payload.dispatch;
+  const computeUnavailable = computeDispatchUnavailable(nodes, dispatch);
+  renderDispatch({...payload, nodes, computeUnavailable, dispatch: computeUnavailable && dispatch?.status === "RUNNING" ? null : dispatch});
+  renderDispatchHistory((payload.recent || []).map((job) => job.status === "RUNNING" && !nodes.some((node) => matchesLiveTask(node, job)) ? {...job, status: "UNKNOWN"} : job));
   renderChat(payload.chat || {});
   renderTransport(payload.transport_observability || {});
   renderMessageTraces(payload.message_traces || {});
   renderInvestigator(payload.investigator_activity || { enabled: false });
 
-  $("#live-label").textContent = "AO VIVO";
+  const current = nodes.some((node) => node.id === "agt" && node.reachable);
+  $("#live-label").textContent = current ? "AO VIVO" : "SEM TELEMETRIA VIGENTE";
   $("#last-update").textContent = "Atualizado " + fmtTime(payload.generated_at);
-  $(".pulse").classList.remove("offline");
+  $(".pulse").classList.toggle("offline", !current);
   $("#error-panel").hidden = true;
 }
 
@@ -753,6 +801,13 @@ async function refresh() {
     if (!response.ok) throw new Error("HTTP " + response.status);
     render(await response.json());
   } catch (error) {
+    if (state.lastPayload && Array.isArray(state.lastPayload.nodes)) {
+      const nodes = state.lastPayload.nodes.map((node) => computeNode(node, Date.now(), true));
+      state.lastPayload = {...state.lastPayload, nodes};
+      renderNodes(nodes);
+      renderDispatch({...state.lastPayload, nodes, dispatch: null, computeUnavailable: true});
+      renderDispatchHistory((state.lastPayload.recent || []).map((job) => job.status === "RUNNING" ? {...job, status: "UNKNOWN"} : job));
+    }
     $("#live-label").textContent = "SEM TELEMETRIA";
     $(".pulse").classList.add("offline");
     const panel = $("#error-panel");
