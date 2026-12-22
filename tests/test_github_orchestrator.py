@@ -79,7 +79,8 @@ class TestController(unittest.TestCase):
                   for n in self.gh.rows}}
         self.restart()
     def restart(self):
-        if hasattr(self, "j"): self.j.close()
+        if hasattr(self, "j"):
+            self.j.close()
         self.j = m.Journal(self.tmp.name)
         self.ctl = m.Controller(self.gh, self.j, self.c, self.runner)
     def tearDown(self):
@@ -127,11 +128,13 @@ class TestController(unittest.TestCase):
         self.assertEqual(self.ctl.tick(True), "idle")
     def test_github_error(self):
         self.gh.failure = "read"
-        with self.assertRaises(m.Blocked): self.ctl.tick(True)
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
         self.assertFalse(self.gh.writes)
     def test_login(self):
         self.runner.failure = "login"
-        with self.assertRaises(m.Blocked): self.ctl.tick(True)
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
         self.assertFalse(self.gh.writes)
     def test_quota(self):
         self.runner.failure = "quota"
@@ -144,15 +147,18 @@ class TestController(unittest.TestCase):
             self.assertEqual(self.gh.rows[n][1], m.AUDIT)
     def test_crash_claim(self):
         self.gh.failure = "claim"
-        with self.assertRaises(RuntimeError): self.ctl.tick(True)
+        with self.assertRaises(RuntimeError):
+            self.ctl.tick(True)
         self.restart()
         self.gh.failure = None
-        with self.assertRaises(m.Blocked): self.ctl.tick(True)
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
         self.assertEqual(self.runner.calls, 0)
         self.assertEqual(len(self.gh.writes), 1)
     def test_crash_move(self):
         self.gh.failure = "move"
-        with self.assertRaises(RuntimeError): self.ctl.tick(True)
+        with self.assertRaises(RuntimeError):
+            self.ctl.tick(True)
         self.restart()
         self.gh.failure = None
         self.assertEqual(self.ctl.tick(True), "reconciled")
@@ -160,14 +166,16 @@ class TestController(unittest.TestCase):
         self.assertEqual(self.gh.rows[536][1], m.AUDIT)
     def test_crash_launch(self):
         self.runner.failure = "crash"
-        with self.assertRaises(RuntimeError): self.ctl.tick(True)
+        with self.assertRaises(RuntimeError):
+            self.ctl.tick(True)
         self.restart()
         self.assertEqual(self.ctl.tick(True), "reconciled")
         self.assertEqual(self.runner.calls, 1)
         self.assertEqual(len(self.runner.aborted), 1)
     def test_crash_return(self):
         self.gh.failure = "return"
-        with self.assertRaises(RuntimeError): self.ctl.tick(True)
+        with self.assertRaises(RuntimeError):
+            self.ctl.tick(True)
         self.restart()
         self.gh.failure = None
         self.assertEqual(self.ctl.tick(True), "reconciled")
@@ -175,14 +183,16 @@ class TestController(unittest.TestCase):
         self.assertEqual(len(self.gh.comments[536]), 3)
     def test_crash_return_move(self):
         self.gh.failure = "return_move"
-        with self.assertRaises(RuntimeError): self.ctl.tick(True)
+        with self.assertRaises(RuntimeError):
+            self.ctl.tick(True)
         self.restart()
         self.gh.failure = None
         self.assertEqual(self.ctl.tick(True), "reconciled")
         self.assertEqual(self.runner.calls, 1)
         self.assertEqual(self.gh.rows[536][1], m.AUDIT)
     def test_lock(self):
-        with self.assertRaises(BlockingIOError): m.Journal(self.tmp.name)
+        with self.assertRaises(BlockingIOError):
+            m.Journal(self.tmp.name)
 
 
 class TestPagination(unittest.TestCase):

@@ -112,3 +112,21 @@ digest and token receipt, singleton. Mocked integrations do not prove real
 GitHub/CLI/container behavior. Actual live login in the worker, provider egress,
 revocation latency, limit behavior and a complete authorized pilot remain audit
 gates. No production activation, real task dispatch or paid usage.
+
+## Proposed read-only MGMT integration (audit comment on #535)
+
+Symphony SPEC §13.7 treats observability as optional and independent of dispatch.
+For #536 propose a versioned read-only sanitized state projection, consumed by
+the existing private MGMT backend (no public endpoint). Proposed fields:
+schema_version=1, observed_at UTC, mode (inactive/dry_run/isolated_pilot),
+health (idle/running/blocked/unknown), running_count (0 or 1), pending
+reconciliation count, last poll outcome/time, last receipt outcome/time,
+duration_seconds and observed token counts when available. Issue identifiers
+and direct links only under existing authenticated owner access; otherwise
+omit. Unknown/missing metrics are null, stale snapshot explicitly marked.
+No raw messages, credential paths, logs, session IDs, auth evidence or Project
+inventory. No refresh POST, control operation or dispatch from MGMT; the
+consumer cannot write journal or induce polling. Projection not implemented
+in this increment, and no new service is created: audit must agree format,
+producer location, access boundary and stale/error semantics with #536 before
+implementation. Monitoring failure does not affect the controller's decisions.
