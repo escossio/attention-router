@@ -1,0 +1,14 @@
+{
+  "repo": "escossio/attention-router",
+  "project_owner": "escossio",
+  "project": 1,
+  "authority": "escossio",
+  "poll_seconds": 60,
+  "pilots": {},
+  "worker": {
+    "isolation_reviewed": false,
+    "image": "",
+    "egress_network": "",
+    "codex_home": ""
+  }
+}
