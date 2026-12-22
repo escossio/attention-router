@@ -83,7 +83,8 @@ Environment variables:
 - `ANDY_OPS_LISTEN_PORT` - defaults to `18121`;
 - `ANDY_OPS_POLL_SECONDS` - defaults to `1.5`;
 - `ANDY_OPS_SSH_TIMEOUT` - defaults to `1.2`;
-- `ANDY_OPS_CI01_HOST`, `ANDY_OPS_CI02_HOST`, `ANDY_OPS_CI03_HOST` - SSH aliases;
+- `ANDY_OPS_CI02_HOST`, `ANDY_OPS_CI03_HOST` - existing SSH aliases;
+- `ANDY_OPS_CI01_HOST` - optional private SSH alias, blank until the reinstated physical worker identity and dedicated collector are verified;
 - `ANDY_OPS_CI04_HOST` - optional private SSH alias, blank until independently validated; never falls back to local sampling or an existing alias. Revalidate CI01's existing private alias after reinstall; do not change scheduler membership.
 - `ANDY_OPS_CI_LOG_ROOT` - defaults to `/var/log/andy-ci`;
 - `ANDY_OPS_TOOL_HISTORY` - defaults to the current user's Desktop Commander JSONL history path.
@@ -213,6 +214,10 @@ before the new entry points, and restart only MGMT in an authorized window.
 Restore exact originals and remove only newly added files on regression.
 
 ### COMPUTE update rollout gate (#525)
+
+See [restricted worker collector](worker/README.md) for the exact reviewed
+forced-command artifact and private alias preparation. It is not installed
+by the MGMT installer.
 
 Run the dedicated offline COMPUTE tests and existing MGMT checks on the
 candidate SHA. For deployment, compare the four live entry assets against

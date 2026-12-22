@@ -28,7 +28,7 @@ jobs:
           python-version: '3.12'
       - run: python -B -m unittest discover -s tests -p 'test_tcpbrain_mgmt*.py' -v
       - run: node --check ops/provisioning/andy-ops-panel/tcpbrain-mgmt.js
-      - run: python -B -m unittest discover -s tests -p 'test_andy_ops_panel_compute.py' -v
+      - run: python -B -m unittest discover -s tests -p 'test_andy_ops_panel_compute*.py' -v
       - run: node --test tests/test_andy_ops_panel_compute_ui.cjs
       - run: node --check ops/provisioning/andy-ops-panel/context-performance.js
       - run: bash -n ops/provisioning/andy-ops-panel/install.sh

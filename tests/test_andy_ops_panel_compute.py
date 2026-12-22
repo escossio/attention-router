@@ -1,6 +1,7 @@
 """Synthetic, offline tests of the live COMPUTE projection."""
 from pathlib import Path
 import sys
+import os
 import importlib.util
 import unittest
 from unittest.mock import patch
@@ -38,7 +39,7 @@ class ComputeTest(unittest.TestCase):
     def test_independent_nodes_and_measured_capacity(self):
         self.assertEqual(list(panel.NODES), ["agt", "ci01", "ci02", "ci03", "ci04"])
         with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT):
-            node = panel._sample_node("ci01", panel.NODES["ci01"])
+            node = panel._sample_node("ci01", dict(panel.NODES["ci01"], host="synthetic-ci01"))
         self.assertTrue(node["reachable"])
         self.assertEqual(node["logical_cpus"], 2)
         self.assertEqual(node["memory_total_bytes"], 8192000 * 1024)
@@ -57,6 +58,15 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(node["state"], "UNKNOWN")
         self.assertIsNone(node["sampled_at"])
         self.assertIsNone(node["memory_total_bytes"])
+
+    def test_ci01_unconfigured_is_unknown_without_ssh(self):
+        if not os.environ.get("ANDY_OPS_CI01_HOST"):
+            self.assertEqual(panel.NODES["ci01"]["host"], "")
+        with patch.object(panel, "_run_snapshot") as run:
+            node = panel._sample_node("ci01", dict(panel.NODES["ci01"], host=""))
+        run.assert_not_called()
+        self.assertEqual(node["state"], "UNKNOWN")
+        self.assertIsNone(node["logical_cpus"])
 
     def test_identical_alias_is_rejected(self):
         cfg = {"label": "CI04", "role": "KVM Virtualized Worker", "host": panel.NODES["ci03"]["host"]}
@@ -99,7 +109,7 @@ class ComputeTest(unittest.TestCase):
     def test_distinct_identities_are_not_published_and_missing_identity_is_unknown(self):
         cfg = {"label":"CI04", "role":"worker", "host":"alias-two"}
         with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT):
-            good = panel._sample_node("ci01", panel.NODES["ci01"])
+            good = panel._sample_node("ci01", dict(panel.NODES["ci01"], host="synthetic-ci01"))
         with patch.object(panel, "_run_snapshot", return_value=SNAPSHOT.replace("000000000001","000000000002")):
             good2 = panel._sample_node("ci04", cfg)
         result = panel._reconcile_node_identities([good,good2])

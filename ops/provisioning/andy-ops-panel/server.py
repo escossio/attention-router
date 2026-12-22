@@ -72,7 +72,7 @@ FRAME_SOURCES = sorted(
 
 NODES = {
     "agt": {"label": "AGT", "role": "CONTROL PLANE", "host": None},
-    "ci01": {"label": "CI01", "role": "Physical Worker", "host": os.environ.get("ANDY_OPS_CI01_HOST", "ci01")},
+    "ci01": {"label": "CI01", "role": "Physical Worker", "host": os.environ.get("ANDY_OPS_CI01_HOST", "").strip()},
     "ci02": {"label": "CI02", "role": "WORKER", "host": os.environ.get("ANDY_OPS_CI02_HOST", "ci02")},
     "ci03": {"label": "CI03", "role": "KVM Virtualized Worker", "host": os.environ.get("ANDY_OPS_CI03_HOST", "ci03")},
     "ci04": {"label": "CI04", "role": "KVM Virtualized Worker", "host": os.environ.get("ANDY_OPS_CI04_HOST", "").strip()},
