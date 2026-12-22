@@ -1,6 +1,9 @@
 """Offline synthetic proof; no GitHub, Docker, or provider use."""
 import importlib.util
 import json
+import os
+import sys
+import time
 from pathlib import Path
 import tempfile
 import tomllib
@@ -198,6 +201,117 @@ class TestController(unittest.TestCase):
             m.Journal(self.tmp.name)
 
 
+    def test_warning_receipt_not_model_text(self):
+        expected={"code":"code_mode_host_disabled_fail_closed","message_sha256":m.CODE_MODE_WARNING_SHA}
+        self.runner.result["warnings"]=[expected]
+        self.runner.result["model_text"]="PRIVATE_MODEL_OUTPUT"
+        self.assertEqual(self.ctl.tick(True),"ok")
+        body=self.gh.comments[536][-1]["body"]
+        self.assertIn(expected["code"],body)
+        self.assertNotIn("PRIVATE_MODEL_OUTPUT",body)
+        self.assertNotIn(m.CODE_MODE_WARNING,body)
+
+    def test_native_operational_gate_and_dry_run(self):
+        runner=m.NativeRunner(self.gh,{"dedicated":"/fake","credential_boundary":"approved","enable":True},self.j.root)
+        self.ctl.runner=runner
+        self.assertEqual(self.ctl.tick(False),"eligible_dry_run")
+        self.assertFalse(self.gh.writes)
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
+        self.assertFalse(self.gh.writes)
+        with self.assertRaises(m.Blocked):
+            runner.run("andy-doc-"+"a"*32,{},90,lambda:None)
+        with self.assertRaises(m.Blocked):
+            runner.abort("andy-doc-"+"a"*32)
+
+    def test_native_candidate_synthetic_lifecycle(self):
+        # Invoke only the private, non-dispatchable adapter with an offline backend.
+        self.gh.documents=lambda sha,folder: [((folder/path).parent.mkdir(parents=True,exist_ok=True),
+            (folder/path).write_text("fixed "+path)) for path in m.DOCS]
+        runner=m.NativeRunner(self.gh,{"dedicated":"/fake"},self.j.root)
+        ctx=m.task_context(536,SHA,{"comment_id":12,"synthetic_id":"ANDY-PILOTO-TEST-536"})
+        counts={"guard":0,"backend":0}
+        def guard():counts["guard"]+=1
+        def success(directory,dedicated,context,seconds,check):
+            counts["backend"]+=1
+            self.assertEqual(context,ctx)
+            self.assertEqual(dedicated,"/fake")
+            self.assertTrue(1<=seconds<=90)
+            self.assertIn("fixed README.md",(directory/"prompt.txt").read_text())
+            self.assertEqual(json.loads((directory/"schema.json").read_text()),m.output_schema())
+            check()
+            return {"outcome":"ok","exit":0,"cleanup_confirmed":True}
+        name="andy-doc-"+"b"*32
+        self.assertEqual(runner._candidate(name,ctx,90,guard,success)["outcome"],"ok")
+        runner.abort(name)
+        self.assertEqual(counts["backend"],1)
+        with self.assertRaises(FileExistsError):
+            runner._candidate(name,ctx,90,guard,success)
+        self.assertEqual(counts["backend"],1)
+        def failed_cleanup(*args):return {"outcome":"ok","exit":0,"cleanup_confirmed":False}
+        name="andy-doc-"+"c"*32
+        with self.assertRaises(m.Blocked):
+            runner._candidate(name,ctx,90,guard,failed_cleanup)
+        with self.assertRaises(m.Blocked):runner.abort(name)
+        def timeout(*args):return {"outcome":"timeout","exit":-9,"cleanup_confirmed":True}
+        name="andy-doc-"+"d"*32
+        self.assertEqual(runner._candidate(name,ctx,90,guard,timeout)["outcome"],"timeout")
+        runner.abort(name)
+
+    def test_native_revocation_and_projection_warning_sanitization(self):
+        self.gh.documents=lambda sha,folder: [((folder/path).parent.mkdir(parents=True,exist_ok=True),
+            (folder/path).write_text("fixed")) for path in m.DOCS]
+        runner=m.NativeRunner(self.gh,{"dedicated":"/fake"},self.j.root)
+        ctx=m.task_context(536,SHA,{"comment_id":12,"synthetic_id":"ANDY-PILOTO-TEST-536"})
+        switched={"revoked":False,"called":0}
+        def guard():
+            if switched["revoked"]:raise m.Blocked("revoked")
+        def revoked(directory,dedicated,context,seconds,check):
+            switched["called"]+=1
+            switched["revoked"]=True
+            check()
+            self.fail("continued after revocation")
+        name="andy-doc-"+"e"*32
+        with self.assertRaises(m.Blocked):
+            runner._candidate(name,ctx,90,guard,revoked)
+        with self.assertRaises(m.Blocked):runner.abort(name)
+        self.assertEqual(switched["called"],1)
+        self.assertEqual(m.sanitize_warnings([{"code":"arbitrary","message":"secret"}]),[])
+        expected={"code":"code_mode_host_disabled_fail_closed","message_sha256":m.CODE_MODE_WARNING_SHA}
+        self.assertEqual(m.sanitize_warnings([expected]),[expected])
+        self.assertEqual(m.sanitize_warnings([expected,expected]),[])
+
+
+    @unittest.skipUnless(hasattr(os,"pidfd_open") and Path("/proc/self").is_dir(), "native Linux identity")
+    def test_native_capture_real_synthetic_process(self):
+        spec=importlib.util.spec_from_file_location("native_harness",Path(__file__).parents[1]/"ops/github-orchestrator/native_harness.py")
+        native=importlib.util.module_from_spec(spec);spec.loader.exec_module(native)
+        root=Path(self.tmp.name)
+        check=lambda:None
+        def run(label,script,timeout=5,guard=check):
+            return native.capture_process([sys.executable,"-c",script],root,label,sys.executable,
+                time.monotonic()+8,guard,lambda:None,timeout)
+        ok=run("capture-positive","print('fixture')")
+        self.assertEqual(ok["exit"],0)
+        self.assertIsNone(ok["reason"])
+        excessive=run("capture-excess","import os;\nwhile True: os.write(1,b'x'*65536)")
+        self.assertEqual(excessive["reason"],"output_limit")
+        self.assertTrue(excessive["actual_pid_observed"] and excessive["identity_gone"])
+        self.assertLessEqual((root/"capture-excess.stdout").stat().st_size,262144)
+        timeout=run("capture-timeout","import time;time.sleep(30)",.25)
+        self.assertEqual(timeout["reason"],"timeout")
+        self.assertTrue(timeout["actual_pid_observed"] and timeout["identity_gone"])
+        count=0
+        def revoke():
+            nonlocal count
+            count+=1
+            if count>1:raise m.Blocked("synthetic_revoke")
+        with self.assertRaises(m.Blocked):
+            run("capture-revoke","import os,time;print(os.getpid(),flush=True);time.sleep(30)",guard=revoke)
+        pid=int((root/"capture-revoke.stdout").read_text())
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+
+
 class TestPagination(unittest.TestCase):
     def test_many(self):
         def get(cursor):
@@ -208,6 +322,7 @@ class TestPagination(unittest.TestCase):
     def test_partial(self):
         with self.assertRaises(m.Blocked):
             list(m.pages(lambda _: {"nodes":[1], "pageInfo":{"hasNextPage":True, "endCursor":"x"}}))
+
 
 
 class TestCorrections(unittest.TestCase):
@@ -244,16 +359,60 @@ class TestCorrections(unittest.TestCase):
         self.assertIn(SHA, prompt)
         body = {**ctx, "entry_preflight":"read main", "claim_record":"record authorization",
                 "audit_return":"return evidence", "state_vs_authority":"status is not authority"}
-        def stream(answer, item_type="agent_message"):
-            return ("\n".join(json.dumps(e) for e in [
-                {"type":"thread.started"},
+        def events(answer, item_type="agent_message"):
+            return [
+                {"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"},
                 {"type":"turn.started"},
-                {"type":"item.completed","item":{"type":item_type,"text":json.dumps(answer)}},
-                {"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":3,"secret":"omit"}}])).encode()
-        self.assertEqual(m.parse_events(stream(body),ctx,0), {"outcome":"ok","exit":0,"usage":{"input_tokens":11,"output_tokens":3}})
-        self.assertEqual(m.parse_events(stream({**body,"issue":537}),ctx,0)["outcome"],"invalid_output")
-        self.assertEqual(m.parse_events(stream(body,"command_execution"),ctx,0)["outcome"],"invalid_output")
-        self.assertEqual(m.parse_events(b'{"type":"turn.failed"}',ctx,1)["outcome"],"failed")
+                {"type":"item.completed","item":{"id":"item_0","type":item_type,"text":json.dumps(answer)}},
+                {"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":3,
+                    "cached_input_tokens":0,"cache_write_input_tokens":0,"reasoning_output_tokens":0}}]
+        def stream(es):
+            return ("\n".join(json.dumps(e) for e in es)+"\n").encode()
+        good=events(body)
+        self.assertEqual(m.parse_events(stream(good),ctx,0), {"outcome":"ok","exit":0,
+            "usage":{"input_tokens":11,"output_tokens":3,"cached_input_tokens":0,"reasoning_output_tokens":0}})
+        warning={"type":"item.completed","item":{"type":"error","id":"item_0",
+            "message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."}}
+        warning_message=warning["item"]["message"]
+        cases={
+            "historic_warning":good[:1]+[warning]+good[1:],
+            "near_warning":good[:1]+[{**warning,"item":{**warning["item"],"message":warning_message+" "}}]+good[1:],
+            "repeated_warning":good[:1]+[warning,warning]+good[1:],
+            "late_warning":good[:2]+[warning]+good[2:],
+            "other_error":good[:1]+[{"type":"error","message":"generic failure"}]+good[1:],
+            "tool":events(body,"command_execution"),
+            "unknown_event":good[:2]+[{"type":"unknown"}]+good[2:],
+            "bad_context":events({**body,"issue":537}),
+            "warning_as_model_output":good[:2]+[{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":warning_message}}]+good[3:],
+            "duplicate_thread":good[:1]+good,
+            "duplicate_turn":good[:2]+good[1:],
+            "duplicate_message":good[:3]+good[2:],
+            "incomplete":good[:-1],
+            "reordered":[good[1],good[0],*good[2:]],
+            "extra_field":[{**good[0],"unexpected":True},*good[1:]],
+            "invalid_usage":[*good[:3],{**good[3],"usage":{**good[3]["usage"],"input_tokens":-1}}],
+            "event_after_turn":good+[{"type":"turn.started"}],
+        }
+        for label,es in cases.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(m.parse_events(stream(es),ctx,0)["outcome"],"ok")
+        # Exact local warning, before turn, with trusted pin, and unique item id.
+        warned=good[:1]+[warning]+[good[1],{**good[2],"item":{**good[2]["item"],"id":"item_1"}},good[3]]
+        accepted=m.parse_events(stream(warned),ctx,0,client_pin=m.CLIENT_PIN)
+        self.assertEqual(accepted["outcome"],"ok")
+        self.assertEqual(accepted["warnings"],[{"code":"code_mode_host_disabled_fail_closed","message_sha256":m.CODE_MODE_WARNING_SHA}])
+        self.assertNotEqual(m.parse_events(stream(warned),ctx,0,client_pin=("wrong",))["outcome"],"ok")
+        for label,es in cases.items():
+            if label != "historic_warning":
+                with self.subTest(pinned=label):
+                    self.assertNotEqual(m.parse_events(stream(es),ctx,0,client_pin=m.CLIENT_PIN)["outcome"],"ok")
+        self.assertNotEqual(m.parse_events(stream(warned),ctx,1,client_pin=m.CLIENT_PIN)["outcome"],"ok")
+        self.assertNotEqual(m.parse_events(stream(warned),ctx,0,"timeout",client_pin=m.CLIENT_PIN)["outcome"],"ok")
+        self.assertEqual(m.parse_events(stream(good),ctx,0,"timeout")["outcome"],"timeout")
+        self.assertEqual(m.parse_events(stream(good),ctx,1)["outcome"],"failed")
+        self.assertEqual(m.parse_events(stream(good)[:-1],ctx,0)["outcome"],"invalid_output")
+        self.assertEqual(m.parse_events(b"x"*(m.MAX_EVENT_BYTES+1),ctx,0)["outcome"],"invalid_output")
+        self.assertEqual(m.parse_events(b'{"type":"turn.failed"}\n',ctx,1)["outcome"],"failed")
 
     def test_no_auth_mount_or_login(self):
         runner = m.ContainerRunner(None, {"isolation_reviewed":True,"codex_home":"/fake"}, None)

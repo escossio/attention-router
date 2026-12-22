@@ -250,38 +250,115 @@ def output_schema():
         "additionalProperties": False}
 
 
-def parse_events(raw, context, rc, outcome=None):
-    """Parse actual CLI JSONL format; no model text is returned to GitHub."""
-    usage, final, turns, starts, messages = None, None, 0, 0, 0
+MAX_EVENT_BYTES = 256 * 1024
+# Reviewed upstream rust-v0.172.0 (3d86e43b075adeba2193ec5c22ac92f55afd82e6).
+# Only this trusted executable, sandbox and effective base profile may admit
+# the pre-turn local warning. Model output never supplies this identity.
+CLIENT_PIN = (
+    "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d",
+    "573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
+    "14a9d41a39cef770560d57a4b45f219d00c03114c404c9ba324a7a694a8f8164",
+)
+CODE_MODE_WARNING = ("Code Mode is unavailable because code-mode host is disabled. "
+                     "Code mode will fail closed; enable `features.code_mode_host` "
+                     "and install `codex-code-mode-host`.")
+CODE_MODE_WARNING_SHA = "098e801ebc95c9c7312a945849442846324dcf639365a297313248993822711b"
+EVENT_USAGE_KEYS = {"input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                    "output_tokens", "reasoning_output_tokens"}
+
+
+def strict_json(text):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError("duplicate_json_key")
+            result[key] = value
+        return result
+    def invalid_constant(_):
+        raise ValueError("invalid_json_constant")
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def parse_events(raw, context, rc, outcome=None, *, client_pin=None):
+    """Pin-compatible success subset of Codex 0.172.0 exec JSONL; fail closed.
+
+    The official CLI emits agent/reasoning items only at completion. The one
+    reviewed local pre-turn fail-closed warning is admissible only with verified
+    client pin and exact phase/schema/text. Other warnings/errors are rejected.
+    """
+    usage, final, phase, ids, warnings = None, None, "initial", set(), []
     try:
-        for line in raw.decode().splitlines():
-            event = json.loads(line)
+        if not isinstance(raw, bytes) or len(raw) > MAX_EVENT_BYTES or not raw.endswith(b"\n"):
+            raise ValueError("event_stream_boundary")
+        if set(context) != {"issue", "sha", "authorization_id", "objective", "synthetic_id"}:
+            raise ValueError("context_keys")
+        if (type(context["issue"]) is not int or type(context["authorization_id"]) is not int
+                or not SHA.fullmatch(context["sha"]) or context["objective"] != OBJECTIVE
+                or not SYNTHETIC_ID.fullmatch(context["synthetic_id"])):
+            raise ValueError("context_fields")
+        for line in raw.decode("utf-8").splitlines():
+            event = strict_json(line)
             if not isinstance(event, dict):
                 raise ValueError("event")
             kind = event.get("type")
             if kind in ("turn.failed", "error"):
                 outcome = outcome or "failed"
-            if kind == "turn.started":
-                starts += 1
-            if kind == "turn.completed":
-                turns += 1
-                usage = event.get("usage")
-            if kind in ("item.started", "item.completed", "item.updated"):
-                item = event.get("item", {})
-                # No tools expected in the data-only design.
-                if item.get("type") not in ("agent_message", "reasoning"):
-                    outcome = outcome or "invalid_output"
-                if kind == "item.completed" and item.get("type") == "agent_message":
-                    messages += 1
-                    final = json.loads(item["text"])
+                raise ValueError("client_error")
+            if kind == "thread.started":
+                if phase != "initial" or set(event) != {"type", "thread_id"}:
+                    raise ValueError("thread")
+                thread_id = event["thread_id"]
+                if not isinstance(thread_id, str) or str(uuid.UUID(thread_id)) != thread_id:
+                    raise ValueError("thread_id")
+                phase = "thread"
+            elif kind == "turn.started":
+                if phase != "thread" or set(event) != {"type"}:
+                    raise ValueError("turn_start")
+                phase = "turn"
+            elif kind == "item.completed":
+                if (phase == "thread" and not warnings and client_pin == CLIENT_PIN
+                        and set(event) == {"type", "item"}
+                        and event["item"] == {"id": "item_0", "type": "error", "message": CODE_MODE_WARNING}
+                        and digest(CODE_MODE_WARNING) == CODE_MODE_WARNING_SHA):
+                    warnings.append({"code": "code_mode_host_disabled_fail_closed",
+                                     "message_sha256": CODE_MODE_WARNING_SHA})
+                    ids.add("item_0")
+                    continue
+                if phase != "turn" or set(event) != {"type", "item"}:
+                    raise ValueError("item_phase")
+                item = event["item"]
+                if not isinstance(item, dict) or set(item) != {"id", "type", "text"}:
+                    raise ValueError("item_schema")
+                item_id = item["id"]
+                if not isinstance(item_id, str) or not re.fullmatch(r"item_[0-9]+", item_id) or item_id in ids:
+                    raise ValueError("item_id")
+                ids.add(item_id)
+                if not isinstance(item["text"], str) or item["type"] not in ("reasoning", "agent_message"):
+                    raise ValueError("item_type")
+                if item["type"] == "agent_message":
+                    final = strict_json(item["text"])
+                    phase = "message"
+            elif kind == "turn.completed":
+                if phase != "message" or set(event) != {"type", "usage"}:
+                    raise ValueError("turn_end")
+                usage = event["usage"]
+                if (not isinstance(usage, dict) or set(usage) != EVENT_USAGE_KEYS
+                        or any(type(v) is not int or v < 0 for v in usage.values())):
+                    raise ValueError("usage")
+                phase = "complete"
+            else:
+                raise ValueError("unsupported_event")
+        valid = (phase == "complete" and isinstance(final, dict)
+                 and set(final) == set(output_schema()["required"])
+                 and all(type(final[k]) is type(v) and final[k] == v for k, v in context.items())
+                 and all(isinstance(final[k], str) and 0 < len(final[k]) <= 3000
+                         for k in ("entry_preflight", "claim_record", "audit_return", "state_vs_authority")))
     except (ValueError, UnicodeError, KeyError, TypeError, AttributeError):
-        outcome = outcome or "invalid_output"
-    valid = (isinstance(final, dict) and set(final) == set(output_schema()["required"])
-             and all(type(final[k]) is type(v) and final[k] == v for k, v in context.items())
-             and all(isinstance(final[k], str) and 0 < len(final[k]) <= 3000
-                     for k in ("entry_preflight", "claim_record", "audit_return", "state_vs_authority")))
-    return {"outcome": outcome or ("failed" if rc else "ok" if valid and starts == turns == messages == 1 else "invalid_output"),
-            "exit": rc, "usage": sanitize_usage(usage)}
+        valid = False
+    # A nonzero process exit cannot be excused by a valid-looking message.
+    return {"outcome": outcome or ("failed" if type(rc) is not int or rc else "ok" if valid else "invalid_output"),
+            "exit": rc, "usage": sanitize_usage(usage), **({"warnings": warnings} if warnings else {})}
 
 
 def sanitize_usage(usage):
@@ -514,13 +591,14 @@ class Controller:
             log = log if isinstance(log, str) and DIGEST.fullmatch(log) else None
             usage = receipt.get("usage")
             usage = sanitize_usage(usage)
+            warnings = sanitize_warnings(receipt.get("warnings"))
             duration = round(time.monotonic()-start, 3)
             body = (f"EXECUÇÃO — AGUARDANDO AUDITORIA — #{n}\n"
                     f"SHA: {sha}; resultado: {outcome}; rc: {rc}; duração: {time.monotonic()-start:.1f}s; "
-                    f"hash do log privado: {log}; tokens observados: {json.dumps(usage)}. "
+                    f"hash do log privado: {log}; tokens observados: {json.dumps(usage)}; avisos: {json.dumps(warnings)}. "
                     "Sem inferência de cobrança. Sem aprovação, merge ou deploy automático. "
                     "Auditoria: verificar evidência privada e decidir continuidade; nova execução exige nova decisão.")
-            self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage)
+            self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage, warnings=warnings)
             self.return_result(key, self.j.data[key])
             self.publish("idle")
             return outcome
@@ -587,6 +665,81 @@ class ContainerRunner:
             raise Blocked("worker_not_stopped")
 
 
+class NativeRunner:
+    """Native candidate wired into controller, but not dispatchable.
+
+    Removing the hard gate requires a separately audited code change.
+    No config value can arm this candidate. The private candidate path is
+    exercised by offline synthetic backends; the real boundary is imported
+    only there, never by dry-run or preflight.
+    """
+    def __init__(self, gh, config, root):
+        self.gh, self.config, self.root = gh, config, Path(root)
+        self.uncertain, self.cleaned = set(), set()
+
+    def preflight(self):
+        raise Blocked("native_runner_pending_explicit_audit")
+
+    def run(self, name, context, seconds, guard):
+        self.preflight()
+        # Deliberately unreachable in the current candidate.
+        from native_harness import run_candidate
+        return self._candidate(name, context, seconds, guard, run_candidate)
+
+    def _candidate(self, name, context, seconds, guard, backend):
+        if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
+            raise Blocked("invalid_worker_identity")
+        if type(seconds) is not int or not 1 <= seconds <= 120:
+            raise Blocked("invalid_worker_window")
+        started = time.monotonic()
+        self.cleaned.add(name)  # this instance has not launched it
+        guard()
+        directory = self.root / name
+        directory.mkdir(mode=0o700)  # no reuse after any uncertain launch
+        guard()
+        self.gh.documents(context["sha"], directory / "documents")
+        docs = {path: (directory / "documents" / path).read_text() for path in DOCS}
+        prompt = documentary_prompt(context, docs)
+        (directory / "prompt.txt").write_text(prompt)
+        (directory / "prompt.txt").chmod(0o600)
+        (directory / "schema.json").write_text(json.dumps(output_schema()))
+        (directory / "schema.json").chmod(0o644)  # read-only bind, private parent
+        guard()
+        self.cleaned.discard(name)
+        self.uncertain.add(name)
+        try:
+            remaining = int(seconds - (time.monotonic() - started))
+            if remaining < 1:
+                raise Blocked("native_window_elapsed")
+            result = backend(directory, self.config["dedicated"], context, remaining, guard)
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            # Do not turn a cleanup or revocation failure into an accepted result.
+            raise Blocked("native_execution_or_cleanup_unconfirmed") from exc
+        if not isinstance(result, dict) or result.get("cleanup_confirmed") is not True:
+            raise Blocked("native_cleanup_unconfirmed")
+        self.uncertain.discard(name)
+        self.cleaned.add(name)
+        guard()
+        if time.monotonic() - started > seconds:
+            return {**result, "outcome": "timeout"}
+        return result
+
+    def abort(self, name):
+        # No implicit recovery by PID/name, nor Docker fallback. The integrated
+        # native path cannot launch today. An uncertain identity remains blocked.
+        if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
+            raise Blocked("invalid_worker_identity")
+        if name in self.cleaned and name not in self.uncertain:
+            return
+        raise Blocked("native_reconciliation_requires_verified_identity")
+
+
+def sanitize_warnings(warnings):
+    expected = {"code": "code_mode_host_disabled_fail_closed",
+                "message_sha256": CODE_MODE_WARNING_SHA}
+    return [expected] if warnings == [expected] else []
+
+
 def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, sleep=time.sleep, stopped=lambda: False):
     """One explicit pilot window. Never repeat a live attempt or start a daemon."""
     if type(seconds) is not int or not 1 <= seconds <= 900 or len(controller.c["pilots"]) != 1:
@@ -645,7 +798,7 @@ def main():
     try:
         github = GitHub(config)
         projection = Projection(args.projection_dir, journal.root) if args.projection_dir else None
-        controller = Controller(github, journal, config, ContainerRunner(github, config["worker"], journal.root),
+        controller = Controller(github, journal, config, NativeRunner(github, config["worker"], journal.root),
                                 projection=projection, mode="isolated_pilot" if live else "dry_run")
         stop_requested = False
         def request_stop(*_):

@@ -440,3 +440,73 @@ must distinguish a known disabled-feature diagnostic from an actual tool
 surface, without authorizing that feature or relaxing failure handling
 silently. Controller preflight, dispatch, journal and all product code
 remain unchanged; no #538 dispatch or permanent service.
+
+### Ninth focal investigation: verified fail-closed warning and native candidate
+
+Audit decision [7961181431](https://github.com/escossio/attention-router/issues/535#issuecomment-7961181431)
+authorized a narrowly classified local warning, hardened parser, one real
+smoke and, only on success, a blocked native candidate integration.
+
+**Provenance.** Official Codex rust-v0.172.0 commit
+`3d86e43b075adeba2193ec5c22ac92f55afd82e6`:
+[disabled provider](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/code-mode/src/disabled.rs)
+returns the literal disabled-host error; [requested/effective mode](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/tools/mod.rs)
+prioritizes model metadata over feature flags; [warning construction](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/tools/code_mode/mod.rs)
+is emitted once and specifically distinguishes fail-closed from direct-tools
+fallback. [Turn context](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/session/turn_context.rs)
+emits the warning before the turn; [app-server](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server/src/bespoke_event_handling.rs)
+maps it to WarningNotification and [exec JSONL](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/exec/src/event_processor_with_jsonl_output.rs)
+maps that to item.completed / error, not a model message. The exact warning
+hash is `098e801ebc95c9c7312a945849442846324dcf639365a297313248993822711b`.
+
+A supported startup model catalog override was tested with the **unmodified**
+official bundled catalog SHA-256
+`d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068`.
+Both model-selection flags explicitly false and host disabled: the mock for
+gpt-5.5 used direct mode with no warning, **but exposed apply_patch**; that
+configuration is rejected. The mock for gpt-6.2-sol (catalog code_mode_only)
+produced the exact warning and tools=[] in the actual serialized mock
+request. Neither mock contacted the provider. No host installation, model
+metadata editing or tool restoration. The real smoke explicitly selects
+gpt-6.2-sol and pins the unchanged catalog; real request internals are not
+intercepted. Model availability and subscription limits can change.
+
+Parser success is limited to a single thread, one turn, completed
+reasoning/message items with unique IDs and exact schemas, one terminal usage
+record, correct document/context, clean exit and bounded capture. The
+exception is the exact item_0 error between thread.started and turn.started,
+at most once, with verified binary, Bubblewrap and base profile hashes;
+no generic error or model text is exempted. The warning is retained by
+code/hash in the sanitized receipt, journal and return comment. Unknown,
+duplicate, malformed, out-of-phase, tool, nonzero, timeout, context and
+truncated cases fail closed. Offline replay of the preserved v8 raw
+succeeds only with the trusted pin; eleven mutated raw counterexamples fail.
+
+The single new real authenticated smoke completed **16.70 s**, rc 0,
+3416 captured bytes, zero stderr, input 19957/output 565/cached 0/reasoning 0
+reported tokens, state 8486912 bytes in 256 MiB tmpfs. All prior local
+controls passed. Parser returned ok and one sanitized warning, no
+operational tool items; no claim of semantic/human approval. Cleanup
+confirmed; no host mount or remaining UID 53535 process. Evidence
+manifest SHA-256
+`b457f60932688b09b34fafb8f546fadb41221d780deaeb36e24b527bf2b35c0f`.
+
+**Blocked native candidate.** The controller now selects NativeRunner,
+whose preflight unconditionally blocks (regardless of config); dry-run
+never loads or invokes the native harness. The private adapter constructs
+only exact-SHA documents and the typed context, calls a guard before
+preparation/launch/return, and requires confirmed native cleanup. The
+derived native_harness library reuses the demonstrated Pasta/nft,
+pivot_root/tmpfs, credential read-only bind, pinned profile/catalog, CPU,
+memory, file, capture and timeout controls; the real CLI receives a clean
+non-root environment, not the controller's GitHub/SSH credentials. No
+standalone CLI entrypoint or generic enable flag. Unknown recovery identity
+blocks rather than falling back to Docker or killing by name. The existing
+Docker candidate remains for historical comparison, not selected by main.
+Tests cover public gate, dry-run, synthetic adapter, actual local subprocess
+overflow/timeout/revocation, cleanup failure, warning projection and existing
+authorization/window/return cases. The integrated port itself has **not**
+been run against the real provider; the successful smoke precedes it. A
+future audit must assess the integrated environment and crash/recovery
+identity contract (including supervisor loss while helpers exist) before
+any live gate change. No #538 dispatch, #536 change, merge, deploy or service.
