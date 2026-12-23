@@ -161,19 +161,23 @@ class Budget:
         return [r for key, r in j.data.items() if key != WATERMARK]
 
     def observe(self, j, snapshot, now):
-        """Persist every valid-time observation, including a denied one.
-        Equal-second observations use the conservative union; an ambiguous
-        reset or unknown in the same second cannot reopen admission.
+        """Serialize known observations and local acquisition failures.
+        An invalid acquisition uses the local transaction clock, not a
+        claimed provider timestamp. Equal-second evidence cannot reopen it.
         """
         q = public_quota(snapshot, now)
-        if (not isinstance(snapshot, dict) or snapshot.get("source") != SOURCE
-                or not integer(snapshot.get("observed_at"), 0, now)):
-            return "quota_unknown_or_blocked", q
-        stamp = snapshot["observed_at"]
         prior = j.data.get(WATERMARK, {})
         previous = prior.get("snapshot")
         floor = max([prior.get("observed_at", 0)] +
                     [r["observed_at"] for r in self.attempts(j)])
+        if q["status"] != "known":
+            # Do not publish a fabricated provider timestamp. Keep the local
+            # barrier private and never move it backwards on clock rollback.
+            stamp = max(now, floor)
+            if prior.get("observed_at") != stamp or previous != q:
+                j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q)
+            return "quota_unknown_or_blocked", q
+        stamp = q["observed_at"]
         if stamp < floor:
             return "quota_observation_regressed", q
         if stamp == prior.get("observed_at") and previous is not None:
@@ -364,6 +368,8 @@ def public_quota(snapshot, now):
     if not isinstance(snapshot, dict) or snapshot.get("status") != "known" or snapshot.get("source") != SOURCE:
         return unknown
     if not integer(snapshot.get("observed_at")) or not integer(snapshot.get("valid_until")) or not snapshot["observed_at"] <= now < snapshot["valid_until"] <= snapshot["observed_at"] + 300:
+        return unknown
+    if type(snapshot.get("ordinary_allowed")) is not bool:
         return unknown
     windows = snapshot.get("windows")
     if not isinstance(windows, list) or len(windows) != 2:

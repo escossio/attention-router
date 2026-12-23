@@ -876,6 +876,14 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
 
 
 class Controller:
+    def read_quota(self):
+        # Reader failure is an unavailable acquisition, not a provider
+        # observation. Budget persists its local barrier; never log raw errors.
+        try:
+            return self.quota_reader() if self.quota_reader else None
+        except Exception:
+            return None
+
     def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False, budget=None, quota_reader=None):
         self.gh, self.j, self.c, self.runner, self.clock = github, journal, config, runner, clock
         self.projection, self.mode, self.stop = projection, mode, stop
@@ -1131,7 +1139,7 @@ class Controller:
                 # No paid call: the supplied reader must return the official
                 # verified-account snapshot or unknown. Reserve before claim,
                 # authorization consumption, or worker launch.
-                self.quota_snapshot = self.quota_reader() if self.quota_reader else None
+                self.quota_snapshot = self.read_quota()
                 budget_run = str(pilot["comment_id"])
                 reason = self.budget.admit(n, budget_run, "1", "documentary", self.quota_snapshot)
                 if reason != "admitted":
@@ -1172,7 +1180,7 @@ class Controller:
                 raise Blocked("item_drift")
             self.ensure_open_window()
             if self.budget is not None:
-                self.quota_snapshot = self.quota_reader() if self.quota_reader else None
+                self.quota_snapshot = self.read_quota()
                 reason = self.budget.revalidate(n, budget_run, "1", self.quota_snapshot)
                 if reason != "admitted":
                     self.publish("blocked")

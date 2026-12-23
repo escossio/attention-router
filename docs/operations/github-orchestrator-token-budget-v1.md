@@ -96,6 +96,18 @@ negar; uma leitura anterior é recusada, inclusive entre reservas e resets.
 No mesmo segundo, combina-se o maior percentual e o menor prazo e exige-se
 permissão ordinária em ambas. Reset incompatível ou unknown no mesmo
 segundo bloqueia até observação posterior; não inferir ordem inexistente.
+Falha de aquisição (reader ausente, exceção, None, origem, estrutura, prazo
+ou identidade inválidos) persiste uma barreira unknown no mesmo flock,
+com instante local da tentativa de admissão/revalidação, nunca timestamp
+atribuído ao provedor. Usa-se o máximo entre o relógio local e o watermark
+anterior, sem regressão por rollback do relógio. A leitura conhecida anterior
+ou igual não reabre nenhum slot nem após reset; somente observação válida
+inequivocamente posterior pode fazê-lo. A projeção saneada não apresenta
+timestamp fictício do provedor, detalhes de exceções ou saldo; snapshots
+anteriores/iguais à barreira não exibem cota conhecida. Reservas e recibos
+existentes permanecem intactos. A barreira é registrada quando a operação
+adquire o journal; se o lock não está disponível, a própria operação bloqueia
+e não afirma persistência. O contrato não abrange coordenação entre hosts.
 Orçamento global é medido localmente desde época configurada, não saldo
 ChatGPT; não alterar a época para liberar reservas pendentes. Um único
 journal por conta, compartilhado por todos os futuros slots; sem garantia
@@ -127,6 +139,12 @@ identidade confinada, política privada calibrada, resolução de reservas
 incertas e integração de eventos app-server multithread ainda exigem revisão
 prévia ao #554. Nenhum lançamento real, configuração, processo de
 supervisor ou deploy modificado.
+Composição: #552 mantém a saúde/validade independente e seus campos no
+Controller/projeção/leitor MGMT; #553 mantém o orçamento como extensão
+opcional e os recibos anti-replay; #557 mantém o inventário de checks
+nativos completo, sem tolerar duplicatas ou escolher o último check.
+O delta corretivo de aquisição não modifica native_checks nem MGMT.
+Certificação da composição requer SHA novo após base #552 aceita.
 
 Testes focais offline: test_orchestrator_token_budget.py, test_github_orchestrator.py,
 test_orchestrator_mgmt.py e test_orchestrator_mgmt_ui.cjs. Gates pesados

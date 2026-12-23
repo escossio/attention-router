@@ -130,7 +130,8 @@ class TestBudget(unittest.TestCase):
             self.assertEqual(ctl.tick(True),"quota_unknown_or_blocked")
             self.assertFalse(gh.writes)
             self.assertEqual(runner.calls,0)
-            observations=iter([snapshot(),snapshot(95)])
+            self.now += 1
+            observations=iter([snapshot(now=self.now),snapshot(95,self.now)])
             ctl.quota_reader=lambda:next(observations)
             with self.assertRaisesRegex(m.Blocked,"quota_margin"):
                 ctl.tick(True)
@@ -206,6 +207,77 @@ class TestBudget(unittest.TestCase):
             answers=list(pool.map(lambda n:self.ledger().admit(553,str(n),"a","documentary",old),range(6)))
         self.assertEqual(answers,["quota_observation_regressed"]*6)
         self.assertEqual(ledger.projection(old)["active_reservations"],0)
+
+    def test_acquisition_failure_barrier_across_slots_and_reset(self):
+        failures = (None, {}, {"source": "invalid", "observed_at": NOW},
+                    {**snapshot(), "windows": []},
+                    {**snapshot(), "ordinary_allowed": None},
+                    {**snapshot(), "observed_at": NOW + 100},
+                    b.limits(result(), "wrong", "codex", NOW, 20))
+        for i, failure in enumerate(failures):
+            with self.subTest(i=i):
+                self.path = Path(self.tmp.name) / str(i)
+                self.now = NOW
+                ledger = self.ledger()
+                old = snapshot()
+                self.assertEqual(ledger.admit(553,"r","a","documentary",old),"admitted")
+                self.now += 2
+                equal = snapshot(now=self.now)
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    self.assertEqual(pool.submit(ledger.revalidate,553,"r","a",failure).result(),
+                                     "quota_unknown_or_blocked")
+                    answers = list(pool.map(lambda n: self.ledger().admit(
+                        553,str(n),"a","documentary",old),range(4)))
+                self.assertEqual(answers, ["quota_observation_regressed"] * 4)
+                self.assertEqual(ledger.revalidate(553,"r","a",equal),"quota_unknown_or_blocked")
+                self.assertEqual(ledger.projection(old)["quota"]["status"],"unknown")
+                self.assertEqual(ledger.projection(equal)["quota"]["status"],"unknown")
+                self.assertEqual(ledger.projection(old)["active_reservations"],1)
+                self.now += 1
+                self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"admitted")
+                self.now = NOW + 301
+                self.assertEqual(ledger.admit(553,"reset","a","documentary",None),
+                                 "quota_unknown_or_blocked")
+                self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),
+                                 "quota_unknown_or_blocked")
+                self.now += 1
+                self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"admitted")
+
+    def test_acquisition_barrier_survives_clock_rollback(self):
+        ledger = self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.now += 5
+        self.assertEqual(ledger.revalidate(553,"r","a",None),"quota_unknown_or_blocked")
+        self.now -= 2
+        self.assertEqual(ledger.revalidate(553,"r","a",None),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"quota_observation_regressed")
+        self.now = NOW + 5
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        self.now += 1
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"admitted")
+
+    def test_controller_reader_exception_is_unknown_and_durable(self):
+        gh, runner = GH(), Runner()
+        c = {"repo":"escossio/attention-router","authority":OWNER,"pilots":{
+            str(n):{"repo":"escossio/attention-router","comment_id":n,
+            "body_sha256":m.digest(approval(n)["body"]),"max_seconds":30,
+            "synthetic_id":"ANDY-PILOTO-TEST-"+str(n)} for n in gh.rows}}
+        j = m.Journal(Path(self.tmp.name)/"control")
+        ledger = self.ledger()
+        def unavailable():
+            raise OSError("PRIVATE_READER_DETAIL")
+        try:
+            self.assertEqual(ledger.admit(553,"old","a","documentary",snapshot()),"admitted")
+            self.now += 1
+            ctl = m.Controller(gh,j,c,runner,budget=ledger,quota_reader=unavailable)
+            self.assertEqual(ctl.tick(True),"quota_unknown_or_blocked")
+            self.assertEqual(ledger.revalidate(553,"old","a",snapshot()),"quota_observation_regressed")
+            self.assertNotIn("PRIVATE_READER_DETAIL",json.dumps(ledger.projection(snapshot())))
+            self.assertEqual(ledger.projection(snapshot())["quota"]["status"],"unknown")
+            self.assertEqual(runner.calls,0)
+            self.assertFalse(gh.writes)
+        finally:
+            j.close()
 
     def test_equal_timestamp_never_reopens_quota(self):
         ledger=self.ledger()
