@@ -400,7 +400,9 @@ def scheduler_environment(tmp_path, busy):
     registry = tmp_path / "registry.py"
     registry.write_text("""import sys
 cmd=sys.argv[3]
-if cmd in ('list-workers','field'):
+if cmd=='selection-policy':
+    print('legacy')
+elif cmd in ('list-workers','field'):
     print('ci03')
 elif cmd=='snapshot':
     print('{"hosts": []}')

@@ -591,6 +591,7 @@ def test_reprofile_binds_streamed_durations_to_exact_selection(tmp_path, monkeyp
     (tmp_path / "capacity.json").write_text('{"pytest_full_seconds":{"ci03":1}}')
     (tmp_path / "registry.py").write_text(
         'import sys\ncommand=sys.argv[3]\n'
+        'if command == "selection-policy": print("legacy")\n'
         'if command == "list-workers": print("ci03")\n'
         'if command == "field": print("synthetic-worker")\n',
     )

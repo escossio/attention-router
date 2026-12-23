@@ -12,6 +12,10 @@ SSH_BIN="${ANDY_CI_SSH_BIN:-ssh}"
 SCP_BIN="${ANDY_CI_SCP_BIN:-scp}"
 CAPACITY_WAIT_SECONDS="${ANDY_CI_CAPACITY_WAIT_SECONDS:-300}"
 PERSISTENT_JOB="${ANDY_CI_PERSISTENT_JOB:-0}"
+SELECTION_REQUEST="${ANDY_CI_SELECTION_MODE:-auto}"
+SUITE_CONFIG="${ANDY_CI_SUITE_CONFIG:-}"
+case "$SELECTION_REQUEST" in auto|legacy|shadow|explicit) ;; *) exit 64 ;; esac
+
 if [[ "$PERSISTENT_JOB" == 1 ]]; then CAPACITY_WAIT_SECONDS=0; fi
 
 capacity_pending() {
@@ -98,6 +102,37 @@ set_health() {
   registry set-health --host-id "$1" --state "$2" --reason "$3"
 }
 
+# The same persisted policy controls official manual and publisher entrypoints.
+POLICY="$(registry selection-policy)" || exit 70
+case "$POLICY" in legacy|explicit) ;; *) echo CI_INVALID_SELECTION_POLICY; exit 70 ;; esac
+SELECTION_MODE="$POLICY"
+if [[ "$SELECTION_REQUEST" == shadow ]]; then
+  SELECTION_MODE=shadow
+elif [[ "$SELECTION_REQUEST" != auto && "$SELECTION_REQUEST" != "$POLICY" ]]; then
+  echo CI_SELECTION_POLICY_MISMATCH
+  exit 70
+fi
+
+STRICT_SSH=()
+[[ "$SELECTION_MODE" != explicit ]] || STRICT_SSH=(-o StrictHostKeyChecking=yes)
+
+dispatch_worker() {
+  local worker="$1" target="$2" remote_command="$3"
+  if [[ "$SELECTION_MODE" == explicit ]]; then
+    registry dispatch-suite --repository attention-router --suite postgres --sha "$SHA" \
+      --host-id "$worker" --postgres-worker "$POSTGRES_WORKER" --config "$SUITE_CONFIG" \
+      --ssh-bin "$SSH_BIN" --remote-command "$remote_command"
+  else
+    "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" "$remote_command"
+  fi
+}
+
+if [[ "$SELECTION_MODE" == shadow ]]; then
+  registry list-suite-workers --repository attention-router --suite postgres
+  echo CI_SELECTION_SHADOW_NO_DISPATCH
+  exit 69
+fi
+
 mapfile -t POSTGRES_CAPABLE_WORKERS < <(
   registry list-workers --capability postgres-worker
 )
@@ -141,7 +176,7 @@ probe_dependency() {
 
   local target
   target="$(host_target "$host")"
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" 'true' >/dev/null 2>&1; then
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" 'true' >/dev/null 2>&1; then
     PROBED_DEPENDENCIES[$host]=READY
     set_health "$host" READY "ssh_ready"
     return 0
@@ -165,14 +200,14 @@ probe_worker() {
 
   local target
   target="$(host_target "$worker")"
-  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
       'test -x /srv/andy-ci/bin/andy-ci-run && docker info >/dev/null' \
       >/dev/null 2>&1; then
     set_health "$worker" UNAVAILABLE "worker_preflight_failed"
     return 1
   fi
 
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
       'flock -n /srv/andy-ci/worker.lock -c true' >/dev/null 2>&1; then
     set_health "$worker" READY "worker_ready"
     return 0
@@ -246,7 +281,7 @@ discover_postgres_files() {
       target="$(host_target "$worker")"
       raw="$RUN_DIR/discovery-${worker}.txt"
       # Worker executor owns its own flock; discovery must not nest it.
-      if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+      if dispatch_worker "$worker" "$target" \
           "$remote_cmd" >"$raw" 2>/dev/null; then
         if python3 "$BASE/bin/parse-postgres-discovery.py" \
             --sha "$SHA" --log "$raw" \
@@ -258,6 +293,10 @@ discover_postgres_files() {
         echo "CI_DISTRIBUTED_DISCOVERY_INVALID worker=$worker"
         set_health "$worker" DEGRADED invalid_discovery_manifest
         TERMINAL_REASON=DISCOVERY_MANIFEST_INVALID
+        return 70
+      fi
+      if grep -Fxq CI_GROUP_UNRECONCILED "$raw"; then
+        TERMINAL_REASON=GROUP_UNRECONCILED
         return 70
       fi
       if grep -q '^CI_STATUS=FAIL$' "$raw"; then
@@ -438,7 +477,7 @@ while [[ -s "$PENDING" ]]; do
 
     manifest="$WAVE_DIR/targets-$worker.txt"
     { printf 'sha=%s\n' "$SHA"; cat "$shard"; } > "$manifest"
-    if ! "$SCP_BIN" -q -o BatchMode=yes -o ConnectTimeout=5 \
+    if ! "$SCP_BIN" -q -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" \
         "$manifest" "$target:$remote" >/dev/null 2>&1; then
       set_health "$worker" UNAVAILABLE "shard_copy_failed"
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -450,14 +489,14 @@ while [[ -s "$PENDING" ]]; do
 
     (
       set +e
-      "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+      dispatch_worker "$worker" "$target" \
         "ANDY_CI_PYTEST_TARGETS_FILE='$remote' \
          ANDY_CI_POSTGRES_SELECTION_SHA256='$SELECTION_SHA' \
          /srv/andy-ci/bin/andy-ci-run '$SHA' postgres" \
         >"$log" 2>&1
       rc=$?
       echo "$rc" > "$WAVE_DIR/${worker}.rc"
-      "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+      "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
         "rm -f '$remote'" >/dev/null 2>&1 || true
       exit "$rc"
     ) &
@@ -477,6 +516,7 @@ while [[ -s "$PENDING" ]]; do
     passed="$(sed -n 's/^CI_POSTGRES_PASSED_TEST_COUNT=//p' "$log")"
     passed="${passed:-0}"
     classification="$(classify_attempt "$rc" "$log" "$files" "$passed")"
+    if grep -Fxq CI_GROUP_UNRECONCILED "$log"; then classification=GROUP_UNRECONCILED; fi
     if [[ "$classification" != PASS ]]; then passed=0; fi
 
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -492,6 +532,9 @@ while [[ -s "$PENDING" ]]; do
         set_health "$worker" DEGRADED "worker_busy"
         REQUEUED_FILES=$((REQUEUED_FILES + files))
         DEGRADED=1
+        ;;
+      GROUP_UNRECONCILED)
+        TERMINAL_FAILURE=1
         ;;
       WORKER_LOST|INFRA_ERROR)
         set_health "$worker" UNAVAILABLE "${classification,,}"

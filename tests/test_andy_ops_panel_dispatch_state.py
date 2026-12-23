@@ -100,6 +100,7 @@ def test_scheduler_persists_early_failure_summary(tmp_path, monkeypatch, reason,
     registry = tmp_path / "registry.py"
     registry.write_text(
         "import sys\n"
+        "if sys.argv[3] == 'selection-policy': print('legacy')\n"
         "if sys.argv[3] == 'list-workers': print('ci03')\n"
         "if sys.argv[3] == 'field': print('synthetic-worker')\n",
     )
