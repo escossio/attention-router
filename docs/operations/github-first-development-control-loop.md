@@ -91,7 +91,7 @@ assunção, decisão e evidências. A projeção indica quem deve agir:
 
 | Status | Encaminhamento |
 | --- | --- |
-| Planejado | Backlog; não presume autorização. |
+| Planejado | Backlog ou dependência registrada pela auditoria, com condição de retomada; não presume autorização. |
 | Fila de execução | Candidato autorizado por registro válido da issue, inclusive correções. |
 | Em execução | Assunção/retomada registrada pela execução. |
 | Fila de auditoria | Retorno registrado, aguardando avaliação. |
@@ -101,11 +101,15 @@ assunção, decisão e evidências. A projeção indica quem deve agir:
 A execução consulta a fila **Execução**, relê a issue e a situação da PR
 quando aplicável, confirma o Status e a ausência de assunção concorrente.
 Registra a assunção na issue **antes** de mover para `Em execução`; verifica
-a transição antes de executar os efeitos autorizados. Na entrega, registra
-evidências e próxima ação na issue **antes** de mover para `Fila de auditoria`.
+a transição antes de executar os efeitos autorizados. Na entrega, concluída
+ou bloqueada, registra na issue o resultado por critério, evidências (SHA/recibos quando pertinentes),
+limitações, causa de bloqueio, próxima ação, responsável e condição de retomada
+**antes** de mover para `Fila de auditoria`. Entrega não é aceite.
 A auditoria consulta sua fila, registra a decisão e a continuidade antes de
-mover para `Fila de execução`, `Aguardando proprietário` ou, após disposição
-final e encerramento da issue, `Concluído`.
+mover para `Fila de execução`, `Planejado` por dependência com condição de
+retomada, `Aguardando proprietário` por decisão material ou, após disposição
+final e encerramento da issue, `Concluído`. Após cada transição necessária,
+reler o Status no Project e confirmar a projeção esperada.
 
 Se o Status divergir do último registro válido, prevalece a issue. Reconciliar
 a projeção sem iniciar novos efeitos não autorizados. Se não for possível
@@ -118,8 +122,41 @@ sem expor credenciais. Não publicar dados internos do quadro privado;
 a referência estável e estas regras saneadas são suficientes.
 
 A fila não é um lock atômico, exclusividade garantida, enforcement técnico
-ou mecanismo de despertar/iniciar chats. Preservar a separação procedimental
-entre papéis e a verificação de concorrência descrita abaixo.
+ou mecanismo de despertar/iniciar chats. Distinguir roteamento (Status),
+atividade efetiva do executor, sinal de continuidade/evidência terminal e
+autorização específica. `Em execução` não prova processo ativo nem heartbeat;
+a ausência de heartbeat só constitui evidência quando fonte, validade e
+limite foram definidos e a observação está disponível. Silêncio não prova
+falha. Continuidade pós-chat em um recorte não demonstra início autônomo,
+recuperação após crash ou limpeza de toda a árvore de processos.
+Preservar a separação procedimental entre papéis e a verificação de
+concorrência descrita abaixo.
+
+#### Devolutiva e reconciliação de interrupções
+
+- Se resposta de escrita for incerta, reler a issue e o Status antes de
+  repetir qualquer escrita. Correlacionar pelo registro válido e seu ID;
+  não duplicar a devolutiva lógica nem editar o histórico. Com comentário
+  confirmado mas Status divergente, reconciliar somente a projeção se a
+  decisão ainda for válida e não houver conflito; confirmar por readback.
+- Se houver Status adiantado sem retorno correspondente, registrar a
+  divergência e encaminhar à auditoria; não fabricar conclusão ou retorno.
+- Em interrupção, timeout ou perda de processo, preservar evidências e
+  distinguir efeitos/cleanup confirmados de incertos. Encaminhar a
+  discrepância à auditoria com registro idempotente referenciado ao evento
+  observado, sem presumir autorização, reexecutar ou despachar efeitos.
+  A auditoria decide a continuidade. Se as fontes estiverem indisponíveis,
+  congelar novos efeitos e registrar o bloqueio ao restabelecer o canal.
+- Verificação focal do procedimento: sessão fria pela main e issue/Project/PR;
+  retorno normal e bloqueado seguido de readback; interrupção/timeout com
+  efeito incerto; escrita parcial/ACK perdido, duplicidade e divergência;
+  dependência, drift de SHA e concorrência. Verificar que nenhuma condição
+  autoriza novo efeito nem substitui os gates. Cenários sintéticos do
+  controlador requerem etapa autorizada própria; checklist documental não
+  prova recuperação automática nem execução exatamente uma vez.
+
+Essas regras são procedimentais. Não criam supervisor, publicador concorrente,
+serviço de despacho, recuperação automatizada ou autorização adicional.
 
 ### Preflight obrigatório de entrada (inclusive em sessão sem histórico)
 

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "observed_at": "2030-01-01T12:00:00+00:00",
+  "valid_until": "2030-01-01T12:02:00+00:00",
+  "mode": "isolated_pilot",
+  "health": "running",
+  "running_count": 1,
+  "slot_limit": 1,
+  "pending_reconciliation_count": 0,
+  "last_poll": {"at": "2030-01-01T12:00:00+00:00", "outcome": "ok"},
+  "queue": {
+    "counts": {"Planejado": 7, "Fila de execução": 2, "Em execução": 1, "Fila de auditoria": 4, "Aguardando proprietário": 1, "Concluído": 8},
+    "pilots": [{"issue": 900001, "state": "Em execução"}]
+  },
+  "running": {"issue": 900001, "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "started_at": "2030-01-01T11:59:50+00:00", "tokens": null},
+  "last_return": null
+}

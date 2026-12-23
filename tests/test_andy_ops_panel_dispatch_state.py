@@ -41,22 +41,24 @@ def test_recent_run_without_summary_is_not_running_without_live_process(tmp_path
     panel.LOG_ROOT = tmp_path
     make_run(tmp_path)
 
-    recent = panel._recent_dispatches(active_sha_shorts=set())
+    recent = panel._recent_dispatches()
 
     assert recent[0]["sha_short"] == "c11b0ef7a1f3"
     assert recent[0]["status"] == "INCOMPLETE"
 
 
-def test_recent_run_without_summary_is_running_only_when_sha_is_live(tmp_path):
+def test_recent_run_without_summary_never_infers_run_identity_from_short_sha(tmp_path):
     panel = load_panel()
     panel.LOG_ROOT = tmp_path
     make_run(tmp_path)
 
-    recent = panel._recent_dispatches(
-        active_sha_shorts={"c11b0ef7a1f3"}
-    )
-
-    assert recent[0]["status"] == "RUNNING"
+    recent = panel._recent_dispatches()
+    # A different full SHA with the same prefix can coexist in active tasks,
+    # but it does not promote an individual historical directory.
+    task = {"sha":"c11b0ef7a1f3"+"a"*28,"repository":"attention-router","suite":"transport","elapsed_seconds":1}
+    dispatch = panel._dispatch([{"id":"ci04","task":task}], recent)
+    assert dispatch["status"] == "RUNNING" and dispatch["suite"] == "transport"
+    assert recent[0]["status"] == "INCOMPLETE"
 
 
 def test_early_failure_summary_is_terminal_in_panel(tmp_path):
@@ -80,9 +82,7 @@ def test_early_failure_summary_is_terminal_in_panel(tmp_path):
         )
     )
 
-    recent = panel._recent_dispatches(
-        active_sha_shorts={"c11b0ef7a1f3"}
-    )
+    recent = panel._recent_dispatches()
 
     assert recent[0]["status"] == "FAIL"
     assert recent[0]["failure_class"] == "NO_DISCOVERY_CAPACITY"
