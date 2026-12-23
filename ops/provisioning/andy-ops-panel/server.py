@@ -16,6 +16,14 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+try:
+    from linux_processes import process_rows
+except ModuleNotFoundError:
+    # Source checkout; install.sh copies the canonical module beside server.py.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "github-orchestrator"))
+    from linux_processes import process_rows
+
 from investigator_observability import sample_investigator_activity
 from context_performance import context_performance
 from orchestrator_observability import read_snapshot
@@ -730,26 +738,11 @@ def _desktop_commander_pid() -> int | None:
 def _active_console_sessions(root_pid: int | None) -> list[dict[str, Any]]:
     if root_pid is None:
         return []
-    try:
-        result = subprocess.run(
-            ["ps", "-eo", "pid=,ppid=,etimes=,args="],
-            capture_output=True,
-            text=True,
-            timeout=0.8,
-            check=True,
-        )
-    except Exception:
+    rows = process_rows()
+    if rows is None:
         return []
-
-    rows: dict[int, tuple[int, int, str]] = {}
     children: dict[int, list[int]] = {}
-    for line in result.stdout.splitlines():
-        match = re.match(r"\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$", line)
-        if not match:
-            continue
-        pid, ppid, elapsed = map(int, match.group(1, 2, 3))
-        args = match.group(4)
-        rows[pid] = (ppid, elapsed, args)
+    for pid, (ppid, _, _) in rows.items():
         children.setdefault(ppid, []).append(pid)
 
     descendants: list[int] = []
@@ -805,6 +798,18 @@ def _chat_status() -> dict[str, Any]:
     sessions = _active_console_sessions(pid)
     last = calls[-1] if calls else None
     age_seconds = None
+    # Tool history is a channel observation. A status/read or unrelated call
+    # cannot be called terminal work just because it appeared recently.
+    terminal_call = next((call for call in reversed(calls)
+                          if call.get("tool") in ("start_process", "interact_with_process",
+                                                  "read_process_output")), None)
+    terminal_recent = False
+    if terminal_call and terminal_call.get("timestamp"):
+        try:
+            terminal_at = datetime.fromisoformat(str(terminal_call["timestamp"]).replace("Z", "+00:00"))
+            terminal_recent = 0 <= (datetime.now(timezone.utc)-terminal_at.astimezone(timezone.utc)).total_seconds() <= 10
+        except ValueError:
+            pass
     if last and last.get("timestamp"):
         try:
             stamp = datetime.fromisoformat(str(last["timestamp"]).replace("Z", "+00:00"))
@@ -829,6 +834,10 @@ def _chat_status() -> dict[str, Any]:
         "last_activity_age_seconds": age_seconds,
         "last_call": last,
         "active_sessions": sessions,
+        # The bounded display may omit real activity; silence cannot prove a
+        # remote agent is idle or thinking. These are not issue-level claims.
+        "terminal_activity": "observed" if sessions or terminal_recent else "unknown",
+        "agent_activity": "unknown",
         "recent_calls": list(reversed(calls)),
         "history_persistent": TOOL_HISTORY.is_file(),
     }

@@ -53,6 +53,33 @@ class OrchestratorTests(unittest.TestCase):
         self.assertNotIn("not exposed",json.dumps(view))
         self.assertEqual(self.sanitize(self.data,NOW+dt.timedelta(seconds=6))["budget"]["quota"]["status"],"unknown")
 
+    def test_composed_health_and_budget_expire_independently(self):
+        observed = dt.datetime.fromisoformat(self.data["observed_at"])
+        stamp = int(observed.timestamp())
+        self.data["execution_health"] = [{"issue":552,"run":"b"*32,"attempt":"a"*32,
+            "state":"active","reason":"verified_checkpoint","heartbeat_age_seconds":1,
+            "valid_for_seconds":8,"progress_source":"codex_event","progress_age_seconds":5,
+            "agent_phase":"turn_open","private":"not exposed"}]
+        self.data["budget"] = {"version":1,"active_reservations":1,"reserved_tokens":100,
+            "measured_tokens":40,"uncertain_attempts":1,"private":"not exposed",
+            "quota":{"source":"codex-app-server/account/rateLimits/read","status":"known",
+                     "observed_at":stamp,"valid_until":stamp+3,"ordinary_allowed":True,
+                     "windows":[{"kind":k,"used_percent":15,"reset_at":stamp+50,
+                                 "duration_minutes":60} for k in ("primary","secondary")]}}
+        fresh = self.sanitize(self.data,observed+dt.timedelta(seconds=1))
+        self.assertEqual(fresh["execution_health"][0]["state"],"active")
+        self.assertEqual(fresh["budget"]["quota"]["status"],"known")
+        self.assertNotIn("not exposed",json.dumps(fresh))
+        expired = self.sanitize(self.data,observed+dt.timedelta(seconds=4))
+        self.assertEqual(expired["execution_health"][0]["state"],"active")
+        self.assertEqual(expired["budget"]["quota"]["status"],"unknown")
+        self.assertEqual(expired["budget"]["active_reservations"],1)
+        self.data["budget"]["quota"]["valid_until"] = stamp+20
+        expired = self.sanitize(self.data,observed+dt.timedelta(seconds=9))
+        self.assertEqual(expired["execution_health"][0]["state"],"unknown")
+        self.assertEqual(expired["budget"]["quota"]["status"],"known")
+        self.assertEqual(expired["execution_health"][0]["agent_phase"],"turn_open")
+
     def test_empty_blocked_and_timeout_return(self):
         self.data.update(running=None, running_count=0, health="blocked",
                          pending_reconciliation_count=1, queue=None)
