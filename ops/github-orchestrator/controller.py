@@ -196,14 +196,14 @@ class GitHub:
             lambda: get(f"pulls/{pilot['pr'] if pilot else 537}"),
             lambda: get("branches/main/protection/required_status_checks"),
             lambda: get("rules/branches/main"),
-            lambda: get(f"commits/{sha}/check-runs?filter=latest&per_page=100"),
+            lambda: get(f"commits/{sha}/check-runs?filter=all&per_page=100"),
         ]
         integrated = pilot["integrated_sha"] if pilot else None
         if integrated:
             reads += [
                 lambda: get(f"git/commits/{integrated}"), self.main,
                 lambda: get(f"compare/{sha}...{integrated}"),
-                lambda: get(f"commits/{integrated}/check-runs?filter=latest&per_page=100"),
+                lambda: get(f"commits/{integrated}/check-runs?filter=all&per_page=100"),
             ]
         pr, protection, rules, payload, *post_main = read_group(*reads)
         if (pr["state"] != ("closed" if pilot else "open") or pr["head"]["sha"] != sha
@@ -242,13 +242,26 @@ class GitHub:
                  "distributed-postgres", "distributed-python"} <= set(actual)
                 or any(expected.get(k) != v for k, v in actual.items())):
             raise Blocked("native_protection_drift")
-        def checked(data, revision):
+        # Branch protection is the minimum, not the entire release policy.
+        # The repository's CodeQL workflow currently certifies exactly two
+        # languages on pull_request and push. The CodeQL App aggregate is an
+        # additional PR receipt, not emitted for every integrated push. Actions
+        # analysis is not in the current matrix; if emitted or newly required,
+        # it must pass with the pinned App. Impact remains mandatory on both.
+        required_names = set(actual) | {"impact"}
+        if not pilot:
+            required_names = set(expected)  # historical, stricter read-only path
+
+        def checked(data, revision, mandatory):
             rows = data["check_runs"]
             if data["total_count"] != len(rows):
                 raise Blocked("native_checks_incomplete")
             result = {}
             for name, app in NATIVE_CHECKS.items():
-                matches = [x for x in rows if x["name"] == name]
+                key = name.casefold()
+                matches = [x for x in rows if x["name"].casefold() == key]
+                if not matches and key not in mandatory:
+                    continue
                 if (len(matches) != 1 or matches[0]["app"]["id"] != app
                         or matches[0]["head_sha"] != revision or matches[0]["status"] != "completed"
                         or matches[0]["conclusion"] != "success"):
@@ -257,9 +270,9 @@ class GitHub:
                     raise Blocked("native_check_id_missing")
                 result[name] = {"app": app, "id": matches[0].get("id")}
             return result
-        result = {sha: checked(payload, sha)}
+        result = {sha: checked(payload, sha, required_names | {"codeql"})}
         if integrated:
-            result[integrated] = checked(integrated_runs, integrated)
+            result[integrated] = checked(integrated_runs, integrated, required_names)
         return result
 
     def comment(self, n, body):

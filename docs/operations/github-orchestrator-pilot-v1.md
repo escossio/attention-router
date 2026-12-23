@@ -683,3 +683,29 @@ prova de latência completa não for representativa, devolver bloqueio
 à auditoria sem reduzir garantias, ampliar janela ou liberar piloto.
 Não há ambiente root/systemd segregado aprovado demonstrado nesta
 correção; o teste opt-in e a medição integral permanecem pré-condições.
+
+### #549 — exact check identity and phase-specific evidence
+
+The post-integration documentary release requires every strict protected
+context in the known App-bound allowlist, including the eight-context floor
+(Python, transport, Docker, secret scanning, both CodeQL language analyses,
+distributed PostgreSQL and Python). An unknown protected context or an App
+conflict blocks. `impact` is additionally mandatory on both revisions.
+The PR head also requires the CodeQL App aggregate (57789); the integrated
+push requires the two mandatory language analyses, not an aggregate that the
+workflow does not emit on that phase. The actual CodeQL workflow matrix is
+Python and JavaScript/TypeScript; Actions analysis is not silently substituted
+for either. Any optional recognized receipt that exists must still pass; if
+it becomes a protected context, it is required on both revisions. Compare
+context names case-insensitively but require a single matching receipt across
+all runs, exact App, SHA, completion and success, and positive check ID. A
+duplicate differing only by case, absent mandatory receipt or failed optional
+receipt blocks. This does not change branch protection, approve a pilot or
+relax the owner decision/one-shot guard. Unknown future policy needs review.
+
+A planned issue numbered before #539 must not be reused as a new native
+release. For #522, a distinct newly created documentary release can evaluate
+a narrow governance obligations slice using only the fixed README, AGENTS and
+GitHub-first protocol documents; it does not implement or complete #522.
+The original issue remains unchanged in authority, and #538 remains
+non-replayable. No generic issue-prose execution is admitted.

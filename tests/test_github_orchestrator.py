@@ -906,6 +906,82 @@ class TestNativeRelease(unittest.TestCase):
         finally:
             m.cmd=original
 
+    def test_v3_real_ci_names_and_applicability(self):
+        gh = m.GitHub({"repo": "escossio/attention-router", "project": 1})
+        head = "b"*40
+        pr = {"state": "closed", "merged": True, "merge_commit_sha": SHA,
+              "user": {"login": OWNER}, "head": {"sha": head, "repo": {"full_name": gh.repo}},
+              "base": {"ref": "main", "repo": {"full_name": gh.repo}}}
+        required = {"python-tests": 15368, "transport-tests": 15368, "docker-build": 15368,
+                    "secret-scan": 15368, "analyze (python)": 15368,
+                    "analyze (javascript-typescript)": 15368,
+                    "distributed-postgres": 4982054, "distributed-python": 4982054}
+        # Matches #542 head/main receipts and the two languages in codeql.yml.
+        def make_rows(rev, spec):
+            return [{"id": i+1, "name": n, "app": {"id": a}, "head_sha": rev,
+                     "status": "completed", "conclusion": "success"}
+                    for i, (n, a) in enumerate(spec.items())]
+
+        head_rows = make_rows(head, {**required, "impact": 15368, "CodeQL": 57789})
+        main_rows = make_rows(SHA, {**required, "impact": 15368})
+        original = m.cmd
+
+        def fake(args):
+            path = args[-1]
+            if "pulls/544" in path:
+                return json.dumps(pr)
+            if "git/commits/" in path:
+                return json.dumps({"sha": SHA, "tree": {"sha": "c"*40}})
+            if "compare/" in path:
+                return json.dumps({"status": "ahead", "merge_base_commit": {"sha": head}})
+            if path == f"repos/{gh.repo}/branches/main":
+                return json.dumps({"commit": {"sha": SHA}})
+            if "protection/" in path:
+                return json.dumps({"strict": True, "checks": [
+                    {"context": n, "app_id": a} for n, a in required.items()]})
+            if "rules/" in path:
+                return json.dumps([{"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": n, "integration_id": a}
+                                               for n, a in required.items()]}}])
+            rows = head_rows if head in path else main_rows
+            return json.dumps({"total_count": len(rows), "check_runs": rows})
+
+        try:
+            m.cmd = fake
+            proof = gh.native_checks(head, self.pilot)
+            self.assertEqual(len(proof[head]), 10)
+            self.assertEqual(len(proof[SHA]), 9)
+            # A missing mandatory language, duplicate with alternate case, or
+            # failed optional receipt may never be interpreted as success.
+            row = main_rows.pop(4)
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+            main_rows.insert(4, row)
+            main_rows.append({**row, "name": "Analyze (python)", "id": 99})
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+            main_rows.pop()
+            main_rows.append({"id": 99, "name": "CodeQL", "app": {"id": 57789},
+                              "head_sha": SHA, "status": "completed", "conclusion": "failure"})
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+            main_rows.pop()
+            summarizer = head_rows.pop()
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+            head_rows.append(summarizer)
+            # If an optional gate is added to branch protection, it is mandatory.
+            required["Analyze (actions)"] = 15368
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+            del required["Analyze (actions)"]
+            required["unknown-check"] = 15368
+            with self.assertRaises(m.Blocked):
+                gh.native_checks(head, self.pilot)
+        finally:
+            m.cmd = original
+
     def test_receipts_deterministic_and_sanitized(self):
         self.reserve()
         proof=self.gate.proof
