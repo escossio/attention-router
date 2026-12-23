@@ -6,6 +6,8 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
+import hashlib
+from pathlib import Path
 import os
 import sqlite3
 import time
@@ -69,7 +71,13 @@ class Lifecycle:
                 yield True
 
     @contextmanager
-    def main_priority(self):
+    def main_priority(self, repository=None, sha=None, suite=None):
+        if self.explicit_policy():
+            if not all((repository, sha, suite)):
+                raise Uncertain("MAIN_PRIORITY_IDENTITY_REQUIRED")
+            with self.main_intent(repository, sha, suite):
+                yield
+            return
         # Serialize announcements and give in-flight jobs the worker ownership
         # they already have. New candidate dispatch checks this lock.
         with self.lock("main") as acquired:
@@ -77,8 +85,74 @@ class Lifecycle:
                 raise RuntimeError("MAIN_CERTIFICATION_ALREADY_ACTIVE")
             yield
 
+    def registry_path(self):
+        return Path(os.environ.get("ANDY_CI_HOST_REGISTRY_DB", "/var/lib/andy-ci/host-registry.sqlite3"))
+
+    def explicit_policy(self):
+        path = self.registry_path()
+        if not path.is_file():
+            return False  # legacy installations have no explicit registry
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            row = db.execute("SELECT value FROM registry_meta WHERE key='ci_selection_policy'").fetchone()
+            mode = row[0] if row else "legacy"
+            if mode not in {"legacy", "explicit"}:
+                raise Uncertain("CI_INVALID_SELECTION_POLICY")
+            return mode == "explicit"
+
+    @contextmanager
+    def main_intent(self, repository, sha, suite):
+        project = repository.split("/", 1)[1]
+        key = (project, suite, sha)
+        pid = os.getpid()
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        db_path = self.registry_path()
+        with sqlite3.connect(db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT value FROM registry_meta WHERE key='ci_selection_policy'").fetchone() != ("explicit",):
+                raise Uncertain("CI_EXPLICIT_POLICY_NOT_ACTIVE")
+            db.execute("INSERT INTO ci_main_intents VALUES(?,?,?,?,?,?)", (*key, pid, start, boot))
+        try:
+            yield
+        finally:
+            with sqlite3.connect(db_path) as db:
+                db.execute("DELETE FROM ci_main_intents WHERE repository=? AND suite=? AND sha=? AND owner_pid=? AND owner_start=? AND owner_boot=?",
+                           (*key, pid, start, boot))
+
+    @contextmanager
+    def exact_lock(self, repository, sha, suite):
+        key = hashlib.sha256(f"{repository}\0{sha}\0{suite}".encode()).hexdigest()
+        # Shared by both publisher tables and all PR numbers. Never unlink.
+        with self.lock("exact-" + key, table="ci") as acquired:
+            yield acquired
+
+    def manual_claim(self, repository, sha, suite):
+        with sqlite3.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (self.table,)).fetchone():
+                suite_clause = " AND suite=?" if self.table == "distributed_shadow_jobs" else ""
+                params = (repository, sha, suite) if suite_clause else (repository, sha)
+                if db.execute(f"SELECT 1 FROM {self.table} WHERE repository=? AND head_sha=?{suite_clause} "
+                              "AND (check_run_id IS NOT NULL OR phase IS NOT NULL OR state IN ('RUNNING','FINALIZING','UNRECONCILED'))", params).fetchone():
+                    raise Uncertain("QUEUED_CERTIFICATION_ALREADY_CLAIMED")
+            db.execute("CREATE TABLE IF NOT EXISTS ci_manual_claims (repository TEXT NOT NULL, sha TEXT NOT NULL, suite TEXT NOT NULL, PRIMARY KEY(repository,sha,suite))")
+            try:
+                db.execute("INSERT INTO ci_manual_claims VALUES(?,?,?)", (repository, sha, suite))
+            except sqlite3.IntegrityError:
+                raise Uncertain("MANUAL_CERTIFICATION_ALREADY_CLAIMED") from None
+
+    def manual_claimed(self, repository, sha, suite):
+        with sqlite3.connect(self.path) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ci_manual_claims' AND type='table'").fetchone():
+                return False
+            return db.execute("SELECT 1 FROM ci_manual_claims WHERE repository=? AND sha=? AND suite=?", (repository, sha, suite)).fetchone() is not None
+
     @contextmanager
     def candidate_admission(self):
+        if self.explicit_policy():
+            # Explicit scheduler/registry admits per resource, not publisher.
+            yield True
+            return
         # Worker capabilities overlap. Either main publisher may need a host
         # that would otherwise be admitted by the other queue.
         with ExitStack() as locks:
@@ -104,26 +178,42 @@ class Lifecycle:
             old = datetime.fromtimestamp(
                 self.clock() - PRIORITY_AGING_SECONDS, timezone.utc
             ).isoformat()
-            # Prefer old ready work, while rotating among PRs instead of
-            # filling the pool with the suites of a single PR.
+            # Legacy mode retains the per-PR exclusion. Explicit mode
+            # admits independent suites of the same SHA, with exact identity
+            # exclusion plus registry-owned physical resource admission.
+            exclusive_suite = self.explicit_policy() and self.table == "distributed_shadow_jobs"
+            active_scope = (
+                "AND active.head_sha=job.head_sha AND active.suite=job.suite"
+                if exclusive_suite else "AND active.pr_number=job.pr_number"
+            )
             sql = f"""SELECT * FROM {self.table} AS job
                 WHERE job.state IN ('PENDING','FINALIZING') AND job.not_before<=?
                 AND NOT EXISTS (SELECT 1 FROM {self.table} AS active
-                    WHERE active.repository=job.repository AND active.pr_number=job.pr_number
+                    WHERE active.repository=job.repository {active_scope}
                     AND active.state='RUNNING' AND active.phase IS NOT NULL)
                 ORDER BY CASE WHEN job.state='FINALIZING' THEN 0 WHEN job.created_at<=? THEN 1
                     WHEN {priority} THEN 2 ELSE 3 END,
                     job.created_at, {suite_order} job.id"""
             picked = []
             prs = set()
+            identities = set()
+            additional = []
             for row in db.execute(sql, (int(self.clock()), old, *self.priority_prs)):
                 pr = (row["repository"], row["pr_number"])
+                identity = (row["repository"], row["head_sha"], row["suite"]) if exclusive_suite else pr
+                if identity in identities:
+                    continue
+                identities.add(identity)
                 if pr in prs:
+                    if exclusive_suite:
+                        additional.append(dict(row))
                     continue
                 prs.add(pr)
                 picked.append(dict(row))
                 if len(picked) == limit:
                     break
+            if exclusive_suite and len(picked) < limit:
+                picked.extend(additional[:limit-len(picked)])
             for row in picked:
                 self.update(
                     db,
@@ -235,6 +325,7 @@ class Lifecycle:
     def find_check(self, job, name, token):
         matches = []
         count = 0
+        explicit = self.explicit_policy()
         for page in range(1, 101):
             path = (
                 f"/repos/{job['repository']}/commits/{job['head_sha']}/check-runs"
@@ -252,6 +343,11 @@ class Lifecycle:
             rows = body["check_runs"]
             count += len(rows)
             for remote in rows:
+                if (explicit and remote.get("name") == name
+                    and remote.get("head_sha") == job["head_sha"]
+                    and (remote.get("app") or {}).get("id") == APP_ID
+                    and remote.get("external_id") != self.external_id(job)):
+                    raise Uncertain("CHECK_ALREADY_EXISTS_FOR_SHA_SUITE")
                 if (
                     remote.get("external_id") == self.external_id(job)
                     and (remote.get("app") or {}).get("id") == APP_ID
@@ -269,7 +365,12 @@ class Lifecycle:
 
     def ensure_check(self, job, name, token, create):
         if job["check_run_id"] is not None:
-            return self.read_check(job, name, token)
+            remote = self.read_check(job, name, token)
+            if self.explicit_policy():
+                exact = self.find_check(job, name, token)
+                if exact is None or exact.get("id") != job["check_run_id"]:
+                    raise Uncertain("CHECK_LIST_IDENTITY_MISMATCH")
+            return remote
         remote = self.find_check(job, name, token)
         if remote is None:
             # A lost creation response is not a license for another POST.
@@ -350,6 +451,21 @@ class Lifecycle:
         )
 
     def run(self, job, *, name, authenticate, current, create, complete, execute):
+        kwargs = dict(name=name, authenticate=authenticate, current=current,
+                      create=create, complete=complete, execute=execute)
+        if not self.explicit_policy():
+            return self.run_claimed(job, **kwargs)
+        suite = job.get("suite", "postgres")
+        with self.exact_lock(job["repository"], job["head_sha"], suite) as acquired:
+            if not acquired:
+                self.defer(job, "Exact SHA/suite publisher busy", finalizing=bool(job["publication"]))
+                return
+            if self.manual_claimed(job["repository"], job["head_sha"], suite):
+                self.save(job, "UNRECONCILED", detail="MANUAL_CERTIFICATION_ALREADY_CLAIMED", lease_until=None)
+                return
+            return self.run_claimed(job, **kwargs)
+
+    def run_claimed(self, job, *, name, authenticate, current, create, complete, execute):
         """Run a claimed row, preserving the external identity at every retry."""
         try:
             token = authenticate()

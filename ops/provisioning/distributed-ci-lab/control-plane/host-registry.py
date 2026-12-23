@@ -89,6 +89,12 @@ def ensure_schema(db: sqlite3.Connection) -> None:
             state TEXT NOT NULL CHECK(state IN ('active','quarantined')),
             PRIMARY KEY(group_id,host_id)
         );
+        CREATE TABLE IF NOT EXISTS ci_main_intents (
+            repository TEXT NOT NULL, suite TEXT NOT NULL, sha TEXT NOT NULL,
+            owner_pid INTEGER NOT NULL, owner_start TEXT NOT NULL,
+            owner_boot TEXT NOT NULL,
+            PRIMARY KEY(repository,suite,sha)
+        );
         CREATE TABLE IF NOT EXISTS host_health (
             host_id TEXT PRIMARY KEY REFERENCES hosts(host_id) ON DELETE CASCADE,
             state TEXT NOT NULL,
@@ -396,7 +402,8 @@ def set_selection_policy(db: sqlite3.Connection, mode: str) -> None:
     # Deployment must drain legacy dispatchers before the transition.
     db.execute("BEGIN IMMEDIATE")
     try:
-        if db.execute("SELECT 1 FROM ci_group_admissions LIMIT 1").fetchone():
+        if (db.execute("SELECT 1 FROM ci_group_admissions LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM ci_main_intents LIMIT 1").fetchone()):
             raise SystemExit("CI_GROUP_ADMISSION_PENDING_RECONCILIATION")
         db.execute(
             """INSERT INTO registry_meta(key,value) VALUES('ci_selection_policy',?)
@@ -447,6 +454,52 @@ def notebook_reservation(config: dict, args: argparse.Namespace) -> tuple[int, i
     return memory, disk, max_memory, max_disk, unreserved
 
 
+def main_priority_reservations(db: sqlite3.Connection, args: argparse.Namespace,
+                               config: dict, group: str) -> tuple[int, int] | None:
+    """Only pending main work that can contend for this resource has priority.
+
+    A main suite already admitted has its own accounted reservation. Pending
+    main work reserves its eligible workers, and on the notebook its aggregate
+    budget. An unrelated group remains available. Stale intents fail closed
+    for their relevant resources until operator reconciliation.
+    """
+    memory = disk = 0
+    own = db.execute("SELECT * FROM ci_main_intents WHERE repository=? AND suite=? AND sha=?",
+                     (args.repository, args.suite, args.sha)).fetchone()
+    if own:
+        try:
+            alive = process_identity(own["owner_pid"]) == (own["owner_start"], own["owner_boot"])
+        except (OSError, IndexError, ValueError):
+            alive = False
+        # A stale declaration must not grant main priority to an unrelated
+        # process replaying the same SHA. Keep it for reconciliation.
+        return (memory, disk) if alive else None
+    for intent in db.execute("SELECT * FROM ci_main_intents").fetchall():
+        key = (intent["repository"], intent["suite"], intent["sha"])
+        if db.execute("""SELECT 1 FROM ci_group_admissions
+                         WHERE repository=? AND suite=? AND sha=?""", key).fetchone():
+            continue
+        capability = suite_capability(intent["repository"], intent["suite"])
+        workers = [row[0] for row in db.execute("""SELECT h.host_id FROM hosts h
+                    JOIN host_capabilities c ON h.host_id=c.host_id
+                    WHERE h.enabled=1 AND c.capability=?""", (capability,))]
+        if intent["suite"] == "postgres":
+            workers = [host for host in workers if host == args.postgres_worker]
+        if args.host_id in workers:
+            return None
+        if group == "notebook" and any(group_for(host) == group for host in workers):
+            # A pending main suite may need the notebook's remaining physical
+            # budget even if its VM differs. Never reserve nominal guest RAM.
+            try:
+                reserved_ram, reserved_disk, *_ = notebook_reservation(
+                    config, argparse.Namespace(repository=key[0], suite=key[1]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("invalid pending main reservation") from exc
+            memory += reserved_ram
+            disk += reserved_disk
+    return memory, disk
+
+
 def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
                   config: dict, parent: str | None) -> bool:
     group = group_for(args.host_id)
@@ -484,9 +537,13 @@ def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
                       (args.repository, args.sha, args.suite)).fetchone():
             db.rollback()
             return False
+        priority = main_priority_reservations(db, args, config, group)
+        if priority is None:
+            db.rollback()
+            return False
         if group == "notebook":
-            total_memory = memory + sum(row["memory_kib"] for row in rows)
-            total_disk = disk + sum(row["disk_kib"] for row in rows)
+            total_memory = memory + sum(row["memory_kib"] for row in rows) + priority[0]
+            total_disk = disk + sum(row["disk_kib"] for row in rows) + priority[1]
             if total_memory > max_memory or total_disk > max_disk:
                 db.rollback()
                 return False

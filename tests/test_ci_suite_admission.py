@@ -42,7 +42,7 @@ class SuiteAdmission(unittest.TestCase):
             },
         }))
         self.ssh.write_text("""#!/usr/bin/env python3
-import os,sys,time
+import os,sys,time,re
 target,command=sys.argv[-2:]
 trace=os.environ['TRACE']
 with open(trace,'a') as f: f.write(target+' '+command+'\\n')
@@ -62,7 +62,7 @@ repo='attention-router'
 suite=command.rsplit(' ',1)[-1].rstrip(')')
 print('CI_HOST='+target)
 print('CI_REPOSITORY='+repo)
-print('CI_SHA='+'a'*40)
+print('CI_SHA='+re.search(r'(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])',command).group())
 print('CI_SUITE='+suite)
 print('CI_STATUS='+('FAIL' if mode=='fail' else 'PASS'))
 if mode!='partial': print('CI_RESULT=/srv/andy-ci/results/synthetic.json')
@@ -88,19 +88,19 @@ sys.exit(1 if mode=='fail' else 0)
         return subprocess.run([sys.executable, str(REGISTRY), "--db", str(self.db), *args],
                               text=True, capture_output=True, check=check, env=env)
 
-    def args(self, host, suite, command=None):
+    def args(self, host, suite, command=None, sha=SHA):
         repo = "attention-router"
         command = command or (
-            f"/srv/andy-ci/bin/andy-ci-run {SHA} postgres"
-            if suite=="postgres" else f"/srv/andy-ci/bin/andy-ci-run {repo} {SHA} {suite}"
+            f"/srv/andy-ci/bin/andy-ci-run {sha} postgres"
+            if suite=="postgres" else f"/srv/andy-ci/bin/andy-ci-run {repo} {sha} {suite}"
         )
         return ("dispatch-suite", "--host-id", host, "--repository", repo,
-                "--suite", suite, "--sha", SHA, "--config", str(self.config),
+                "--suite", suite, "--sha", sha, "--config", str(self.config),
                 "--ssh-bin", str(self.ssh), "--remote-command", command)
 
-    def dispatch(self, host, suite, mode="pass", **extra):
+    def dispatch(self, host, suite, mode="pass", sha=SHA, **extra):
         env = dict(os.environ, TRACE=str(self.trace), FAKE_MODE=mode, **extra)
-        return self.reg(*self.args(host,suite), env=env, check=False)
+        return self.reg(*self.args(host,suite,sha=sha), env=env, check=False)
 
     def leases(self):
         with sqlite3.connect(self.db) as db:
@@ -167,11 +167,11 @@ sys.exit(1 if mode=='fail' else 0)
         self.assertEqual(self.dispatch("ci04","python",mode="partial").returncode,70)
         self.assertEqual(self.leases(),[("notebook","ci04")])
 
-    def hold(self, host, suite, marker, release):
+    def hold(self, host, suite, marker, release, sha=SHA):
         env = dict(os.environ, TRACE=str(self.trace), FAKE_MODE="hold",
                    MARKER=str(marker), RELEASE=str(release))
         proc = subprocess.Popen([sys.executable, str(REGISTRY), "--db", str(self.db),
-                                 *self.args(host, suite)],
+                                 *self.args(host, suite, sha=sha)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for _ in range(300):
             if marker.exists() or proc.poll() is not None:
@@ -205,6 +205,64 @@ sys.exit(1 if mode=='fail' else 0)
                 self.assertEqual(second.returncode,0,out2+err2)
         self.assertEqual(proc.returncode,0,out+err)
         self.assertEqual(self.leases(),[])
+
+    def announce(self, suite, sha=SHA, *, stale=False):
+        pid = os.getpid()
+        start = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO ci_main_intents VALUES(?,?,?,?,?,?)",
+                       ("attention-router", suite, sha, pid, "stale" if stale else start, boot))
+
+    def test_stale_main_intent_cannot_dispatch_same_identity(self):
+        self.announce("postgres", stale=True)
+        self.assertEqual(self.dispatch("ci03", "postgres").returncode, 75)
+        self.assertEqual(self.dispatch("ci01", "transport").returncode, 0)
+
+    def test_main_postgres_and_two_python_workers_overlap(self):
+        self.reg("set-capability", "--host-id", "ci01", "--capability", "ci-attention-router-python")
+        self.announce("postgres")
+        a, b, c = (self.root/name for name in ("release1", "release2", "release3"))
+        procs = []
+        try:
+            # A main declaration must not idle CI01 while PG waits to start.
+            procs.append(self.hold("ci01", "python", self.root/"mark1", a, sha="b"*40))
+            self.assertEqual(self.dispatch("ci03", "postgres", sha="c"*40).returncode,75)
+            procs.append(self.hold("ci03", "postgres", self.root/"mark2", b))
+            procs.append(self.hold("ci04", "python", self.root/"mark3", c, sha="c"*40))
+            self.assertCountEqual(self.leases(), [("ci01","ci01"),("notebook","ci03"),("notebook","ci04")])
+            self.assertEqual(self.dispatch("ci04","transport").returncode,75)
+        finally:
+            for release in (a,b,c):
+                release.touch()
+            for proc in procs:
+                out,err=proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode,0,out+err)
+        self.assertEqual(self.leases(),[])
+
+    def test_main_python_running_allows_other_python_and_postgres(self):
+        self.reg("set-capability", "--host-id", "ci01", "--capability", "ci-attention-router-python")
+        self.announce("python")
+        self.assertEqual(self.dispatch("ci04","python",sha="b"*40).returncode,75)
+        release=self.root/"released"
+        proc=self.hold("ci01","python",self.root/"marker",release)
+        try:
+            self.assertEqual(self.dispatch("ci03","postgres",sha="c"*40).returncode,0)
+            self.assertEqual(self.dispatch("ci04","python",sha="b"*40).returncode,0)
+            self.assertEqual(self.dispatch("ci04","python").returncode,75)
+        finally:
+            release.touch()
+            out,err=proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode,0,out+err)
+
+    def test_pending_main_notebook_budget_is_preserved(self):
+        config=json.loads(self.config.read_text())
+        config["notebook_budget"]["max_reserved_memory_kib"]=262144
+        self.config.write_text(json.dumps(config))
+        self.announce("postgres")
+        self.assertEqual(self.dispatch("ci04","python").returncode,75)
+        self.assertEqual(self.dispatch("ci01","transport").returncode,0)
+        self.assertNotEqual(self.reg("set-selection-policy","--mode","legacy",check=False).returncode,0)
 
     def test_physical_floor_not_counted_twice(self):
         config=json.loads(self.config.read_text())
