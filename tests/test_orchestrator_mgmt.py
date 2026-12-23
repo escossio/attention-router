@@ -40,6 +40,19 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNone(actual["running"]["tokens"])
         self.assertNotIn("secret", json.dumps(actual))
 
+    def test_optional_budget_sanitizes_and_expires(self):
+        now = int(NOW.timestamp())
+        self.data["budget"] = {"version":1, "active_reservations":2, "reserved_tokens":100,
+            "measured_tokens":40,"uncertain_attempts":2,"private":"not exposed",
+            "quota":{"source":"codex-app-server/account/rateLimits/read","status":"known",
+                     "observed_at": now-1,"valid_until":now+5,"ordinary_allowed":True,
+                     "private":"not exposed","windows":[{"kind":k,"used_percent":15,"reset_at":now+50,
+                        "duration_minutes":60,"private":"not exposed"} for k in ("primary","secondary")]}}
+        view=self.sanitize(self.data,NOW)["budget"]
+        self.assertEqual(view["quota"]["status"],"known")
+        self.assertNotIn("not exposed",json.dumps(view))
+        self.assertEqual(self.sanitize(self.data,NOW+dt.timedelta(seconds=6))["budget"]["quota"]["status"],"unknown")
+
     def test_empty_blocked_and_timeout_return(self):
         self.data.update(running=None, running_count=0, health="blocked",
                          pending_reconciliation_count=1, queue=None)

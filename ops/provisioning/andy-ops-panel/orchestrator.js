@@ -99,7 +99,19 @@
       table(events,["Chamado","Resultado","Horário original","Duração (s)","Tokens"],[[issue(h.issue),h.outcome,h.at,h.duration_seconds,usage(h.tokens)]]);
     }
     const totals = section("Uso de tokens");
+    if (d.budget) {
+      const b = d.budget;
+      card(totals,"Tokens medidos",b.measured_tokens,"Entrada + saída conhecidas; inclui tentativas parciais");
+      card(totals,"Tokens reservados",b.reserved_tokens,"Orçamento local, não saldo da assinatura");
+      card(totals,"Reservas ativas",b.active_reservations,"Tentativas incertas: " + text(b.uncertain_attempts));
+      if (b.quota.status === "known" && b.quota.valid_until * 1000 > Date.now()) {
+        table(totals,["Janela","Percentual usado","Reset"],b.quota.windows.map(w => [w.kind,w.used_percent+"%",new Date(w.reset_at*1000).toISOString()]));
+        totals.append(node("p", b.quota.ordinary_allowed ? "Uso ordinário permitido na observação." : "Uso ordinário não confirmado."));
+      } else totals.append(node("p","Cota da conta desconhecida ou vencida."));
+      totals.append(node("p","Percentuais não equivalem a tokens nem garantem capacidade futura."));
+    } else {
     totals.append(node("p","Agregado histórico, custo, saldo e limite de assinatura: desconhecidos. O contrato não publica totais; cache e raciocínio não são somados novamente."));
+    }
   }
   let inFlight = false, generation = 0;
   async function poll() {

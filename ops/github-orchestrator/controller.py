@@ -570,8 +570,12 @@ def parse_events(raw, context, rc, outcome=None, *, client_pin=None):
 def sanitize_usage(usage):
     if not isinstance(usage, dict):
         return None
-    return {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
-            and type(v) is int and v >= 0} or None
+    clean = {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
+             and type(v) is int and 0 <= v < 2**53}
+    for sub, parent in (("cached_input_tokens", "input_tokens"), ("reasoning_output_tokens", "output_tokens")):
+        if sub in clean and parent in clean and clean[sub] > clean[parent]:
+            clean.pop(sub)
+    return clean or None
 
 
 def atomic_json(path, value, mode=0o600):
@@ -872,12 +876,16 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
 
 
 class Controller:
-    def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False):
+    def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False, budget=None, quota_reader=None):
         self.gh, self.j, self.c, self.runner, self.clock = github, journal, config, runner, clock
         self.projection, self.mode, self.stop = projection, mode, stop
         self.observed_items, self.last_poll, self.poll_outcome = None, None, None
         self.active = None
         self.projection_errors = 0
+        # Optional candidate seam; legacy one-shot gates remain unchanged.
+        # No operational config or account reader is enabled by this PR.
+        self.budget, self.quota_reader = budget, quota_reader
+        self.quota_snapshot = None
 
     def publish(self, health):
         if self.projection is None:
@@ -898,6 +906,10 @@ class Controller:
                     "slot_limit": 1, "pending_reconciliation_count": sum(r["phase"] != "done" and (not self.active or r["number"] != self.active["issue"]) for r in records),
                     "last_poll": {"at": self.last_poll, "outcome": self.poll_outcome},
                     "queue": queue, "running": self.active, "last_return": last_return}
+        if self.budget is not None:
+            view = self.budget.projection(self.quota_snapshot)
+            if isinstance(view, dict):
+                snapshot["budget"] = view
         try:
             self.projection.publish(snapshot)
         except (OSError, ValueError, Blocked):
@@ -1057,6 +1069,17 @@ class Controller:
             if not live:
                 return "eligible_dry_run"
             self.ensure_open_window()
+            budget_run = None
+            if self.budget is not None:
+                # No paid call: the supplied reader must return the official
+                # verified-account snapshot or unknown. Reserve before claim,
+                # authorization consumption, or worker launch.
+                self.quota_snapshot = self.quota_reader() if self.quota_reader else None
+                budget_run = str(pilot["comment_id"])
+                reason = self.budget.admit(n, budget_run, "1", "documentary", self.quota_snapshot)
+                if reason != "admitted":
+                    self.publish("blocked")
+                    return reason
             gate = getattr(self.runner, "release", None)
             if gate is not None:
                 self.ensure_open_window()
@@ -1073,7 +1096,10 @@ class Controller:
                 marker = claim_receipt(n, sha, pilot, gate.proof)
             self.j.save(key, phase="reserved", number=n, item=item, marker=marker,
                         sha=sha, approval_id=pilot["comment_id"],
-                        preflight=gate.proof if gate is not None else None)
+                        preflight=gate.proof if gate is not None else None,
+                        run_id=str(pilot["comment_id"]), attempt=1,
+                        model="gpt-6.2-sol" if gate is not None else None,
+                        effort="low" if gate is not None else None)
             if self.check(n, pilot, sha, QUEUE) != item:
                 raise Blocked("item_drift")
             self.ensure_open_window()
@@ -1087,6 +1113,13 @@ class Controller:
             if self.check(n, pilot, sha, RUN, marker) != item:
                 raise Blocked("item_drift")
             self.ensure_open_window()
+            if self.budget is not None:
+                self.quota_snapshot = self.quota_reader() if self.quota_reader else None
+                reason = self.budget.revalidate(n, budget_run, "1", self.quota_snapshot)
+                if reason != "admitted":
+                    self.publish("blocked")
+                    raise Blocked(reason)
+                self.ensure_open_window()
             worker_name = "andy-doc-" + uuid.uuid4().hex
             self.j.save(key, phase="launch_attempted", worker_name=worker_name)
             start = time.monotonic()
@@ -1136,6 +1169,9 @@ class Controller:
                 body = native_return(n, sha, pilot, gate.proof, receipt, outcome, duration)
             self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage, warnings=warnings,
                         cleanup_confirmed=receipt.get("cleanup_confirmed") is True)
+            if self.budget is not None:
+                self.budget.record(n, budget_run, "1", usage, outcome=outcome,
+                                   cleanup=receipt.get("cleanup_confirmed") is True)
             self.return_result(key, self.j.data[key])
             if gate is not None:
                 gate.complete(self.j.data[key])

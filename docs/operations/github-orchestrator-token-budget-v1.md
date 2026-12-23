@@ -1,0 +1,101 @@
+# Contrato focal de orçamento — #553
+
+Candidato inativo, não é autorização de execução nem mudança de assinatura.
+O objetivo é preservar a autoridade do proprietário sobre capacidade e custo
+enquanto a Andy coordena solicitações semanticamente. Não muda produto/canais,
+continuidade ou histórico, nem instala coletor, serviço, banco ou credencial.
+
+## Evidência e fonte
+
+Baseline a569282faf511aee5e7a16e77b2cf04ff2b98839. Código anterior:
+controller.py (Journal, parse_events, sanitize_usage, Projection), native_harness.py
+(pin gpt-6.2-sol/low), leitor MGMT v1. O piloto histórico de slot único permanece
+inalterado quando não se injeta o novo contrato. A autorização de um piloto
+histórico não habilita novos agentes.
+
+Na CLI do AGT, `codex --version` = 0.172.0; `codex app-server generate-json-schema`
+gerou GetAccountRateLimitsResponse, NullableGetAccountRateLimitsParams e
+ThreadTokenUsageUpdatedNotification. Referência oficial:
+https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md
+(account usage reads); usar schema da versão instalada como limite de compatibilidade.
+Campos oficiais: rateLimitsByLimitId, primary/secondary, usedPercent,
+resetsAt (epoch), windowDurationMins, ordinaryUsageAllowed, accountId.
+Se faltar identidade esperada, bucket, janela, reset, permissão ordinária,
+validade ou o método não estiver disponível, admission fail-closed. Não
+deduzir capacidade de outras contas, créditos, reset ou custo.
+Não se usa suporte a Luna Reserve nem resgate de créditos, API paga, login,
+thread/start, turn/start ou fallback. O reader precisa rodar no contexto
+autenticado correto, com identidade esperada fornecida privadamente pelo
+operador; não copia ou lê material de autenticação. A prova real não foi
+executada: a sessão nativa é confinada à identidade dedicada, e ainda não
+há integração/revisão do reader nessa fronteira. O mock JSON-RPC verifica
+método, resposta, timeout e ausência de outros RPCs; não representa saldo
+real. Os pilotos #538/#551 (20.577/22.149 tokens brutos) não calibram consumo
+de programação nem percentuais. Não atribuir as amostras a custo.
+
+Reuso de escossio/andy-codex-supervisor: inspeção de lab_policy.py
+(_objective_budget_within_profile, _exhausted_budget; contexto indisponível
+nega), adaptação de separação entre perfil, objetivo e esgotamento; não
+importa plataforma/execução. Journal e projeção atômica existentes são
+reutilizados para novas tentativas. Sem novo banco.
+
+## Três responsabilidades
+
+- Operador define política privada por conta e época local: slots 1–6,
+  teto global e por tarefa em tokens brutos conhecidos, margem em percentual
+  para auditoria e envelope por classe em tokens e percentual **independentes**.
+  A classe sem envelope explicitamente definido bloqueia. Não há conversão
+  percentual/tokens. A escolha inicial recomendada é negar quando desconhecido,
+  slot único somente após evidência de conta e envelope aceito; nenhum valor
+  arbitrário de margem/teto será instalado. Fixtures são valores inventados.
+- Reader obtém snapshot oficial na conta esperada, com TTL curto e limite
+  de latência; só publica lista permitida de campos. Sem lançamento.
+- Budget.admit reserva via Journal privado separado sob a mesma raiz, reaberto
+  sob flock a cada transação. Identifica issue/run/attempt, modelo/effort,
+  classe e prazo. Reserva ocorre antes da assunção e antes do lançamento
+  há nova validação da cota. O contrato não autoriza nada por si: os gates
+  existentes continuam obrigatórios. Budget.record registra contadores
+  saneados e resultado; cumulativos não são somados a eventos anteriores.
+  Para futuros app-server threads, o chamador associa uma thread nova ao attempt
+  via bind_thread; record_event rejeita identidade divergente e total duplicado.
+  Não misturar threads ou retries.
+  gross=entrada+saída; cache e raciocínio são subconjuntos. Parcial ou cleanup
+  incerto mantém reserva, inclusive após reset ou perda do processo; somente
+  recibo completo e cleanup confirmado permite settlement. Não há auto-retry.
+  A reconciliação manual deverá comprovar contadores/cleanup ou decidir
+  explicitamente a alocação de reservas desconhecidas; não apagar journal.
+
+Estimativa tokens: máximo do envelope aceito e uso medido das tentativas
+liquidadas da mesma classe/modelo/effort; não é limite estatístico nem
+garantia de que a execução cabe. Percentual é envelope conservador separado
+e todas as reservas pendentes e settlements posteriores ao snapshot são
+considerados, inclusive ante alteração externa. Não promete teto rígido
+durante a inferência; o backend pode consumir mais, e outros chats podem
+reduzir cota após o último read. A janela nunca reabilita por conta própria.
+Orçamento global é medido localmente desde época configurada, não saldo
+ChatGPT; não alterar a época para liberar reservas pendentes. Um único
+journal por conta, compartilhado por todos os futuros slots; sem garantia
+de exclusão entre hosts, contas ou chats externos. Não configurar
+políticas concorrentes divergentes. O slot operacional existente continua 1.
+
+## Integração e limites
+
+Seam candidato Controller(budget=..., quota_reader=...): opção de injeção
+em testes e futuro escalonador #554, não habilitada pelo CLI/produção.
+Bloqueio inicial não causa claim/launch; bloqueio após claim mantém
+receibo/reserva para reconciliação sem replay. O campo opcional budget
+versão 1 estende state-v1.json de modo retrocompatível (leitor antigo ignora).
+Observabilidade expõe agregados mínimos, contagem de incertezas e janela
+percentual; não expõe identidade de conta, entradas brutas, mensagens,
+chaves de journal, pricing ou comandos. Vence separadamente do snapshot.
+A UI mostra uso medido conhecido, não saldo. Integração do leitor na
+identidade confinada, política privada calibrada, resolução de reservas
+incertas e integração de eventos app-server multithread ainda exigem revisão
+prévia ao #554. Nenhum lançamento real, configuração, processo de
+supervisor ou deploy modificado.
+
+Testes focais offline: test_orchestrator_token_budget.py, test_github_orchestrator.py,
+test_orchestrator_mgmt.py e test_orchestrator_mgmt_ui.cjs. Gates pesados
+distribuídos por SHA. Auditoria deve avaliar estas limitações antes da
+habilitação; o próximo incremento não pode presumir aprovação ou seis vagas
+reais. Rollback: descartar PR não integrado, não apagar receipts.
