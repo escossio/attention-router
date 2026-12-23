@@ -1,5 +1,4 @@
 """Synthetic account/usage and concurrent journal checks, no provider calls."""
-import datetime as dt
 import importlib.util
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -52,71 +51,71 @@ class TestBudget(unittest.TestCase):
             "cachedInputTokens":8,"reasoningOutputTokens":3},"last":{"inputTokens":20}}}}),FULL)
 
     def test_unknown_and_reset(self):
-        l=self.ledger()
-        self.assertEqual(l.admit(553,"r","a","documentary",None),"quota_unknown_or_blocked")
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",None),"quota_unknown_or_blocked")
         self.assertEqual(b.limits(result(),"wrong","codex",NOW,20)["status"],"unknown")
         self.now=NOW+20
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"quota_unknown_or_blocked")
         self.now=NOW+301
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot(now=self.now)),"admitted")
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot(now=self.now)),"admitted")
 
     def test_external_use_and_model(self):
-        l=self.ledger()
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot(),effort="high"),"budget_identity_or_model")
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"admitted")
-        self.assertEqual(l.revalidate(553,"r","a",snapshot(90)),"quota_margin")
-        self.assertEqual(l.admit(553,"r","b","documentary",snapshot(90)),"quota_margin")
-        self.assertEqual(l.admit(553,"r","b","unknown",snapshot()),"estimate_unknown")
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot(),effort="high"),"budget_identity_or_model")
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(90)),"quota_margin")
+        self.assertEqual(ledger.admit(553,"r","b","documentary",snapshot(90)),"quota_margin")
+        self.assertEqual(ledger.admit(553,"r","b","unknown",snapshot()),"estimate_unknown")
 
     def test_concurrent_1_to_6(self):
         for slots in range(1,7):
             self.path=Path(self.tmp.name)/str(slots)
-            l=self.ledger(slots)
+            ledger=self.ledger(slots)
             def admit(i):
-                return l.admit(553, str(i), "1","documentary",snapshot())
+                return ledger.admit(553, str(i), "1","documentary",snapshot())
             with ThreadPoolExecutor(max_workers=8) as pool:
                 answers=list(pool.map(admit,range(12)))
             self.assertEqual(answers.count("admitted"),slots)
-            self.assertEqual(l.projection(snapshot())["active_reservations"],slots)
+            self.assertEqual(ledger.projection(snapshot())["active_reservations"],slots)
 
     def test_duplicate_partial_and_reconciliation(self):
-        l=self.ledger(1)
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"admitted")
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"duplicate_attempt")
-        self.assertEqual(l.record(553,"r","a",{"input_tokens":30},cumulative=True),"held")
-        self.assertEqual(l.record(553,"r","a",{"input_tokens":30},cumulative=True),"duplicate_or_old_event")
-        self.assertEqual(l.record(553,"r","a",FULL,outcome="failed",cleanup=False),"held")
-        self.assertEqual(l.admit(553,"r","b","documentary",snapshot()),"slot_limit")
-        self.assertEqual(l.record(553,"r","a",FULL,outcome="failed",cleanup=True),"settled")
-        self.assertEqual(l.record(553,"r","a",FULL,outcome="failed",cleanup=True),"already_settled")
+        ledger=self.ledger(1)
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"duplicate_attempt")
+        self.assertEqual(ledger.record(553,"r","a",{"input_tokens":30},cumulative=True),"held")
+        self.assertEqual(ledger.record(553,"r","a",{"input_tokens":30},cumulative=True),"duplicate_or_old_event")
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="failed",cleanup=False),"held")
+        self.assertEqual(ledger.admit(553,"r","b","documentary",snapshot()),"slot_limit")
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="failed",cleanup=True),"settled")
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="failed",cleanup=True),"already_settled")
         v=self.ledger(1).projection(snapshot())
         self.assertEqual(v["active_reservations"],0)
         self.assertEqual(v["measured_tokens"],40)
-        self.assertEqual(l.admit(553,"r","b","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.admit(553,"r","b","documentary",snapshot()),"admitted")
 
     def test_event_identity_and_cumulative_dedup(self):
-        l=self.ledger()
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"admitted")
-        self.assertEqual(l.bind_thread(553,"r","a","synthetic-thread"),"bound")
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.bind_thread(553,"r","a","synthetic-thread"),"bound")
         total={"inputTokens":30,"outputTokens":10,"cachedInputTokens":8,"reasoningOutputTokens":3}
         event={"method":"thread/tokenUsage/updated","params":{"threadId":"wrong","tokenUsage":{"total":total}}}
-        self.assertEqual(l.record_event(553,"r","a",event),"thread_conflict")
+        self.assertEqual(ledger.record_event(553,"r","a",event),"thread_conflict")
         event["params"]["threadId"]="synthetic-thread"
-        self.assertEqual(l.record_event(553,"r","a",event),"held")
-        self.assertEqual(l.record_event(553,"r","a",event),"duplicate_or_old_event")
-        self.assertEqual(l.projection(snapshot())["measured_tokens"],40)
+        self.assertEqual(ledger.record_event(553,"r","a",event),"held")
+        self.assertEqual(ledger.record_event(553,"r","a",event),"duplicate_or_old_event")
+        self.assertEqual(ledger.projection(snapshot())["measured_tokens"],40)
 
     def test_local_budget_and_no_secrets(self):
         p=policy()
         p["global_tokens"]=150
         p["task_tokens"]=150
-        l=b.Budget(self.path,m.Journal,p,lambda:self.now)
-        self.assertEqual(l.admit(553,"r","a","documentary",snapshot()),"admitted")
-        self.assertEqual(l.admit(553,"r","b","documentary",snapshot()),"global_budget")
+        ledger=b.Budget(self.path,m.Journal,p,lambda:self.now)
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.admit(553,"r","b","documentary",snapshot()),"global_budget")
         q=snapshot()
         q["private"]="DO_NOT_EXPOSE"
-        self.assertNotIn("DO_NOT_EXPOSE",json.dumps(l.projection(q)))
-        self.assertNotIn("synthetic", json.dumps(l.projection(q)))
+        self.assertNotIn("DO_NOT_EXPOSE",json.dumps(ledger.projection(q)))
+        self.assertNotIn("synthetic", json.dumps(ledger.projection(q)))
 
     def test_controller_denies_before_write_and_launch(self):
         gh,runner=GH(),Runner()

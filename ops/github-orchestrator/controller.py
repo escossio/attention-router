@@ -571,7 +571,7 @@ def sanitize_usage(usage):
     if not isinstance(usage, dict):
         return None
     clean = {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
-             and type(v) is int and 0 <= v < 2**53}
+             and type(v) is int and v >= 0}
     for sub, parent in (("cached_input_tokens", "input_tokens"), ("reasoning_output_tokens", "output_tokens")):
         if sub in clean and parent in clean and clean[sub] > clean[parent]:
             clean.pop(sub)
