@@ -1,0 +1,118 @@
+/* Dashboard composition adapted from OpenAI Symphony DashboardLive, Apache-2.0.
+ * See SYMPHONY-LICENSE and SYMPHONY-NOTICE. No controller actions. */
+(() => {
+  "use strict";
+  const root = document.getElementById("orchestrator-content");
+  const tab = document.querySelector('[data-tab="orchestrator"]');
+  const unknown = "Desconhecido";
+  const text = (v) => v == null ? unknown : String(v);
+  function node(tag, value, cls) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (value != null) n.textContent = value;
+    return n;
+  }
+  function issue(n) {
+    if (!Number.isSafeInteger(n) || n <= 0) return node("span", unknown);
+    const a = node("a", "#" + n);
+    a.href = "https://github.com/escossio/attention-router/issues/" + n;
+    a.target = "_blank"; a.rel = "noopener noreferrer";
+    return a;
+  }
+  function card(parent, label, value, detail) {
+    const box = node("article", null, "orc-metric-card");
+    box.append(node("p", label, "orc-metric-label"), node("p", text(value), "orc-metric-value"), node("p", detail, "orc-metric-detail"));
+    parent.append(box);
+  }
+  function section(title) {
+    const box = node("section", null, "orc-section-card");
+    box.append(node("h3", title)); root.append(box); return box;
+  }
+  function table(parent, headers, rows) {
+    const wrap = node("div", null, "orc-table-wrap");
+    const t = node("table"); const head = node("thead"); const h = node("tr");
+    headers.forEach(x => h.append(node("th", x)));
+    head.append(h); t.append(head);
+    const body = node("tbody");
+    rows.forEach(row => {
+      const tr = node("tr");
+      row.forEach(x => { const td = node("td"); if (x instanceof Node) td.append(x); else td.textContent = text(x); tr.append(td); });
+      body.append(tr);
+    });
+    t.append(body); wrap.append(t); parent.append(wrap);
+  }
+  function usage(t) {
+    if (!t) return unknown;
+    return ["Entrada: " + text(t.input_tokens), "Saída: " + text(t.output_tokens),
+      "Cache (subconjunto da entrada): " + text(t.cached_input_tokens),
+      "Raciocínio (subconjunto da saída): " + text(t.reasoning_output_tokens)].join(" · ");
+  }
+  const statuses = {disabled:"Fonte não configurada", unavailable:"Snapshot indisponível",
+    access_denied:"Acesso à fonte negado", invalid:"Snapshot inválido", stale:"Dados expirados",
+    timeout:"Tempo limite da consulta", auth:"Autenticação MGMT necessária", error:"Falha na consulta"};
+  let current = null;
+  function render(d) {
+    current = d;
+    root.replaceChildren();
+    const hero = node("header", null, "orc-section-card");
+    hero.append(node("h2", "Orquestrador — observabilidade"), node("p", "Projeção v1 · somente leitura · auditoria manual"));
+    root.append(hero);
+    const fresh = d.status === "fresh" && Date.parse(d.valid_until) >= Date.now();
+    if (!fresh) {
+      hero.append(node("p", statuses[d.status === "fresh" ? "stale" : d.status] || statuses.error, "orc-alert"));
+      if (d.observed_at) hero.append(node("p", "Última observação: " + d.observed_at));
+      return;
+    }
+    const age = Math.max(0, Math.floor((Date.now() - Date.parse(d.observed_at))/1000));
+    hero.append(node("p", "Observado há " + age + " s · " + d.observed_at + " · válido até " + d.valid_until));
+    const metrics = node("div", null, "orc-metric-grid"); root.append(metrics);
+    const modes = {inactive:"Desabilitado", dry_run:"Dry-run", isolated_pilot:"Piloto isolado"};
+    const health = {idle:"Ocioso", running:"Executando", blocked:"Bloqueado", unknown};
+    card(metrics,"Modo",modes[d.mode] || unknown,"Modo declarado pelo produtor");
+    card(metrics,"Saúde",health[d.health] || unknown,"Última coleta GitHub: " + text(d.last_poll?.outcome));
+    card(metrics,"Slots",d.running_count + " / " + d.slot_limit,"Runtime observado, não estado do Project");
+    card(metrics,"Reconciliação",d.pending_reconciliation_count,"Pendências fora da execução ativa");
+    const q = section("GitHub Projects — estado da fila");
+    if (d.queue) {
+      table(q,["Estado","Chamados"],Object.entries(d.queue.counts));
+      const pilots = d.queue.pilots;
+      q.append(node("h4","Pilotos allowlisted (estado observado; não é prova de autorização vigente)"));
+      if (pilots.length) table(q,["Chamado","Estado"],pilots.map(p => [issue(p.issue),p.state]));
+      else q.append(node("p","Nenhum piloto allowlisted observado."));
+    } else q.append(node("p","Fila desconhecida; coleta falhou ou ainda não ocorreu."));
+    const active = section("Sessão ativa — runtime");
+    if (d.running) {
+      const duration = d.running.started_at ? Math.max(0, Math.floor((Date.parse(d.observed_at)-Date.parse(d.running.started_at))/1000)) + " s" : unknown;
+      table(active,["Chamado","Início","Duração na observação","Tokens"],[[issue(d.running.issue),d.running.started_at,duration,usage(d.running.tokens)]]);
+    } else active.append(node("p","Nenhuma sessão ativa observada."));
+    active.append(node("p","Heartbeat individual: desconhecido; apenas validade do snapshot disponível."));
+    const events = section("Coleta, bloqueios e últimas devolutivas");
+    events.append(node("p","Última coleta: " + text(d.last_poll?.at) + " · " + text(d.last_poll?.outcome)));
+    events.append(node("p","Motivo detalhado de espera/bloqueio: desconhecido (não publicado pelo produtor)."));
+    if (d.last_return) table(events,["Chamado","Resultado","Horário","Duração (s)","Tokens"],[[issue(d.last_return.issue),d.last_return.outcome,d.last_return.at,d.last_return.duration_seconds,usage(d.last_return.tokens)]]);
+    else events.append(node("p","Nenhuma devolutiva observada."));
+    const totals = section("Uso de tokens");
+    totals.append(node("p","Agregado histórico, custo, saldo e limite de assinatura: desconhecidos. O contrato não publica totais; cache e raciocínio não são somados novamente."));
+  }
+  let inFlight = false, generation = 0;
+  async function poll() {
+    if (!tab.classList.contains("is-active") || inFlight) return;
+    inFlight = true;
+    const request = ++generation;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const r = await fetch("/api/orchestrator/state",{cache:"no-store",signal:controller.signal,credentials:"same-origin"});
+      const d = r.status === 401 || r.status === 403 ? {status:"auth"} : r.ok ? await r.json() : {status:"error"};
+      if (request === generation) render(d);
+    } catch (err) {
+      if (request === generation) render({status:err.name === "AbortError" ? "timeout" : "error"});
+    } finally { clearTimeout(timeout); inFlight = false; }
+  }
+  tab.addEventListener("click",poll);
+  window.setInterval(poll,5000);
+  window.setInterval(() => {
+    if (current?.status === "fresh" && Date.parse(current.valid_until) < Date.now())
+      render({status:"stale",observed_at:current.observed_at});
+  },1000);
+})();
