@@ -40,6 +40,19 @@ class ResourcePriority(unittest.TestCase):
     def request(self, path, token):
         return 200, {'total_count':len(self.rows), 'check_runs':self.rows}
 
+    def test_unknown_creation_on_another_pr_prevents_a_second_post(self):
+        for lifecycle, suite in ((self.main, "postgres"), (self.shadow, "python")):
+            with self.subTest(suite=suite), sqlite3.connect(self.queue) as db:
+                db.execute(f"CREATE TABLE {lifecycle.table} (id INTEGER, repository TEXT, head_sha TEXT, "
+                           "suite TEXT, phase TEXT, state TEXT, check_run_id INTEGER, pr_number INTEGER)")
+                db.execute(f"INSERT INTO {lifecycle.table} VALUES(1,?,?,?,'creating','PENDING',NULL,10)",
+                           (REPO, SHA, suite))
+                db.commit()
+                job = dict(id=2, repository=REPO, head_sha=SHA, suite=suite, pr_number=11,
+                           phase=None, check_run_id=None)
+                with self.assertRaisesRegex(Uncertain, "CHECK_CREATE_UNRECONCILED"):
+                    lifecycle.ensure_check(job, "distributed-" + suite, "test", self.fail)
+
     def test_explicit_main_intent_does_not_lock_other_publisher(self):
         with self.main.main_priority(REPO, SHA, 'postgres'):
             with self.shadow.candidate_admission() as allow:

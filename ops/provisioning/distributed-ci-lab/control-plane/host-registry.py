@@ -29,7 +29,8 @@ def connect(path: pathlib.Path) -> sqlite3.Connection:
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
-    db.execute("PRAGMA busy_timeout=5000")
+    # A single physical host probe can keep the transaction open for 10s.
+    db.execute("PRAGMA busy_timeout=15000")
     return db
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.executescript(

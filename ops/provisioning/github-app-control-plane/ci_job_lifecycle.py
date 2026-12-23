@@ -107,7 +107,7 @@ class Lifecycle:
         start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         db_path = self.registry_path()
-        with sqlite3.connect(db_path) as db:
+        with sqlite3.connect(db_path, timeout=15) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT value FROM registry_meta WHERE key='ci_selection_policy'").fetchone() != ("explicit",):
                 raise Uncertain("CI_EXPLICIT_POLICY_NOT_ACTIVE")
@@ -115,7 +115,7 @@ class Lifecycle:
         try:
             yield
         finally:
-            with sqlite3.connect(db_path) as db:
+            with sqlite3.connect(db_path, timeout=15) as db:
                 db.execute("DELETE FROM ci_main_intents WHERE repository=? AND suite=? AND sha=? AND owner_pid=? AND owner_start=? AND owner_boot=?",
                            (*key, pid, start, boot))
 
@@ -376,6 +376,21 @@ class Lifecycle:
             # A lost creation response is not a license for another POST.
             if job["phase"] == "creating":
                 raise Uncertain("CHECK_CREATE_UNRECONCILED")
+            if self.explicit_policy():
+                # The lock prevents simultaneous POSTs. An earlier POST for a
+                # different PR may still be invisible after losing its ACK.
+                shadow = self.table == "distributed_shadow_jobs"
+                clause = " AND suite=?" if shadow else ""
+                params = (job["id"], job["repository"], job["head_sha"])
+                if shadow:
+                    params += (job["suite"],)
+                with sqlite3.connect(self.path) as db:
+                    if db.execute(
+                        f"SELECT 1 FROM {self.table} WHERE id<>? AND repository=? AND head_sha=?{clause} "
+                        "AND (phase='creating' OR check_run_id IS NOT NULL OR state='UNRECONCILED')",
+                        params,
+                    ).fetchone():
+                        raise Uncertain("CHECK_CREATE_UNRECONCILED")
             self.save(job, "RUNNING", phase="creating")
             try:
                 check_id = create(self.external_id(job))
