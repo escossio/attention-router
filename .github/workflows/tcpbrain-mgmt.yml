@@ -5,6 +5,7 @@ on:
       - 'ops/provisioning/andy-ops-panel/**'
       - 'tests/test_tcpbrain_mgmt*.py'
       - 'tests/test_andy_ops_panel_compute*'
+      - 'tests/test_orchestrator_mgmt*'
       - '.github/workflows/tcpbrain-mgmt.yml'
   push:
     branches: [main]
@@ -12,6 +13,7 @@ on:
       - 'ops/provisioning/andy-ops-panel/**'
       - 'tests/test_tcpbrain_mgmt*.py'
       - 'tests/test_andy_ops_panel_compute*'
+      - 'tests/test_orchestrator_mgmt*'
       - '.github/workflows/tcpbrain-mgmt.yml'
 permissions:
   contents: read
@@ -30,5 +32,7 @@ jobs:
       - run: node --check ops/provisioning/andy-ops-panel/tcpbrain-mgmt.js
       - run: python -B -m unittest discover -s tests -p 'test_andy_ops_panel_compute*.py' -v
       - run: node --test tests/test_andy_ops_panel_compute_ui.cjs
+      - run: python -B -m unittest discover -s tests -p test_orchestrator_mgmt.py -v
+      - run: node --test tests/test_orchestrator_mgmt_ui.cjs
       - run: node --check ops/provisioning/andy-ops-panel/context-performance.js
       - run: bash -n ops/provisioning/andy-ops-panel/install.sh

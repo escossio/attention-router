@@ -1042,7 +1042,8 @@ class QueueObservationTests(unittest.TestCase):
         fixture.update(mode="inactive", running=None, running_count=0)
         fixture["last_return"] = {"issue": 900001, "sha": SHA, "at": fixture["observed_at"],
             "duration_seconds": 3, "outcome": "ok", "tokens": {"input_tokens": 20, "secret": 11}, "secret": "no"}
-        clock = lambda: m.dt.datetime.fromisoformat("2031-01-01T00:00:00+00:00")
+        def clock():
+            return m.dt.datetime.fromisoformat("2031-01-01T00:00:00+00:00")
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
             p = Path(d) / "state-v1.json"
             p.write_text(json.dumps(fixture))
