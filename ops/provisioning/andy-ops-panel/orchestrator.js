@@ -95,15 +95,18 @@
       absence_confirmed:"Ausência confirmada",return_recorded:"Recibo registrado",
       live_without_expected_owner:"Sem controlador/estado esperado",heartbeat_unavailable:"Heartbeat indisponível",
       heartbeat_expired:"Heartbeat vencido",waiting_ci:"Aguardando CI",
-      waiting_dependency:"Aguardando dependência",verified_checkpoint:"Checkpoint verificado"};
+      waiting_dependency:"Aguardando dependência",verified_checkpoint:"Checkpoint verificado",unbound_remote:"Fila observada, agente não correlacionado"};
     const execution = section("Saúde por tentativa — somente observação");
     if (Array.isArray(d.execution_health) && d.execution_health.length)
-      table(execution,["Chamado","Tentativa","Saúde","Evidência","Idade heartbeat (s)"],
+      table(execution,["Chamado","Tentativa","Saúde","Evidência","Idade heartbeat (s)","Progresso recente","Fase testemunhada"],
         d.execution_health.map(x => {
           const expired = x.state !== "unknown" && Date.parse(x.valid_until) <= Date.now();
+          const progressAge = x.progress_age_seconds == null ? null : x.progress_age_seconds + Math.max(0,Math.floor((Date.now()-Date.parse(d.observed_at))/1000));
+          const progress = progressAge == null || progressAge > 30 ? unknown :
+            ({codex_event:"Evento Codex",workspace_checkpoint:"Checkpoint workspace",terminal:"Terminal"}[x.progress_source] || unknown) + " · " + progressAge + " s";
           return [issue(x.issue),x.attempt,expired ? states.unknown : states[x.state] || unknown,
             expired ? reasons.sample_expired : reasons[x.reason] || unknown,
-            expired ? null : x.heartbeat_age_seconds];
+            expired ? null : x.heartbeat_age_seconds,progress,progressAge != null && progressAge <= 30 ? ({thread_open:"Sessão iniciada",turn_open:"Turno iniciado",turn_closed:"Turno encerrado"}[x.agent_phase] || unknown) : unknown];
         }));
     else execution.append(node("p","Heartbeat individual: desconhecido; nenhuma evidência por tentativa disponível."));
     execution.append(node("p","Heartbeat não prova progresso, conclusão nem autorização de reexecução."));

@@ -822,6 +822,10 @@ def _chat_status() -> dict[str, Any]:
         "last_activity_age_seconds": age_seconds,
         "last_call": last,
         "active_sessions": sessions,
+        # The bounded display may omit real activity; silence cannot prove a
+        # remote agent is idle or thinking. These are not issue-level claims.
+        "terminal_activity": "observed" if sessions or (age_seconds is not None and age_seconds <= 10) else "unknown",
+        "agent_activity": "unknown",
         "recent_calls": list(reversed(calls)),
         "history_persistent": TOOL_HISTORY.is_file(),
     }

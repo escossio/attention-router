@@ -858,7 +858,13 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
     except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     stamp = clock()
-    projection.publish({
+    # This pure helper lives next to controller.py (also for source test loaders).
+    import sys
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from execution_health import unbound_rows
+    unbound = unbound_rows({n: v[1] for n,v in items.items()} if items is not None else None)
+    snapshot = {
         "schema_version": 1, "observation_scope": "queue_only",
         "observed_at": stamp.isoformat(),
         "valid_until": (stamp + dt.timedelta(seconds=2*config["poll_seconds"])).isoformat(),
@@ -867,7 +873,10 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
         "last_poll": {"at": stamp.isoformat(), "outcome": outcome},
         "queue": project_queue(items, config["pilots"]),
         "running": None, "last_return": None, "historical_return": history,
-    })
+    }
+    if unbound:
+        snapshot["execution_health"] = unbound
+    projection.publish(snapshot)
     return 0 if outcome == "ok" else 2
 
 
@@ -902,7 +911,7 @@ class Controller:
         try:
             observations = [r for r in records if r.get("execution_observation")]
             if observations:
-                from execution_health import project, alert_transition, age, SAMPLE_TTL
+                from execution_health import project, alert_transition, age, SAMPLE_TTL, unbound_rows
                 from linux_processes import host_boot
                 try:
                     identity = host_boot()
@@ -925,7 +934,11 @@ class Controller:
                     and 0 <= poll_age <= 2*self.c.get("poll_seconds", 60)) else {}
                 rows = project(observations, now=time.monotonic(), host_boot=identity,
                                active_attempts={self.health_attempt} if self.health_attempt else set(), queue=queue_states)
-                snapshot["execution_health"] = rows
+                if rows is not None:
+                    remote = unbound_rows(queue_states, {row["issue"] for row in rows})
+                    snapshot["execution_health"] = rows + remote if remote is not None and len(rows)+len(remote) <= 256 else None
+                else:
+                    snapshot["execution_health"] = None
                 if rows is not None:
                     by_attempt = {row["attempt"]: row for row in rows}
                     for key, record in self.j.data.items():
@@ -1153,7 +1166,7 @@ class Controller:
                 if self.check(n, pilot, sha, RUN, marker) != item:
                     raise Blocked("item_drift")
                 self.publish("running")
-            def observe_execution(binding, presence, heartbeat=False):
+            def observe_execution(binding, presence, heartbeat=False, progress=None):
                 record = self.j.data[key]
                 old = record.get("execution_observation")
                 if old is None:
@@ -1162,7 +1175,8 @@ class Controller:
                 # No repeated disk writes on every lease tick. Always persist a
                 # first binding or changed identity/presence immediately.
                 sample = old.get("sample") or {}
-                if (sample.get("binding") == binding and sample.get("presence") == presence
+                new_progress = progress is not None and progress.get("count",0) > (old.get("progress") or {}).get("count",0)
+                if (not new_progress and sample.get("binding") == binding and sample.get("presence") == presence
                         and stamp - sample.get("at", -100) < 2
                         and not (heartbeat and old.get("heartbeat") is None)):
                     return
@@ -1177,6 +1191,8 @@ class Controller:
                                 sample={"binding": binding, "presence": presence, "at": stamp})
                 if heartbeat and binding is not None and binding == expected:
                     observed["heartbeat"] = stamp
+                    if new_progress:
+                        observed["progress"] = dict(progress, attempt=old["attempt"])
                 try:
                     self.j.save(key, phase=record["phase"], execution_observation=observed)
                 except OSError:

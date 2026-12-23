@@ -81,11 +81,12 @@ def execution_health(value, observed, now):
     reasons = ("evidence_unavailable", "host_or_boot_changed", "sample_expired",
                "identity_mismatch", "absence_confirmed", "return_recorded",
                "live_without_expected_owner", "heartbeat_unavailable", "heartbeat_expired",
-               "waiting_ci", "waiting_dependency", "verified_checkpoint")
+               "waiting_ci", "waiting_dependency", "verified_checkpoint", "unbound_remote")
     rows = []
     for row in value:
         attempt, run = row["attempt"], row["run"]
-        if any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v) for v in (attempt, run)):
+        unbound = attempt is None and run is None
+        if not unbound and any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v) for v in (attempt, run)):
             raise ValueError("attempt or run")
         elapsed = row["heartbeat_age_seconds"]
         duration = integer(row["valid_for_seconds"])
@@ -96,10 +97,24 @@ def execution_health(value, observed, now):
         elapsed = None if elapsed is None else integer(elapsed)
         if now >= validity and state != "unknown":
             state, reason, elapsed = "unknown", "sample_expired", None
+        source = choice(row.get("progress_source","none"), ("none","codex_event","workspace_checkpoint","terminal"))
+        progress_age = row.get("progress_age_seconds")
+        progress_age = None if progress_age is None else integer(progress_age)
+        phase = choice(row.get("agent_phase","unknown"), ("unknown","thread_open","turn_open","turn_closed"))
+        terminal_activity = choice(row.get("terminal_activity","unknown"), ("unknown","observed","not_observed"))
+        if unbound and (state != "unknown" or reason != "unbound_remote" or source != "none"
+                        or progress_age is not None or phase != "unknown" or terminal_activity != "unknown"
+                        or elapsed is not None):
+            raise ValueError("unbound is not runtime")
+        if progress_age is not None:
+            if progress_age + max(0, int((now-observed).total_seconds())) > 30:
+                source, progress_age, phase = "none", None, "unknown"
         rows.append({"issue": issue(row["issue"]), "run": run, "attempt": attempt,
+                     "progress_source":source,"progress_age_seconds":progress_age,"agent_phase":phase,
+                     "terminal_activity":terminal_activity,
                      "state": state, "reason": reason, "valid_until": validity.isoformat(),
                      "heartbeat_age_seconds": elapsed})
-    if len({row["attempt"] for row in rows}) != len(rows):
+    if len({(row["issue"],row["attempt"]) if row["attempt"] is None else row["attempt"] for row in rows}) != len(rows):
         raise ValueError("duplicate attempt")
     return rows
 
@@ -148,7 +163,7 @@ def sanitize(raw, now):
             raise ValueError("duplicate pilot")
         queue = {"counts": {k: integer(queue["counts"][k]) for k in STATES}, "pilots": pilots}
     health_rows = execution_health(raw.get("execution_health"), observed, now)
-    if scope == "queue_only" and health_rows is not None:
+    if scope == "queue_only" and health_rows is not None and any(row["attempt"] is not None for row in health_rows):
         raise ValueError("queue observation cannot assert execution health")
     poll = raw["last_poll"]
     return {"status": "fresh", "schema_version": 1, "observed_at": observed.isoformat(),

@@ -307,3 +307,27 @@ entrega de alertas e ACL real não foram homologados; são gates posteriores.
 O propósito fundador é tornar evidências de atividade inteligíveis ao
 proprietário sem transformar observação em autoridade. O contrato não
 certifica inteligência contextual, execução multiagente ou produção.
+
+### Complemento obrigatório #552 — silêncio não é paralisação
+
+A projeção distingue heartbeat de contenção, evento recente de sessão/turno
+Codex, terminal e checkpoint de workspace. A fonte nativa observa o prefixo
+completo do JSONL privado já coletado pelo harness, limitado a 256 KiB,
+sem copiar texto ou thread ID; eventos fora da sequência suportada, arquivo
+antigo, parcial ou inacessível produzem ausência de evidência. A idade usa
+mtime como limite conservador de observação recente, convertido para o
+relógio monotônico; novo contador é registrado apenas para o mesmo binding
+e tentativa. Turno aberto é evento testemunhado, não diagnóstico de
+raciocínio interno; turno encerrado não é sucesso de operação. Buffering
+do stdout pode ocultar eventos até flush: nesse intervalo o progresso é
+desconhecido. A classificação de atividade por lease não é progresso.
+O próprio CHAT/CONSOLE publica terminal observado ou desconhecido e estado
+do agente desconhecido; sessões vazias, chamadas recentes e mtime não
+provam o estado de agente. Sem vínculo autorizado entre worktree/issue/attempt
+um mtime de chat remoto não é atribuído a um chamado. O contrato aceita um
+checkpoint de workspace identificado como indício recente, não heartbeat;
+a efetiva aquisição desses checkpoints de chats remotos fica desconhecida
+até uma fonte correlacionada ser disponibilizada. A coleta queue_only pode
+enumerar números dos chamados Em execução com run/attempt nulos e saúde
+unknown, sem afirmar runtime, sem Project item IDs. A UI apresenta progresso
+separado da saúde e o expira em 30s; não altera timeout operacional.

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops/github-orchestrator"))
-from execution_health import classify, project, alert_transition
+from execution_health import classify, project, alert_transition, progress_evidence, unbound_rows
 from linux_processes import process_rows, process_identity
 import native_containment
 
@@ -157,6 +157,60 @@ class HealthTests(unittest.TestCase):
              patch("linux_processes.process_identity",side_effect=[identity,dict(identity,start_ticks=101)]), \
              patch.object(Path,"read_text",return_value="0::/fixture"):
             self.assertIsNone(native_containment.observe_binding(Path("/fixture"),bound,info))
+
+
+    def test_remote_empty_console_and_recent_workspace_are_not_heartbeat(self):
+        queue={900001:"Em execução",900002:"Em execução",900003:"Planejado"}
+        rows=unbound_rows(queue)
+        self.assertEqual([r["issue"] for r in rows],[900001,900002])
+        self.assertTrue(all(r["state"]=="unknown" and r["terminal_activity"]=="unknown" for r in rows))
+        progress=progress_evidence({"attempt":ATTEMPT,"source":"workspace_checkpoint","at":NOW-1,
+                                    "phase":"turn_open"},now=NOW,attempt=ATTEMPT)
+        self.assertEqual(progress["progress_source"],"workspace_checkpoint")
+        self.assertEqual(progress["agent_phase"],"unknown")
+        self.assertEqual(self.state(heartbeat=None), "unknown")
+        self.assertEqual(progress_evidence({"attempt":"other","source":"workspace_checkpoint","at":NOW},
+                                           now=NOW,attempt=ATTEMPT)["progress_source"],"none")
+        self.assertEqual(progress_evidence({"attempt":ATTEMPT,"source":"terminal","at":NOW-31},
+                                           now=NOW,attempt=ATTEMPT)["progress_source"],"none")
+
+    def test_event_prefix_does_not_imply_reasoning_or_success(self):
+        import os
+        if os.geteuid() != 0:
+            self.skipTest("private root-owned native log fixture; pure source tests remain portable")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); log=root/"smoke.stdout"
+            events=[{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"},
+                    {"type":"turn.started"},
+                    {"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"PRIVATE"}}]
+            log.write_text("\n".join(json.dumps(x) for x in events)+"\n")
+            data=native_containment.progress_from_log(root)
+            self.assertEqual(data["phase"],"turn_open")
+            self.assertEqual(data["count"],3)
+            self.assertNotIn("PRIVATE",json.dumps(data))
+            with log.open("a") as f: f.write('{"type":"turn.completed"') # incomplete
+            self.assertEqual(native_containment.progress_from_log(root)["phase"],"turn_open")
+            os.utime(log,(time.time()-31,time.time()-31))
+            self.assertIsNone(native_containment.progress_from_log(root))
+
+    def test_queue_projection_unbound_unknown_only(self):
+        import controller as ctl
+        class GH:
+            def items(self):
+                return {900001:("private-item","Em execução")}
+        class P:
+            def publish(self,value):
+                self.value=value
+        p=P()
+        now=dt.datetime.fromisoformat("2030-01-01T12:01:00+00:00")
+        self.assertEqual(ctl.observe_queue_once(GH(),p,{"poll_seconds":60,"pilots":{}},clock=lambda:now),0)
+        self.assertIsNone(p.value["running_count"])
+        self.assertNotIn("private-item",json.dumps(p.value))
+        spec=importlib.util.spec_from_file_location("unbound_mgmt",ROOT/"ops/provisioning/andy-ops-panel/orchestrator_observability.py")
+        mgmt=importlib.util.module_from_spec(spec);spec.loader.exec_module(mgmt)
+        actual=mgmt.sanitize(p.value,now)
+        self.assertEqual(actual["execution_health"][0]["state"],"unknown")
+        self.assertIsNone(actual["execution_health"][0]["attempt"])
 
     def test_mgmt_projection_ignores_hostile_fields(self):
         spec=importlib.util.spec_from_file_location("health_mgmt", ROOT/"ops/provisioning/andy-ops-panel/orchestrator_observability.py")

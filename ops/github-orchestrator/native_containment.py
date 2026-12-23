@@ -7,9 +7,11 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 NAME = re.compile(r"andy-doc-[0-9a-f]{32}")
@@ -139,10 +141,57 @@ def observe_binding(root, bound, info):
         return None
 
 
-def notify_observation(guard, binding, presence, heartbeat=False):
+def progress_from_log(root):
+    """Bounded read of the existing private Codex JSONL; no payload export.
+    A buffered/partial stream is not evidence of inactivity or internal thought.
+    """
+    try:
+        fd = os.open(root / "smoke.stdout", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            elapsed = time.time() - info.st_mtime
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or not 0 <= info.st_size <= 262144 or not 0 <= elapsed <= 30):
+                return None
+            data = f.read(262145)
+        if len(data) > 262144:
+            return None
+        lines = data.split(b"\n")
+        phase, count, ids = "unknown", 0, set()
+        for line in lines[:-1]:  # never accept a partial event
+            row = json.loads(line)
+            kind = row.get("type")
+            if kind == "thread.started" and phase == "unknown" and str(uuid.UUID(row["thread_id"])) == row["thread_id"]:
+                phase = "thread_open"
+            elif kind == "turn.started" and phase == "thread_open":
+                phase = "turn_open"
+            elif kind == "item.completed" and phase == "turn_open" and isinstance(row.get("item"),dict) and row["item"].get("type") in ("reasoning","agent_message"):
+                identifier = row["item"].get("id")
+                if not isinstance(identifier,str) or not re.fullmatch(r"item_[0-9]+",identifier) or identifier in ids:
+                    return None
+                ids.add(identifier)  # completed item is progress, never current reasoning
+            elif kind == "item.completed" and phase == "thread_open":
+                from controller import CODE_MODE_WARNING
+                if row.get("item") != {"id":"item_0","type":"error","message":CODE_MODE_WARNING} or "item_0" in ids:
+                    return None
+                ids.add("item_0")
+            elif kind == "turn.completed" and phase == "turn_open":
+                phase = "turn_closed"
+            else:
+                return None
+            count += 1
+        if count:
+            return {"source":"codex_event","phase":phase,"count":count,
+                    "at":max(0,time.monotonic()-elapsed)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ImportError):
+        pass
+    return None
+
+
+def notify_observation(guard, binding, presence, heartbeat=False, progress=None):
     callback = getattr(guard, "observe_execution", None)
     if callback is not None:
-        callback(binding, presence, heartbeat)
+        callback(binding, presence, heartbeat, progress)
 
 
 def inspect_observation(root, binding):
@@ -223,7 +272,8 @@ def renew(root, bound, guard=None):
     atomic(root / "unit-lease.json", {"invocation": bound["invocation"], "expires": expiry})
     if guard is not None:
         identity = observe_binding(root, bound, info)
-        notify_observation(guard, identity, "present" if identity else "unknown", heartbeat=identity is not None)
+        notify_observation(guard, identity, "present" if identity else "unknown", heartbeat=identity is not None,
+                           progress=progress_from_log(root) if identity else None)
 
 
 def clean(root):

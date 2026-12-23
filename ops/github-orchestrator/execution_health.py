@@ -5,6 +5,7 @@ STATES = ("active", "waiting", "unknown", "suspect_inactive",
           "terminated_without_return", "orphan")
 SAMPLE_TTL = 8
 HEARTBEAT_TTL = 12
+PROGRESS_TTL = 30
 WAIT_PHASES = ("waiting_ci", "waiting_dependency")
 
 
@@ -52,6 +53,30 @@ def classify(binding, sample, heartbeat, phase, *, now, host_boot, controller_ac
     return unknown
 
 
+def progress_evidence(event, *, now, attempt):
+    """Progress is independently sourced, never a heartbeat or process claim."""
+    if not event or event.get("attempt") != attempt:
+        return {"progress_source": "none", "progress_age_seconds": None, "agent_phase": "unknown"}
+    elapsed = age(now, event.get("at"))
+    source, phase = event.get("source"), event.get("phase")
+    if elapsed is None or elapsed > PROGRESS_TTL or source not in ("codex_event", "workspace_checkpoint", "terminal"):
+        return {"progress_source": "none", "progress_age_seconds": None, "agent_phase": "unknown"}
+    return {"progress_source": source, "progress_age_seconds": math.ceil(elapsed),
+            "agent_phase": phase if source == "codex_event" and phase in ("thread_open","turn_open","turn_closed") else "unknown"}
+
+
+def unbound_rows(queue, bound_issues=()):
+    """GitHub routing alone: no inferred terminal activity or agent state."""
+    if queue is None:
+        return None
+    rows = [{"issue": n, "run": None, "attempt": None, "state": "unknown",
+             "reason": "unbound_remote", "heartbeat_age_seconds":None, "valid_for_seconds":0,
+             "progress_source":"none","progress_age_seconds":None,"agent_phase":"unknown",
+             "terminal_activity":"unknown"} for n, status in sorted(queue.items())
+            if status == "Em execução" and n not in bound_issues]
+    return rows if len(rows) <= 256 else None
+
+
 def alert_transition(previous, state, reason):
     """Deduplicate by attempt (caller journal key) and state/reason transition."""
     if state not in STATES:
@@ -82,7 +107,10 @@ def project(records, *, now, host_boot, active_attempts, queue):
         remaining = max(0, SAMPLE_TTL - sample_age) if sample_age is not None else 0
         if state in ("active", "waiting") and elapsed is not None:
             remaining = min(remaining, max(0, HEARTBEAT_TTL-elapsed))
+        progress = progress_evidence(obs.get("progress"), now=now, attempt=attempt) if binding and (
+            binding.get("host"),binding.get("boot")) == host_boot else progress_evidence(None,now=now,attempt=attempt)
         rows.append({"issue": r["number"], "run": obs["run"], "attempt": attempt,
+                     **progress, "terminal_activity":"unknown",
                      "state": state, "reason": reason,
                      "heartbeat_age_seconds": math.ceil(elapsed) if elapsed is not None else None,
                      "valid_for_seconds": int(remaining)})
