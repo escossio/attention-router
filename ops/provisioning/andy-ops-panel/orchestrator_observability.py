@@ -81,9 +81,30 @@ def sanitize(raw, now):
         return {"status": "stale", "observed_at": observed.isoformat(),
                 "valid_until": valid.isoformat()}
     running = entry(raw["running"])
-    count, slots = integer(raw["running_count"]), integer(raw["slot_limit"])
-    if slots != 1 or count != int(running is not None):
+    slots = integer(raw["slot_limit"])
+    scope = choice(raw.get("observation_scope", "runtime"), ("runtime", "queue_only"))
+    if scope == "queue_only":
+        if (raw["mode"] != "inactive" or raw["health"] != "unknown"
+                or raw["running_count"] is not None or raw["pending_reconciliation_count"] is not None
+                or running is not None or raw["last_return"] is not None):
+            raise ValueError("queue observation cannot assert runtime")
+        count, pending = None, None
+    else:
+        count = integer(raw["running_count"])
+        pending = integer(raw["pending_reconciliation_count"])
+        if count != int(running is not None):
+            raise ValueError("slots")
+    if slots != 1:
         raise ValueError("slots")
+    historical = raw.get("historical_return")
+    if historical is not None:
+        if scope != "queue_only":
+            raise ValueError("historical scope")
+        source_at = stamp(historical["source_observed_at"])
+        history = entry(historical, True)
+        if history["at"] is None or not stamp(history["at"]) <= source_at < observed:
+            raise ValueError("historical time")
+        historical = dict(history, source_observed_at=source_at.isoformat())
     queue = raw["queue"]
     if queue is not None:
         pilots = queue["pilots"]
@@ -98,9 +119,11 @@ def sanitize(raw, now):
             "valid_until": valid.isoformat(), "mode": choice(raw["mode"], ("inactive", "dry_run", "isolated_pilot")),
             "health": choice(raw["health"], ("idle", "running", "blocked", "unknown")),
             "running_count": count, "slot_limit": slots,
-            "pending_reconciliation_count": integer(raw["pending_reconciliation_count"]),
+            "pending_reconciliation_count": pending,
+            "observation_scope": scope,
             "last_poll": {"at": time_value(poll["at"]), "outcome": choice(poll["outcome"], (None, "ok", "error"))},
-            "queue": queue, "running": running, "last_return": entry(raw["last_return"], True)}
+            "queue": queue, "running": running, "last_return": entry(raw["last_return"], True),
+            "historical_return": historical}
 
 
 def configured_id(name):

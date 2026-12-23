@@ -66,11 +66,13 @@
     const age = Math.max(0, Math.floor((Date.now() - Date.parse(d.observed_at))/1000));
     hero.append(node("p", "Observado há " + age + " s · " + d.observed_at + " · válido até " + d.valid_until));
     const metrics = node("div", null, "orc-metric-grid"); root.append(metrics);
+    const queueOnly = d.observation_scope === "queue_only";
+    if (queueOnly) hero.append(node("p", "Coleta pontual da fila GitHub; runtime e recibos não observados."));
     const modes = {inactive:"Desabilitado", dry_run:"Dry-run", isolated_pilot:"Piloto isolado"};
     const health = {idle:"Ocioso", running:"Executando", blocked:"Bloqueado", unknown};
     card(metrics,"Modo",modes[d.mode] || unknown,"Modo declarado pelo produtor");
     card(metrics,"Saúde",health[d.health] || unknown,"Última coleta GitHub: " + text(d.last_poll?.outcome));
-    card(metrics,"Slots",d.running_count + " / " + d.slot_limit,"Runtime observado, não estado do Project");
+    card(metrics,"Slots",queueOnly ? unknown : d.running_count + " / " + d.slot_limit,queueOnly ? "Capacidade prevista: " + d.slot_limit + "; ocupação não observada" : "Runtime observado, não estado do Project");
     card(metrics,"Reconciliação",d.pending_reconciliation_count,"Pendências fora da execução ativa");
     const q = section("GitHub Projects — estado da fila");
     if (d.queue) {
@@ -84,13 +86,18 @@
     if (d.running) {
       const duration = d.running.started_at ? Math.max(0, Math.floor((Date.parse(d.observed_at)-Date.parse(d.running.started_at))/1000)) + " s" : unknown;
       table(active,["Chamado","Início","Duração na observação","Tokens"],[[issue(d.running.issue),d.running.started_at,duration,usage(d.running.tokens)]]);
-    } else active.append(node("p","Nenhuma sessão ativa observada."));
+    } else active.append(node("p",queueOnly ? "Sessões não observadas nesta coleta." : "Nenhuma sessão ativa observada."));
     active.append(node("p","Heartbeat individual: desconhecido; apenas validade do snapshot disponível."));
     const events = section("Coleta, bloqueios e últimas devolutivas");
     events.append(node("p","Última coleta: " + text(d.last_poll?.at) + " · " + text(d.last_poll?.outcome)));
     events.append(node("p","Motivo detalhado de espera/bloqueio: desconhecido (não publicado pelo produtor)."));
     if (d.last_return) table(events,["Chamado","Resultado","Horário","Duração (s)","Tokens"],[[issue(d.last_return.issue),d.last_return.outcome,d.last_return.at,d.last_return.duration_seconds,usage(d.last_return.tokens)]]);
-    else events.append(node("p","Nenhuma devolutiva observada."));
+    else events.append(node("p",queueOnly ? "Recibos não observados nesta coleta." : "Nenhuma devolutiva observada."));
+    if (d.historical_return) {
+      const h = d.historical_return;
+      events.append(node("h4","Recibo histórico — não é execução atual"), node("p","Snapshot de origem: " + h.source_observed_at));
+      table(events,["Chamado","Resultado","Horário original","Duração (s)","Tokens"],[[issue(h.issue),h.outcome,h.at,h.duration_seconds,usage(h.tokens)]]);
+    }
     const totals = section("Uso de tokens");
     totals.append(node("p","Agregado histórico, custo, saldo e limite de assinatura: desconhecidos. O contrato não publica totais; cache e raciocínio não são somados novamente."));
   }

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -768,6 +769,95 @@ class Projection:
         atomic_json(self.path, snapshot, 0o640)
 
 
+def project_queue(items, pilots):
+    """Shared sanitized read-only projection; never expose Project item IDs."""
+    if items is None:
+        return None
+    return {
+        "counts": {state: sum(v[1] == state for v in items.values()) for state in STATES},
+        "pilots": [{"issue": n, "state": v[1]} for n, v in sorted(items.items())
+                   if str(n) in pilots],
+    }
+
+
+def historical_return(directory, clock=now):
+    """Read only an explicit, already sanitized prior projection, not a journal."""
+    root = Path(directory)
+    if not root.is_absolute() or root.resolve() != root:
+        raise Blocked("historical_projection_path")
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in (0o700, 0o750):
+            raise Blocked("historical_projection_directory")
+        file_fd = os.open("state-v1.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) not in (0o600, 0o640)
+                    or info.st_size > 128 * 1024):
+                raise Blocked("historical_projection_file")
+            data = f.read(128 * 1024 + 1)
+            if len(data) > 128 * 1024:
+                raise Blocked("historical_projection_size")
+    finally:
+        os.close(fd)
+    raw = json.loads(data)
+    observed = dt.datetime.fromisoformat(raw["observed_at"])
+    valid = dt.datetime.fromisoformat(raw["valid_until"])
+    receipt = raw["last_return"]
+    if (type(raw["schema_version"]) is not int or raw["schema_version"] != 1
+            or raw.get("observation_scope", "runtime") != "runtime"
+            or raw["mode"] != "inactive" or observed.utcoffset() != dt.timedelta(0)
+            or valid.utcoffset() != dt.timedelta(0) or not observed < valid <= clock()
+            or valid - observed > dt.timedelta(seconds=7200)):
+        raise Blocked("historical_projection_time_or_scope")
+    if receipt is None:
+        return None
+    at = dt.datetime.fromisoformat(receipt["at"])
+    duration = receipt["duration_seconds"]
+    if (at.utcoffset() != dt.timedelta(0) or at > observed
+            or type(receipt["issue"]) is not int or not 0 < receipt["issue"] < 2**53
+            or not isinstance(receipt["sha"], str) or not SHA.fullmatch(receipt["sha"])
+            or receipt["outcome"] not in (*RECEIPT_OUTCOMES, "unknown")
+            or (duration is not None and (type(duration) not in (int, float)
+                                         or not 0 <= duration <= 86400))):
+        raise Blocked("historical_return_invalid")
+    tokens = sanitize_usage(receipt["tokens"])
+    if tokens and any(value >= 2**53 for value in tokens.values()):
+        raise Blocked("historical_tokens_invalid")
+    return {"issue": receipt["issue"], "sha": receipt["sha"], "at": at.isoformat(),
+            "outcome": receipt["outcome"], "duration_seconds": duration,
+            "tokens": tokens, "source_observed_at": observed.isoformat()}
+
+
+def observe_queue_once(github, projection, config, clock=now, history=None):
+    """One bounded observation without a journal, runner, claim or reconciliation.
+
+    GitHub status is not a process inventory. Unknown runtime values must
+    remain null rather than borrowing zeros or refreshing historical data.
+    """
+    items, outcome = None, "error"
+    try:
+        with command_window(time.monotonic() + 30):
+            items = github.items()
+        outcome = "ok"
+    except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    stamp = clock()
+    projection.publish({
+        "schema_version": 1, "observation_scope": "queue_only",
+        "observed_at": stamp.isoformat(),
+        "valid_until": (stamp + dt.timedelta(seconds=2*config["poll_seconds"])).isoformat(),
+        "mode": "inactive", "health": "unknown",
+        "running_count": None, "slot_limit": 1, "pending_reconciliation_count": None,
+        "last_poll": {"at": stamp.isoformat(), "outcome": outcome},
+        "queue": project_queue(items, config["pilots"]),
+        "running": None, "last_return": None, "historical_return": history,
+    })
+    return 0 if outcome == "ok" else 2
+
+
 class Controller:
     def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False):
         self.gh, self.j, self.c, self.runner, self.clock = github, journal, config, runner, clock
@@ -785,9 +875,7 @@ class Controller:
         last = max(returned, key=lambda r: r["history"][-1]["time"], default=None)
         # Only the selected pilots' issue numbers, never project IDs, authorization,
         # journal keys, markers, raw comments, paths, log hashes or agent text.
-        queue = None if self.observed_items is None else {
-            "counts": {state: sum(v[1] == state for v in self.observed_items.values()) for state in STATES},
-            "pilots": [{"issue": n, "state": v[1]} for n, v in sorted(self.observed_items.items()) if str(n) in self.c["pilots"]]}
+        queue = project_queue(self.observed_items, self.c["pilots"])
         last_return = None if last is None else {"issue": last["number"], "sha": last["sha"],
             "outcome": last.get("outcome", "unknown"), "at": last["history"][-1]["time"],
             "duration_seconds": last.get("duration_seconds"), "tokens": last.get("usage")}
@@ -1273,7 +1361,9 @@ def main():
     modes.add_argument("--live-once", action="store_true")
     modes.add_argument("--pilot-window-seconds", type=int)
     modes.add_argument("--watch-dry-run", action="store_true")
+    modes.add_argument("--observe-queue-once", action="store_true")
     parser.add_argument("--projection-dir")
+    parser.add_argument("--historical-projection-dir")
     parser.add_argument("--native-release-id", type=int)
     args = parser.parse_args()
     config_path = Path(args.config)
@@ -1293,6 +1383,25 @@ def main():
             or not Path(args.state).is_dir() or Path(args.state).stat().st_uid != 0
             or Path(args.state).stat().st_mode & 0o077):
         raise Blocked("native_state_not_private")
+    if args.historical_projection_dir and not args.observe_queue_once:
+        raise Blocked("historical_projection_scope")
+    if args.observe_queue_once:
+        # No reuse of a private journal or worker construction. The state
+        # argument is solely an exclusion boundary for the output directory.
+        if not args.projection_dir or args.native_release_id is not None or config["pilots"]:
+            raise Blocked("queue_observation_scope")
+        projection = Projection(args.projection_dir, args.state)
+        info = projection.root.stat()
+        if (info.st_uid != os.geteuid() or info.st_gid != os.getegid()
+                or stat.S_IMODE(info.st_mode) not in (0o700, 0o750)):
+            raise Blocked("queue_projection_identity")
+        history = None
+        if args.historical_projection_dir:
+            source = Path(args.historical_projection_dir)
+            if source == projection.root or source in projection.root.parents or projection.root in source.parents:
+                raise Blocked("historical_projection_overlap")
+            history = historical_return(source)
+        return observe_queue_once(GitHub(config), projection, config, history=history)
     journal = Journal(args.state)
     try:
         github = GitHub(config)

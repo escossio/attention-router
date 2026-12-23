@@ -994,3 +994,70 @@ class TestNativeRelease(unittest.TestCase):
                 for prohibited in ("PRIVATE_MODEL_OUTPUT", "SECRET_TOKEN", "SECRET_WARNING",
                                    "PRIVATE_KEY", m.CODE_MODE_WARNING):
                     self.assertNotIn(prohibited, body)
+
+class QueueObservationTests(unittest.TestCase):
+    def test_cli_observation_never_constructs_journal_or_runner(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config.json"
+            config.write_text(json.dumps({"repo":"escossio/attention-router","project_owner":"escossio",
+                "project":1,"authority":"escossio","poll_seconds":60,"pilots":{}}))
+            projection = root / "output"
+            projection.mkdir(mode=0o700)
+            state = root / "absent-state"
+            args = ["controller.py", "--config",str(config),"--state",str(state),
+                    "--projection-dir",str(projection),"--observe-queue-once"]
+            with patch.object(sys,"argv",args), patch.object(m,"GitHub",return_value=GH()), \
+                 patch.object(m,"Journal",side_effect=AssertionError("journal")), \
+                 patch.object(m,"NativeRunner",side_effect=AssertionError("runner")):
+                self.assertEqual(m.main(),0)
+            self.assertFalse(state.exists())
+            self.assertTrue((projection / "state-v1.json").is_file())
+
+    def test_queue_only_never_claims_or_asserts_runtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            projection = m.Projection(d, Path(d).parent / "separate-state")
+            gh = GH()
+            config = {"poll_seconds": 60, "pilots": {}}
+            self.assertEqual(m.observe_queue_once(gh, projection, config), 0)
+            snapshot = json.loads(projection.path.read_text())
+            self.assertEqual(snapshot["observation_scope"], "queue_only")
+            self.assertEqual(snapshot["queue"]["counts"][m.QUEUE], 2)
+            self.assertIsNone(snapshot["running_count"])
+            self.assertIsNone(snapshot["pending_reconciliation_count"])
+            self.assertIsNone(snapshot["last_return"])
+            self.assertEqual(snapshot["health"], "unknown")
+            self.assertFalse(gh.writes)
+            self.assertNotIn("id536", json.dumps(snapshot))
+            gh.failure = "read"
+            self.assertEqual(m.observe_queue_once(gh, projection, config), 2)
+            failed = json.loads(projection.path.read_text())
+            self.assertEqual(failed["last_poll"]["outcome"],"error")
+            self.assertIsNone(failed["queue"])
+            self.assertFalse(gh.writes)
+
+    def test_historical_receipt_immutable_time_and_sanitized(self):
+        fixture = json.loads((Path(__file__).parents[1] / "ops/github-orchestrator/fixtures/state-v1.json").read_text())
+        fixture.update(mode="inactive", running=None, running_count=0)
+        fixture["last_return"] = {"issue": 900001, "sha": SHA, "at": fixture["observed_at"],
+            "duration_seconds": 3, "outcome": "ok", "tokens": {"input_tokens": 20, "secret": 11}, "secret": "no"}
+        clock = lambda: m.dt.datetime.fromisoformat("2031-01-01T00:00:00+00:00")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            p = Path(d) / "state-v1.json"
+            p.write_text(json.dumps(fixture))
+            p.chmod(0o640)
+            receipt = m.historical_return(d, clock)
+            self.assertEqual(receipt["source_observed_at"],fixture["observed_at"])
+            self.assertEqual(receipt["at"],fixture["observed_at"])
+            self.assertEqual(receipt["tokens"],{"input_tokens":20})
+            self.assertNotIn("secret",receipt)
+            projection = m.Projection(out, Path(out).parent / "separate-state")
+            m.observe_queue_once(GH(),projection,{"poll_seconds":60,"pilots":{}},clock,receipt)
+            result = json.loads(projection.path.read_text())
+            self.assertEqual(result["historical_return"],receipt)
+            self.assertIsNone(result["last_return"])
+            self.assertNotEqual(result["observed_at"],receipt["source_observed_at"])
+            p.chmod(0o644)
+            with self.assertRaises(m.Blocked):
+                m.historical_return(d,clock)
