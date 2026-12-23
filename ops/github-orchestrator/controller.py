@@ -570,8 +570,12 @@ def parse_events(raw, context, rc, outcome=None, *, client_pin=None):
 def sanitize_usage(usage):
     if not isinstance(usage, dict):
         return None
-    return {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
-            and type(v) is int and v >= 0} or None
+    clean = {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens")
+             and type(v) is int and v >= 0}
+    for sub, parent in (("cached_input_tokens", "input_tokens"), ("reasoning_output_tokens", "output_tokens")):
+        if sub in clean and parent in clean and clean[sub] > clean[parent]:
+            clean.pop(sub)
+    return clean or None
 
 
 def atomic_json(path, value, mode=0o600):
@@ -881,13 +885,25 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
 
 
 class Controller:
-    def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False):
+    def read_quota(self):
+        # Reader failure is an unavailable acquisition, not a provider
+        # observation. Budget persists its local barrier; never log raw errors.
+        try:
+            return self.quota_reader() if self.quota_reader else None
+        except Exception:
+            return None
+
+    def __init__(self, github, journal, config, runner, clock=now, projection=None, mode="dry_run", stop=lambda: False, budget=None, quota_reader=None):
         self.gh, self.j, self.c, self.runner, self.clock = github, journal, config, runner, clock
         self.projection, self.mode, self.stop = projection, mode, stop
         self.observed_items, self.last_poll, self.poll_outcome = None, None, None
         self.active = None
         self.health_attempt = None
         self.projection_errors = 0
+        # Optional candidate seam; legacy one-shot gates remain unchanged.
+        # No operational config or account reader is enabled by this PR.
+        self.budget, self.quota_reader = budget, quota_reader
+        self.quota_snapshot = None
 
     def publish(self, health):
         if self.projection is None:
@@ -905,9 +921,13 @@ class Controller:
         snapshot = {"schema_version": 1, "observed_at": stamp.isoformat(),
                     "valid_until": (stamp + dt.timedelta(seconds=2*self.c.get("poll_seconds", 60))).isoformat(),
                     "mode": self.mode, "health": health, "running_count": int(self.active is not None),
-                    "slot_limit": 1, "pending_reconciliation_count": sum(r["phase"] != "done" and (not self.active or r["number"] != self.active["issue"]) for r in records),
+                    "slot_limit": 1, "pending_reconciliation_count": sum((r["phase"] != "done" or self.budget_unresolved(r)) and (not self.active or r["number"] != self.active["issue"]) for r in records),
                     "last_poll": {"at": self.last_poll, "outcome": self.poll_outcome},
                     "queue": queue, "running": self.active, "last_return": last_return}
+        if self.budget is not None:
+            view = self.budget.projection(self.quota_snapshot)
+            if isinstance(view, dict):
+                snapshot["budget"] = view
         try:
             observations = [r for r in records if r.get("execution_observation")]
             if observations:
@@ -1004,8 +1024,62 @@ class Controller:
             raise Blocked("claim_not_confirmed")
         return item
 
+    @staticmethod
+    def budget_unresolved(r):
+        return r.get("budget_required") is True and r.get("budget_status") != "settled"
+
+    def account_result(self, key, r):
+        """Durable receipt first, accounting second, external return last.
+        A crash after budget commit retries only the same accounting receipt.
+        A recorded uncertainty requires audit reconciliation, not another run.
+        """
+        if not r.get("budget_required") or r.get("budget_status") not in (None, "pending"):
+            return
+        status = self.try_budget_receipt(r)
+        body = r["return_body"] + f" Contabilização de orçamento: {status}."
+        if status != "settled":
+            body += " Reserva/recibo requer reconciliação pela auditoria; sem replay."
+        self.j.save(key, phase="result", budget_status=status, return_body=body)
+
+    def try_budget_receipt(self, r):
+        status = "budget_reader_missing"
+        if self.budget is not None:
+            try:
+                status = self.budget.record(r["number"], r["run_id"], str(r["attempt"]),
+                                            r.get("usage"), outcome=r.get("outcome"),
+                                            cleanup=r.get("cleanup_confirmed") is True)
+            except Exception:
+                # No private exception body in journal/public return.
+                status = "budget_persistence_error"
+        if status in ("settled", "already_settled"):
+            status = "settled"
+        elif status not in ("held", "budget_lock_unavailable", "unknown_attempt",
+                            "thread_conflict", "counter_regression_reconcile",
+                            "budget_reader_missing", "budget_persistence_error"):
+            status = "budget_result_unknown"
+        return status
+
+    def reconcile_budget_receipt(self, key):
+        """Audit-directed retry of accounting only, never a launch or GitHub POST.
+        The original external return stays immutable. A conflict or partial
+        observation requires additional evidence, not retrying identical data.
+        """
+        r = self.j.data.get(key)
+        if not r or r["phase"] != "done" or not r.get("budget_required"):
+            return "budget_reconciliation_not_applicable"
+        if r.get("budget_status") == "settled":
+            return "settled"
+        if r.get("budget_status") not in ("budget_lock_unavailable", "budget_persistence_error",
+                                           "budget_reader_missing", "budget_result_unknown"):
+            return "budget_evidence_required"
+        status = self.try_budget_receipt(r)
+        self.j.save(key, phase="done", budget_status=status)
+        return status
+
     def return_result(self, key, r):
         # Only reconcile exact own claim and result; never retry an uncertain POST.
+        if r["phase"] == "result":
+            self.account_result(key, r)
         n = r["number"]
         gate = getattr(self.runner, "release", None)
         if gate is not None:
@@ -1094,6 +1168,9 @@ class Controller:
                     self.j.save(key, phase="result", return_body=body)
                     self.return_result(key, r)
             return "reconciled"
+        if any(self.budget_unresolved(r) for r in self.j.data.values()):
+            self.publish("blocked")
+            return "budget_reconciliation_required"
         items = self.read_items()
         sha = self.gh.main()
         if gate is not None and live:
@@ -1119,6 +1196,17 @@ class Controller:
             if not live:
                 return "eligible_dry_run"
             self.ensure_open_window()
+            budget_run = None
+            if self.budget is not None:
+                # No paid call: the supplied reader must return the official
+                # verified-account snapshot or unknown. Reserve before claim,
+                # authorization consumption, or worker launch.
+                self.quota_snapshot = self.read_quota()
+                budget_run = str(pilot["comment_id"])
+                reason = self.budget.admit(n, budget_run, "1", "documentary", self.quota_snapshot)
+                if reason != "admitted":
+                    self.publish("blocked")
+                    return reason
             gate = getattr(self.runner, "release", None)
             if gate is not None:
                 self.ensure_open_window()
@@ -1135,7 +1223,11 @@ class Controller:
                 marker = claim_receipt(n, sha, pilot, gate.proof)
             self.j.save(key, phase="reserved", number=n, item=item, marker=marker,
                         sha=sha, approval_id=pilot["comment_id"],
-                        preflight=gate.proof if gate is not None else None)
+                        preflight=gate.proof if gate is not None else None,
+                        run_id=str(pilot["comment_id"]), attempt=1,
+                        budget_required=self.budget is not None,
+                        model="gpt-6.2-sol" if gate is not None else None,
+                        effort="low" if gate is not None else None)
             if self.check(n, pilot, sha, QUEUE) != item:
                 raise Blocked("item_drift")
             self.ensure_open_window()
@@ -1149,6 +1241,13 @@ class Controller:
             if self.check(n, pilot, sha, RUN, marker) != item:
                 raise Blocked("item_drift")
             self.ensure_open_window()
+            if self.budget is not None:
+                self.quota_snapshot = self.read_quota()
+                reason = self.budget.revalidate(n, budget_run, "1", self.quota_snapshot)
+                if reason != "admitted":
+                    self.publish("blocked")
+                    raise Blocked(reason)
+                self.ensure_open_window()
             worker_name = "andy-doc-" + uuid.uuid4().hex
             self.j.save(key, phase="launch_attempted", worker_name=worker_name)
             # An attempt-local identity is journaled before a native launch.
@@ -1244,6 +1343,9 @@ class Controller:
             self.j.save(key, phase="result", return_body=body, outcome=outcome, duration_seconds=duration, usage=usage, warnings=warnings,
                         cleanup_confirmed=receipt.get("cleanup_confirmed") is True)
             self.return_result(key, self.j.data[key])
+            if self.budget_unresolved(self.j.data[key]):
+                self.publish("blocked")
+                return "budget_reconciliation_required"
             if gate is not None:
                 gate.complete(self.j.data[key])
             self.publish("idle")

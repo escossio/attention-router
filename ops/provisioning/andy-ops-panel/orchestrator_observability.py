@@ -119,6 +119,33 @@ def execution_health(value, observed, now):
     return rows
 
 
+def budget_view(v, now):
+    if not isinstance(v, dict) or v.get("version") != 1:
+        raise ValueError("budget schema")
+    result = {"version": 1, **{k: integer(v[k]) for k in
+              ("active_reservations", "reserved_tokens", "measured_tokens", "uncertain_attempts")}}
+    q = v["quota"]
+    out = {"status": "unknown", "source": "codex-app-server/account/rateLimits/read", "windows": []}
+    if q.get("source") != out["source"]:
+        raise ValueError("budget provenance")
+    if q.get("status") == "known":
+        observed, valid = integer(q["observed_at"]), integer(q["valid_until"])
+        if observed <= now.timestamp() < valid <= observed + 300:
+            w = q["windows"]
+            if not isinstance(w, list) or len(w) != 2 or {x["kind"] for x in w} != {"primary", "secondary"}:
+                raise ValueError("budget windows")
+            rows = []
+            for x in w:
+                used, reset, duration = integer(x["used_percent"]), integer(x["reset_at"]), integer(x["duration_minutes"])
+                if used > 100 or reset <= now.timestamp() or not 1 <= duration <= 525600:
+                    raise ValueError("budget window")
+                rows.append({"kind": x["kind"], "used_percent": used, "reset_at": reset, "duration_minutes": duration})
+            out.update(status="known", windows=rows, observed_at=observed, valid_until=valid,
+                       ordinary_allowed=q.get("ordinary_allowed") is True)
+    result["quota"] = out
+    return result
+
+
 def sanitize(raw, now):
     if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
         raise ValueError("schema")
@@ -174,7 +201,8 @@ def sanitize(raw, now):
             "observation_scope": scope,
             "last_poll": {"at": time_value(poll["at"]), "outcome": choice(poll["outcome"], (None, "ok", "error"))},
             "queue": queue, "running": running, "last_return": entry(raw["last_return"], True),
-            "historical_return": historical, "execution_health": health_rows}
+            "historical_return": historical, "execution_health": health_rows,
+            **({"budget": budget_view(raw["budget"], now)} if "budget" in raw else {})}
 
 
 def configured_id(name):
