@@ -158,3 +158,31 @@ class OrchestratorTests(unittest.TestCase):
                 http.shutdown()
                 http.server_close()
                 thread.join(timeout=2)
+
+class QueueOnlyContractTests(unittest.TestCase):
+    def test_unknown_runtime_and_historical_receipt(self):
+        load_panel()
+        from orchestrator_observability import sanitize
+        raw = copy.deepcopy(FIXTURE)
+        raw.update(observation_scope="queue_only", mode="inactive", health="unknown",
+                   running=None,running_count=None,pending_reconciliation_count=None,last_return=None)
+        historic = (NOW - dt.timedelta(days=1)).isoformat()
+        raw["historical_return"] = dict(issue=900001,sha="a"*40,at=historic,
+            source_observed_at=historic,outcome="ok",duration_seconds=12,
+            tokens={"input_tokens":3, "private":55},private="secret")
+        response = sanitize(raw,NOW)
+        self.assertEqual(response["status"],"fresh")
+        self.assertIsNone(response["running_count"])
+        self.assertIsNone(response["pending_reconciliation_count"])
+        self.assertEqual(response["historical_return"]["at"],historic)
+        self.assertEqual(response["historical_return"]["tokens"], {"input_tokens":3})
+        self.assertNotIn("secret",json.dumps(response))
+        self.assertEqual(sanitize(raw,NOW+dt.timedelta(hours=3))["status"],"stale")
+        for change in ({"running_count":0},{"pending_reconciliation_count":0},
+                       {"health":"idle"},{"mode":"isolated_pilot"},
+                       {"last_return":raw["historical_return"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                sanitize(dict(raw,**change),NOW)
+        raw["historical_return"]["source_observed_at"] = raw["observed_at"]
+        with self.assertRaises(ValueError):
+            sanitize(raw,NOW)

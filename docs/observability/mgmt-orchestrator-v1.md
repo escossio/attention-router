@@ -164,3 +164,86 @@ sintético ou ler arquivo de ambiente privado. Não foi invocado
 o produtor #535, não houve credenciais reais nem mudança no proxy ou
 MGMT. A configuração e ACL reais, segregação do MGMT root e integração
 com produtor vivo continuam pendentes de gate e janela próprios.
+
+## #541 — integração pontual de fonte real, candidata (sem ativação)
+
+O produtor canônico continua sendo controller.py; o consumidor continua sendo
+orchestrator_observability.py e a rota GET existente. Não há segundo backend,
+publicador de checks, loop, serviço, novo listener, acesso do painel ao journal
+ou autoridade derivada da observação.
+
+Novo modo mutuamente exclusivo `--observe-queue-once`: uma consulta paginada
+Project V2 via o leitor existente, com deadline absoluto de 30 s; nenhuma
+instância de Journal, Runner, NativeRelease, claim, tick ou retorno. O arquivo
+config deve delimitar o repositório/Project já existentes e pilots vazio. O
+argumento --state só delimita uma origem proibida para a saída; não abre nem
+cria estado. Salva exclusivamente state-v1.json atomicamente no diretório
+pré-provisionado, separado do journal e da projeção histórica. O UID e GID
+efetivos do produtor devem coincidir com os do diretório. Não dá ao MGMT
+credenciais GitHub. Preferir credencial dedicada somente leitura em futura
+janela; nunca exportar token para MGMT. O ensaio usou a leitura GitHub
+institucional já autorizada, não prova privilégios mínimos desse token.
+
+Extensão v1: observation_scope ausente equivale a runtime (sem alteração do
+contrato do piloto histórico). queue_only exige mode=inactive, health=unknown,
+running_count e pending_reconciliation_count nulos, running e last_return
+nulos, slot_limit=1 (capacidade prevista, não ocupação observada). A idade
+e última coleta referem-se à fila. Sucesso ou falha não inferem sessões,
+PIDs, saúde, reconciliação ou recibos. Consumidor anterior rejeita a extensão
+em vez de mostrar zeros; atualizar ambos apenas em janela aprovada. Falha
+na coleta publica queue=null e outcome=error; a validade permanece limitada,
+sem reutilizar cache. Ausência, falha de ACL, inválido e stale continuam
+distintos. A atualização é pontual, não promete telemetria contínua.
+
+Opcional --historical-projection-dir lê SOMENTE state-v1.json de uma
+projeção anterior inativa, expirada, UID produtor, arquivo regular e
+permissões limitadas; tamanho máximo 128 KiB, sem symlink/hardlink final.
+Origem explicitamente indicada pelo operador, não descoberta pelo browser.
+Valida timestamps UTC, schema, SHA, issue, resultado e contadores. Publica
+apenas historical_return com timestamp original e source_observed_at;
+não atualiza a idade do recibo nem o converte em last_return atual. Não
+publica paths, journal, logs, comandos, identidade de processo ou tokens
+de autenticação. Falha da origem histórica aborta essa coleta; omitir a
+opção permite coleta de fila sem recibo histórico. Snapshot stale não
+exibe dados runtime, inclusive recibos; não refrescar artificialmente.
+
+### Runbook para janela futura (não executar em produção nesta etapa)
+
+1. Conferir decisão e SHA integrado/checks, estado inativo e marker #538
+   preservado. Definir diretório local de projeção dedicado e separado do
+   journal, histórico e raiz pública; produtor e leitor com identidades
+   distintas, grupo de leitura exclusivo. Preparar diretório 0750, dono
+   produtor/grupo leitor; escritor executa com EGID leitor, arquivo 0640
+   por rename. Verificar ACL efetiva e ancestrais. Não criar/alterar contas
+   ou grupos sem autorização operacional. MGMT atual root não fornece
+   isolamento DAC: não alegar isolamento real até revisar o serviço.
+2. Com checkout verificado e configuração privada de leitura (pilots={}),
+   executar manualmente uma única coleta, usando os placeholders privados:
+
+   ```sh
+   python3 -B ops/github-orchestrator/controller.py \
+     --config "$READ_CONFIG" --state "$JOURNAL_EXCLUSION" \
+     --observe-queue-once --projection-dir "$PROJECTION_DIR" \
+     --historical-projection-dir "$HISTORICAL_PROJECTION_DIR"
+   ```
+
+   Omitir a última opção se não houver origem histórica verificável.
+   Comprovar grupo efetivo, modos, digest, data e leitura autorizada.
+   Não usar watch/live/window, cron, timer nem invocar Codex.
+3. Somente em decisão de publicação própria: backup da configuração MGMT
+   e artefatos existentes; publicar delta consumidor pelo procedimento
+   vigente do painel e configurar privadamente os quatro parâmetros já
+   documentados com os UIDs/GID e diretório verificados. Manter auth
+   existente; testar 401 sem credencial, GET autenticado, POST negado,
+   dados fresh, expiração, ausência, ACL, COMPUTE íntegro e sem processo
+   novo. Nenhum acesso anônimo ou credencial do produtor no painel.
+4. Rollback: repor backup exato do consumidor e ambiente (ou remover só
+   os quatro parâmetros previamente ausentes), revalidar disabled e
+   COMPUTE; não tocar journal, histórico, marker, credenciais, slots,
+   serviços alheios ou tarefas GitHub. Recolhimento de staging separado.
+
+Esta preparação atende ao propósito fundador: tornar a fonte real
+compreensível sem transformar observação em autorização. Não é prova
+de automação contínua, orçamento global, isolamento de produção ou
+homologação de supervisor. Ciclo de vida, limites de consumo, escolha de
+modelo/esforço e auditoria manual permanecem sob os gates do #541.
