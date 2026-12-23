@@ -21,11 +21,16 @@ pytestmark = pytest.mark.postgres
 
 
 @pytest.mark.parametrize("lab", ["client-query"], indirect=True)
-@pytest.mark.parametrize("withdrawal", ["consent_before", "postgres_before", "retention_before", "consent_during"])
+@pytest.mark.parametrize("withdrawal", [
+    "consent_before", "postgres_before", "retention_before", "consent_during",
+    "session_before_gate", "session_after_headers",
+])
 def test_staged_client_session(Session, lab, context_reader, withdrawal):  # noqa: F811
     ids, clock, observe, _, change, pilot, scope, consent, no_effects, config = lab
     role, restricted = context_reader
-    bearer = issue(Session, enroll_device(Session), NOW).session_token
+    issued = issue(Session, enroll_device(Session), NOW)
+    bearer = issued.session_token
+    auth_now = [NOW]
     scope_ref = "ctx_" + token_hex(24)
     foreign_ref = "ctx_" + token_hex(24)
     owner_scope = ClientContextScope(
@@ -40,7 +45,7 @@ def test_staged_client_session(Session, lab, context_reader, withdrawal):  # noq
             foreign_ref: replace(owner_scope, tenant_id="other"),
         },
         consent=consent, epoch=pilot._epoch, read=read,
-        clock=pilot._clock, auth_clock=lambda: NOW,
+        clock=pilot._clock, auth_clock=lambda: auth_now[0],
     )
 
     observe("plan")
@@ -70,13 +75,48 @@ def test_staged_client_session(Session, lab, context_reader, withdrawal):  # noq
     assert accepted.headers["cache-control"] == "no-store"
     assert accepted.json() == {"evidence": expected}
 
-    if withdrawal != "consent_during":
+    if withdrawal == "session_after_headers":
+        application = staged_app(original)
+        events = []
+
+        async def instrumented(scope, receive, send):
+            async def observed_send(message):
+                if message["type"] == "http.response.start" and message["status"] == 200:
+                    await send(message)
+                    events.append("headers")
+                    # Advance only the real ClientSession authentication clock.
+                    # No concurrent DB writer or artificial grant is involved.
+                    auth_now[0] = issued.expires_at
+                    events.append("session_expired")
+                    return
+                if message.get("body"):
+                    events.append("body")
+                await send(message)
+
+            await application(scope, receive, observed_send)
+
+        with TestClient(instrumented) as client:
+            disclosed = ask(client)
+        with TestClient(application) as client:
+            denied = ask(client)
+        assert denied.status_code == 503 and denied.content == b""
+        no_effects()
+        # Record only the exact counterexample as expected failure, not setup or
+        # unrelated errors. The held SQL locks do not stop a clock advancing.
+        if disclosed.content == accepted.content and events == ["headers", "session_expired", "body"]:
+            assert disclosed.status_code == 200
+            pytest.xfail("Current ASGI handoff does not recheck session expiry after headers")
+        assert disclosed.content == b""
+        assert events[:2] == ["headers", "session_expired"]
+    elif withdrawal != "consent_during":
         def compute(evidence, question):
-            # Both operations use the writer paths and can commit after capture closes.
+            # Withdrawals can commit after capture closes; expiry uses a controlled clock.
             if withdrawal == "consent_before":
                 assert consent.revoke(ids["confirm"])
             elif withdrawal == "postgres_before":
                 change(lambda context: context.revoke_message(ids["confirm"]))
+            elif withdrawal == "session_before_gate":
+                auth_now[0] = issued.expires_at
             else:
                 # No epoch or consent revision changes. Exact source revalidation
                 # must still catch the expiry of the captured dependency set.
@@ -86,6 +126,10 @@ def test_staged_client_session(Session, lab, context_reader, withdrawal):  # noq
         with TestClient(staged_app(original, compute)) as client:
             denied = ask(client)
         assert denied.status_code == 503 and denied.content == b""
+        if withdrawal == "session_before_gate":
+            with TestClient(staged_app(original)) as client:
+                denied_again = ask(client)
+            assert denied_again.status_code == 503 and denied_again.content == b""
     else:
         application = staged_app(original)
         contended = Event()
