@@ -18,7 +18,7 @@ sys.path.insert(0, "/usr/local/lib/andy-github-app")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
-from ci_job_lifecycle import Lifecycle, serve
+from ci_job_lifecycle import Lifecycle, Uncertain, serve
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -265,7 +265,22 @@ def render_summary(summary: dict | None, *, reprofiled: bool) -> str:
             f"{data.get('passed_tests','?')} | {data.get('target_files','?')} |"
         )
     return "\n".join(parts)
-def execute_exact_sha(repo: str, pr_number: int, sha: str, *, merged_main: bool = False, queued=None) -> tuple[str, str, int | None]:
+def execute_exact_sha(repo, pr_number, sha, *, merged_main=False, queued=None):
+    manager = lifecycle()
+    if queued is not None or not manager.explicit_policy():
+        return _execute_exact_sha(repo, pr_number, sha, merged_main=merged_main, queued=queued)
+    if not manager.path.is_file():
+        return "REFUSED", "CI_QUEUE_LEDGER_UNAVAILABLE", None
+    with manager.exact_lock(repo, sha, "postgres") as acquired:
+        if not acquired:
+            return "REFUSED", "EXACT_SHA_SUITE_PUBLISHER_BUSY", None
+        try:
+            return _execute_exact_sha(repo, pr_number, sha, merged_main=merged_main, queued=queued)
+        except Uncertain as error:
+            return "UNRECONCILED", str(error), None
+
+
+def _execute_exact_sha(repo: str, pr_number: int, sha: str, *, merged_main: bool = False, queued=None) -> tuple[str, str, int | None]:
     if queued is not None:
         token, check_id, stage = queued
     elif merged_main:
@@ -283,6 +298,14 @@ def execute_exact_sha(repo: str, pr_number: int, sha: str, *, merged_main: bool 
             return "STALE", "PR is closed or head SHA moved before execution.", None
 
     request = partial(request_json, token=token)
+    if queued is None and lifecycle().explicit_policy():
+        manager = lifecycle()
+        job_identity = dict(repository=repo, pr_number=pr_number, head_sha=sha, suite="postgres")
+        # Check all exact official results before consuming the durable claim.
+        # A lost or ambiguous POST never authorizes another attempt.
+        if manager.find_check(job_identity, CHECK_NAME, token) is not None:
+            raise Uncertain("CHECK_ALREADY_EXISTS_FOR_SHA_SUITE")
+        manager.manual_claim(repo, sha, "postgres")
     if queued is None:
         try:
             check_id = create_check(token, repo, sha, pr_number)
@@ -426,7 +449,7 @@ def main() -> None:
         ensure_tables()
     if not re.fullmatch(r"[0-9a-fA-F]{40}", args.sha):
         raise SystemExit("invalid SHA")
-    priority = lifecycle().main_priority() if args.merged_main and DB_PATH.is_file() else nullcontext()
+    priority = lifecycle().main_priority(args.repo, args.sha.lower(), "postgres") if args.merged_main and DB_PATH.is_file() else nullcontext()
     with priority:
         state, detail, check_id = execute_exact_sha(args.repo, args.pr, args.sha.lower(), merged_main=args.merged_main)
     print(f"STATE={state}")

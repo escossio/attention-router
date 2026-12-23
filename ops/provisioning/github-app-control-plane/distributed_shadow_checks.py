@@ -18,7 +18,7 @@ sys.path.insert(0, "/usr/local/lib/andy-github-app")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
-from ci_job_lifecycle import Lifecycle, serve
+from ci_job_lifecycle import Lifecycle, Uncertain, serve
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -324,7 +324,22 @@ def verified_shadow(summary: dict, project: str, sha: str, suite: str, output: s
             and re.findall(r"^CI_DISTRIBUTED_STATUS=(PASS|FAIL)$", output, re.M) == ["PASS"])
 
 
-def execute_exact_sha(
+def execute_exact_sha(repo, pr_number, sha, suite, *, merged_main=False, queued=None):
+    manager = lifecycle()
+    if queued is not None or not manager.explicit_policy():
+        return _execute_exact_sha(repo, pr_number, sha, suite, merged_main=merged_main, queued=queued)
+    if not manager.path.is_file():
+        return "REFUSED", "CI_QUEUE_LEDGER_UNAVAILABLE", None
+    with manager.exact_lock(repo, sha, suite) as acquired:
+        if not acquired:
+            return "REFUSED", "EXACT_SHA_SUITE_PUBLISHER_BUSY", None
+        try:
+            return _execute_exact_sha(repo, pr_number, sha, suite, merged_main=merged_main, queued=queued)
+        except Uncertain as error:
+            return "UNRECONCILED", str(error), None
+
+
+def _execute_exact_sha(
     repo: str,
     pr_number: int,
     sha: str,
@@ -352,6 +367,14 @@ def execute_exact_sha(
             return "STALE", "PR is closed or head SHA moved before execution.", None
 
     request = partial(request_json, token=token)
+    if queued is None and lifecycle().explicit_policy():
+        manager = lifecycle()
+        job_identity = dict(repository=repo, pr_number=pr_number, head_sha=sha, suite=suite)
+        # Check all exact official results before consuming the durable claim.
+        # A lost or ambiguous POST never authorizes another attempt.
+        if manager.find_check(job_identity, REPOSITORIES[repo]["suites"][suite], token) is not None:
+            raise Uncertain("CHECK_ALREADY_EXISTS_FOR_SHA_SUITE")
+        manager.manual_claim(repo, sha, suite)
     if queued is None:
         try:
             check_id = create_check(token, repo, sha, pr_number, suite)
@@ -398,7 +421,7 @@ def execute_exact_sha(
             and summary
             and summary.get("status") == "PASS"
         ):
-            if (merged_main or queued is not None) and not verified_shadow(summary, project, sha, suite, result.stdout):
+            if (merged_main or queued is not None or lifecycle().explicit_policy()) and not verified_shadow(summary, project, sha, suite, result.stdout):
                 raise RuntimeError("SHADOW_EXECUTION_RECEIPT_INVALID")
             if merged_main:
                 if integration != validate(app, repo, pr_number, sha):
@@ -490,7 +513,7 @@ def main() -> None:
     if args.suite not in REPOSITORIES[args.repo]["suites"]:
         raise SystemExit("invalid repository/suite pair")
 
-    priority = lifecycle().main_priority() if args.merged_main and DB_PATH.is_file() else nullcontext()
+    priority = lifecycle().main_priority(args.repo, args.sha.lower(), args.suite) if args.merged_main and DB_PATH.is_file() else nullcontext()
     with priority:
         state, detail, check_id = execute_exact_sha(
             args.repo,

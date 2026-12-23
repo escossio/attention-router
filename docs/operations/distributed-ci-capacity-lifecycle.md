@@ -139,3 +139,40 @@ only in a drained window after checking the rows and backing up the registry.
 No automatic deletion of ambiguous rows. Record operational proof and
 separate approval; do not replay old check results. #324 coordinates checks;
 #519 supplies candidate only.
+
+### Successor: resource-scoped main priority and exact publisher identity
+
+In **legacy** mode the existing cross-queue main priority remains unchanged.
+In **explicit** mode each active main publisher declares its repository, SHA,
+suite and process identity in `ci_main_intents` in the existing host registry.
+The declaration is not an authorization or a worker lease. The registry
+continues to authorize each worker dynamically by the exact capability,
+physical budget, identity, worker lock and verified receipt. A pending main
+suite has priority over a candidate competing for its eligible worker or
+remaining notebook RAM/disk. Once main has an admission, its existing
+reservation accounts for that capacity and other workers remain available.
+Different main suites arbitrate through the same atomic group budget. A
+stale intent is retained for reconciliation rather than silently expiring;
+only affected resources are reserved, and a stale declaration cannot grant
+priority for the same identity. The publishing process and the registry
+coordinator must share the host PID namespace for process identity checks.
+Drain all intents and admissions before
+changing policy or rolling back code. No second registry is introduced.
+
+Publishers in explicit mode share a stable lock keyed by repository, exact
+SHA and suite, including across different PR numbers and queue tables.
+The shadow queue can fill otherwise idle slots with distinct suites of one
+PR after considering distinct ready PRs. Only the exact suite identity is
+excluded when already active; legacy mode retains one active row per PR.
+Before
+creating a new manual check, the publisher rejects an existing official check,
+an unresolved queue claim, or a durable manual claim. Manual claims in the
+existing events SQLite are retained even after terminal completion or an
+uncertain POST: a retry requires explicit reconciliation, not deletion of
+markers or reuse of another check. Queued retries retain their established
+external check identity and fail closed on a conflicting official check.
+Resource admission still protects the actual runner and is not a substitute
+for check identity. Manual and queued publishers must be upgraded together
+in a drained window alongside registry code; legacy ingress cannot coexist
+with explicit mode. This candidate does not authorize live cutover or worker
+capabilities; retain previous artifacts and prove restoration before rollout.
