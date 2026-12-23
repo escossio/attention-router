@@ -12,6 +12,7 @@ WIRE = dict(zip(COUNTERS, ("inputTokens", "outputTokens", "cachedInputTokens", "
 SOURCE = "codex-app-server/account/rateLimits/read"
 MAX_INT = 2**53 - 1
 UNKNOWN = "unknown"
+WATERMARK = "_quota_observation"
 
 
 def integer(v, low=0, high=MAX_INT):
@@ -154,6 +155,47 @@ class Budget:
         finally:
             j.close()
 
+    @staticmethod
+    def attempts(j):
+        # The watermark shares the journal lock but is not a reservation.
+        return [r for key, r in j.data.items() if key != WATERMARK]
+
+    def observe(self, j, snapshot, now):
+        """Persist every valid-time observation, including a denied one.
+        Equal-second observations use the conservative union; an ambiguous
+        reset or unknown in the same second cannot reopen admission.
+        """
+        q = public_quota(snapshot, now)
+        if (not isinstance(snapshot, dict) or snapshot.get("source") != SOURCE
+                or not integer(snapshot.get("observed_at"), 0, now)):
+            return "quota_unknown_or_blocked", q
+        stamp = snapshot["observed_at"]
+        prior = j.data.get(WATERMARK, {})
+        previous = prior.get("snapshot")
+        floor = max([prior.get("observed_at", 0)] +
+                    [r["observed_at"] for r in self.attempts(j)])
+        if stamp < floor:
+            return "quota_observation_regressed", q
+        if stamp == prior.get("observed_at") and previous is not None:
+            if q["status"] == previous["status"] == "known":
+                old = {w["kind"]: w for w in previous["windows"]}
+                if any((w["reset_at"], w["duration_minutes"]) !=
+                       (old[w["kind"]]["reset_at"], old[w["kind"]]["duration_minutes"])
+                       for w in q["windows"]):
+                    q = public_quota(None, now)
+                else:
+                    q["windows"] = [{**w, "used_percent": max(w["used_percent"],
+                                      old[w["kind"]]["used_percent"])} for w in q["windows"]]
+                    q["valid_until"] = min(q["valid_until"], previous["valid_until"])
+                    q["ordinary_allowed"] = q["ordinary_allowed"] and previous["ordinary_allowed"]
+            else:
+                q = public_quota(None, now)
+        if prior.get("observed_at") != stamp or previous != q:
+            j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q)
+        q = public_quota(q, now)
+        return ("admitted" if q["status"] == "known" and q["ordinary_allowed"]
+                else "quota_unknown_or_blocked"), q
+
     def admit(self, issue, run, attempt, task_class, snapshot, model=MODEL, effort=EFFORT):
         if (not integer(issue, 1) or not all(isinstance(x, str) and re.fullmatch("[a-zA-Z0-9_-]{1,80}", x)
                 for x in (run, attempt, task_class)) or model != MODEL or effort != EFFORT):
@@ -161,24 +203,16 @@ class Budget:
         key = f"{issue}/{run}/{attempt}"
         def reserve(j):
             p, now = self.policy, self.clock()
+            reason, sanitized = self.observe(j, snapshot, now)
             if key in j.data:
                 return "duplicate_attempt"
-            if (not isinstance(snapshot, dict) or snapshot.get("source") != SOURCE
-                    or snapshot.get("status") != "known" or snapshot.get("ordinary_allowed") is not True
-                    or not integer(snapshot.get("observed_at")) or not integer(snapshot.get("valid_until"))
-                    or not snapshot["observed_at"] <= now < snapshot["valid_until"] <= snapshot["observed_at"] + 300):
-                return "quota_unknown_or_blocked"
-            sanitized = public_quota(snapshot, now)
-            if sanitized["status"] != "known" or not sanitized["ordinary_allowed"]:
-                return "quota_unknown_or_blocked"
+            if reason != "admitted":
+                return reason
             ws = sanitized["windows"]
             estimate = p["classes"].get(task_class)
             if not isinstance(estimate, dict) or not integer(estimate.get("tokens"), 1, p["task_tokens"]) or not integer(estimate.get("percent"), 1, 100):
                 return "estimate_unknown"
-            rows = list(j.data.values())
-            # Never reuse a provider observation older than an admitted reservation.
-            if any(r["observed_at"] > snapshot["observed_at"] for r in rows):
-                return "quota_observation_regressed"
+            rows = self.attempts(j)
             active = [r for r in rows if r["phase"] != "settled"]
             if len(active) >= p["slots"]:
                 return "slot_limit"
@@ -197,11 +231,11 @@ class Budget:
             # not a conversion from tokens. Include unsettled and post-read usage.
             for w in ws:
                 pending = sum(r["reserved_percent"] for r in rows
-                              if r["phase"] != "settled" or r["ended_at"] >= snapshot["observed_at"])
+                              if r["phase"] != "settled" or r["ended_at"] >= sanitized["observed_at"])
                 if w["used_percent"] + pending + estimate["percent"] + p["audit_margin_percent"] > 100:
                     return "quota_margin"
             j.save(key, phase="held", issue=issue, run=run, attempt=attempt, task_class=task_class,
-                   model=model, effort=effort, started_at=now, observed_at=snapshot["observed_at"],
+                   model=model, effort=effort, started_at=now, observed_at=sanitized["observed_at"],
                    reserved_tokens=tokens, reserved_percent=estimate["percent"],
                    usage={}, uncertainty=True, outcome="unknown")
             return "admitted"
@@ -212,15 +246,13 @@ class Budget:
         key = f"{issue}/{run}/{attempt}"
         def check(j):
             now = self.clock()
-            q = public_quota(snapshot, now)
+            reason, q = self.observe(j, snapshot, now)
             current = j.data.get(key)
             if current is None or current["phase"] != "held":
                 return "reservation_missing"
-            if q["status"] != "known" or not q["ordinary_allowed"]:
-                return "quota_unknown_or_blocked"
-            if any(r["observed_at"] > q["observed_at"] for r in j.data.values()):
-                return "quota_observation_regressed"
-            pending = sum(r["reserved_percent"] for r in j.data.values()
+            if reason != "admitted":
+                return reason
+            pending = sum(r["reserved_percent"] for r in self.attempts(j)
                           if r["phase"] != "settled" or r["ended_at"] >= q["observed_at"])
             if any(w["used_percent"] + pending + self.policy["audit_margin_percent"] > 100
                    for w in q["windows"]):
@@ -239,7 +271,7 @@ class Budget:
                 return "unknown_attempt"
             if r.get("thread_id") == thread_id:
                 return "bound"
-            if r.get("thread_id") is not None or any(x.get("thread_id") == thread_id for x in j.data.values()):
+            if r.get("thread_id") is not None or any(x.get("thread_id") == thread_id for x in self.attempts(j)):
                 return "thread_conflict"
             j.save(key, phase="held", thread_id=thread_id)
             return "bound"
@@ -264,33 +296,51 @@ class Budget:
             r = j.data.get(key)
             if r is None:
                 return "unknown_attempt"
-            if r["phase"] == "settled":
-                return "already_settled"
             if cumulative and (r.get("thread_id") is not None or thread_id is not None) and (
                     not thread_id or r.get("thread_id") != thread_id):
                 return "thread_conflict"
-            old = r["usage"]
-            new = usage(counters)
-            if cumulative and any(new[k] < old[k] for k in new.keys() & old.keys()):
-                if any(new[k] > old[k] for k in new.keys() & old.keys()):
-                    return "counter_regression_reconcile"
-                return "duplicate_or_old_event"
-            if cumulative and new == old and outcome is None:
-                return "duplicate_or_old_event"
-            merged = usage({**old, **new})
+            old, new = r["usage"], usage(counters)
             terminal = outcome in ("ok", "failed", "timeout", "invalid_output", "blocked_or_failed")
+            overlaps = new.keys() & old.keys()
+            lower = any(new[k] < old[k] for k in overlaps)
+            higher = any(new[k] > old[k] for k in overlaps) or bool(new.keys() - old.keys())
+            source = "terminal_receipt" if terminal else "cumulative_event" if cumulative else "partial_receipt"
+            # Old cumulative updates are not a terminal receipt. They may be
+            # discarded only if they contain no new/higher count.
+            if cumulative and not terminal and not higher and (lower or new == old):
+                return "duplicate_or_old_event"
+            if r["phase"] == "settled" and terminal and cleanup is True and new == old and outcome == r["outcome"]:
+                return "already_settled"
+            # Never overwrite a higher count, even if the terminal source says
+            # cleanup succeeded. Keep both sanitized evidence and the hold;
+            # a later repeat is not authority to resolve a discrepancy.
+            merged = {**old, **{k: max(old.get(k, 0), v) for k, v in new.items()}}
+            coherent = usage(merged) == merged
+            if (r.get("counter_conflict") or lower or not coherent or
+                    r["phase"] == "settled"):
+                if not r.get("counter_conflict") or (coherent and merged != old):
+                    j.save(key, phase="held", usage=merged if coherent else old,
+                           counter_conflict=True, uncertainty=True, conflict_usage=new,
+                           conflict_source=source, conflict_outcome=outcome if terminal else None)
+                return "counter_regression_reconcile"
             complete = len(new) == len(COUNTERS) and len(merged) == len(COUNTERS)
             settled = terminal and cleanup is True and complete
-            j.save(key, phase="settled" if settled else "held", usage=merged,
+            sources = {**r.get("usage_sources", {}), **{k: source for k in new if k not in old or new[k] > old[k]}}
+            j.save(key, phase="settled" if settled else "held", usage=merged, usage_sources=sources,
                    uncertainty=not settled, outcome=outcome if terminal else r["outcome"],
-                   ended_at=self.clock() if terminal else None)
+                   terminal_usage=new if terminal else r.get("terminal_usage"),
+                   ended_at=self.clock() if terminal else r.get("ended_at"))
             return "settled" if settled else "held"
         return self.transaction(update)
 
     def projection(self, snapshot):
         def view(j):
-            rows = list(j.data.values())
-            return {"version": 1, "quota": public_quota(snapshot, self.clock()), "active_reservations":
+            rows = self.attempts(j)
+            q = public_quota(snapshot, self.clock())
+            prior = j.data.get(WATERMARK)
+            if prior and q["status"] == "known" and q["observed_at"] <= prior["observed_at"]:
+                q = public_quota(prior["snapshot"], self.clock())
+            return {"version": 1, "quota": q, "active_reservations":
                     sum(r["phase"] != "settled" for r in rows),
                     "reserved_tokens": sum(r["reserved_tokens"] for r in rows if r["phase"] != "settled"),
                     "measured_tokens": sum(gross(r["usage"]) or 0 for r in rows),

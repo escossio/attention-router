@@ -138,6 +138,127 @@ class TestBudget(unittest.TestCase):
         finally:
             j.close()
 
+    def test_terminal_cannot_reduce_cumulative_usage(self):
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        higher={**FULL, "input_tokens":80}
+        self.assertEqual(ledger.record(553,"r","a",higher,cumulative=True),"held")
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="ok",cleanup=True),"counter_regression_reconcile")
+        view=ledger.projection(snapshot())
+        self.assertEqual(view["measured_tokens"],90)
+        self.assertEqual(view["active_reservations"],1)
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="ok",cleanup=True),"counter_regression_reconcile")
+
+    def test_watermark_persists_across_denied_revalidation_and_reset(self):
+        ledger=self.ledger()
+        old=snapshot()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",old),"admitted")
+        self.now+=5
+        new=snapshot(95,self.now)
+        self.assertEqual(ledger.revalidate(553,"r","a",new),"quota_margin")
+        self.assertEqual(self.ledger().revalidate(553,"r","a",old),"quota_observation_regressed")
+        self.assertEqual(self.ledger().admit(553,"r","b","documentary",old),"quota_observation_regressed")
+        self.now=NOW+301
+        self.assertEqual(self.ledger().revalidate(553,"r","a",snapshot(0,self.now)),"admitted")
+        self.now+=1
+        self.assertEqual(self.ledger().admit(553,"r","b","documentary",snapshot(0,NOW+300)),"quota_observation_regressed")
+
+    def test_controller_failed_accounting_is_not_success(self):
+        gh,runner=GH(),Runner()
+        runner.result.update(usage=FULL,cleanup_confirmed=True)
+        c={"repo":"escossio/attention-router","authority":OWNER,"pilots":{
+          str(n):{"repo":"escossio/attention-router","comment_id":n,
+          "body_sha256":m.digest(approval(n)["body"]),"max_seconds":30,
+          "synthetic_id":"ANDY-PILOTO-TEST-"+str(n)} for n in gh.rows}}
+        j=m.Journal(Path(self.tmp.name)/"control")
+        try:
+            ledger=self.ledger()
+            record = ledger.record
+            ledger.record=lambda *a,**kw:"budget_lock_unavailable"
+            ctl=m.Controller(gh,j,c,runner,budget=ledger,quota_reader=snapshot)
+            self.assertEqual(ctl.tick(True),"budget_reconciliation_required")
+            row=next(iter(j.data.values()))
+            self.assertEqual(row["outcome"],"ok")
+            self.assertEqual(row["usage"],FULL)
+            self.assertEqual(row["budget_status"],"budget_lock_unavailable")
+            self.assertEqual(gh.rows[536][1],m.AUDIT)
+            self.assertIn("budget_lock_unavailable",gh.comments[536][-1]["body"])
+            self.assertEqual(ctl.tick(True),"budget_reconciliation_required")
+            self.assertEqual(runner.calls,1)
+            old_writes=list(gh.writes)
+            ledger.record=record
+            key=next(iter(j.data))
+            self.assertEqual(ctl.reconcile_budget_receipt(key),"settled")
+            self.assertEqual(ctl.reconcile_budget_receipt(key),"settled")
+            self.assertEqual(gh.writes,old_writes)
+            self.assertEqual(runner.calls,1)
+            self.assertEqual(ledger.projection(snapshot())["measured_tokens"],40)
+        finally:
+            j.close()
+
+    def test_denied_new_admit_blocks_old_reservations_concurrently(self):
+        ledger=self.ledger()
+        old=snapshot()
+        self.now+=2
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            newer=pool.submit(ledger.admit,553,"new","a","documentary",snapshot(95,self.now))
+            self.assertEqual(newer.result(),"quota_margin")
+            answers=list(pool.map(lambda n:self.ledger().admit(553,str(n),"a","documentary",old),range(6)))
+        self.assertEqual(answers,["quota_observation_regressed"]*6)
+        self.assertEqual(ledger.projection(old)["active_reservations"],0)
+
+    def test_equal_timestamp_never_reopens_quota(self):
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(95)),"quota_margin")
+        self.assertEqual(self.ledger().revalidate(553,"r","a",snapshot(1)),"quota_margin")
+        self.assertEqual(ledger.projection(snapshot(1))["quota"]["windows"][0]["used_percent"],95)
+        self.assertEqual(ledger.projection(None)["quota"]["status"],"unknown")
+        conflicting=snapshot(1)
+        conflicting["windows"][0]["reset_at"]+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",conflicting),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(1)),"quota_unknown_or_blocked")
+        self.now+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(1,self.now)),"admitted")
+
+    def test_failed_terminal_persistence_ack_is_idempotent(self):
+        gh,runner=GH(),Runner()
+        runner.result.update(usage=FULL,cleanup_confirmed=True)
+        c={"repo":"escossio/attention-router","authority":OWNER,"pilots":{
+          str(n):{"repo":"escossio/attention-router","comment_id":n,
+          "body_sha256":m.digest(approval(n)["body"]),"max_seconds":30,
+          "synthetic_id":"ANDY-PILOTO-TEST-"+str(n)} for n in gh.rows}}
+        path=Path(self.tmp.name)/"control"
+        j=m.Journal(path)
+        ledger=self.ledger()
+        save=j.save
+        def fail_ack(key, **kwargs):
+            if kwargs.get("budget_status") == "settled":
+                raise OSError("synthetic control journal failure after budget commit")
+            save(key, **kwargs)
+        j.save=fail_ack
+        ctl=m.Controller(gh,j,c,runner,budget=ledger,quota_reader=snapshot)
+        try:
+            with self.assertRaisesRegex(OSError,"synthetic control journal"):
+                ctl.tick(True)
+            self.assertEqual(runner.calls,1)
+            self.assertEqual(gh.rows[536][1],m.RUN)
+            self.assertEqual(ledger.projection(snapshot())["measured_tokens"],40)
+            self.assertEqual(ledger.projection(snapshot())["active_reservations"],0)
+        finally:
+            j.close()
+        j=m.Journal(path)
+        try:
+            resumed=m.Controller(gh,j,c,runner,budget=self.ledger(),quota_reader=snapshot)
+            self.assertEqual(resumed.tick(True),"reconciled")
+            self.assertEqual(gh.rows[536][1],m.AUDIT)
+            self.assertEqual(runner.calls,1)
+            self.assertEqual(len([x for x in gh.comments[536] if "AGUARDANDO AUDITORIA" in x["body"]]),1)
+            self.assertEqual(next(iter(j.data.values()))["budget_status"],"settled")
+            self.assertEqual(ledger.projection(snapshot())["measured_tokens"],40)
+        finally:
+            j.close()
+
     def test_mock_rpc_and_timeout(self):
         fake=Path(self.tmp.name)/"fake"
         fake.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"

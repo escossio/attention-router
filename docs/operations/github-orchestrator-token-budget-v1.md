@@ -26,9 +26,20 @@ deduzir capacidade de outras contas, créditos, reset ou custo.
 Não se usa suporte a Luna Reserve nem resgate de créditos, API paga, login,
 thread/start, turn/start ou fallback. O reader precisa rodar no contexto
 autenticado correto, com identidade esperada fornecida privadamente pelo
-operador; não copia ou lê material de autenticação. A prova real não foi
-executada: a sessão nativa é confinada à identidade dedicada, e ainda não
-há integração/revisão do reader nessa fronteira. O mock JSON-RPC verifica
+operador; não copia ou lê material de autenticação. Sondagem real anterior,
+registrada no retorno 8001908541 de #553: CLI local root autenticado por
+ChatGPT, RPC initialize/initialized/account/rateLimits/read, sem thread/turn,
+resgate de créditos, fallback ou inferência. Resultado saneado **unknown**,
+sem janela utilizável; não demonstrou identidade da conta do worker.
+Nesta revisão, a inspeção da fronteira native_harness.py confirma que o
+cliente dedicado recebe a identidade somente dentro do jail com UID,
+mount, egress e pin verificados; o caminho existente de run_candidate
+também executa o piloto e não é uma API exclusiva de leitura. Não existe
+seam operacional homologada para ler exclusivamente a conta nesse contexto.
+Executá-lo, iniciar cliente fora dessa fronteira, examinar/copiar auth.json
+ou alterar login/configuração não é prova segura autorizada. Mantido unknown,
+sem nova sondagem, sem envelope inventado e sem ativação do reader.
+O mock JSON-RPC verifica
 método, resposta, timeout e ausência de outros RPCs; não representa saldo
 real. Os pilotos #538/#551 (20.577/22.149 tokens brutos) não calibram consumo
 de programação nem percentuais. Não atribuir as amostras a custo.
@@ -56,6 +67,13 @@ reutilizados para novas tentativas. Sem novo banco.
   há nova validação da cota. O contrato não autoriza nada por si: os gates
   existentes continuam obrigatórios. Budget.record registra contadores
   saneados e resultado; cumulativos não são somados a eventos anteriores.
+  A monotonicidade vale também para o recibo terminal não cumulativo:
+  mantém o maior valor coerente observado, separa proveniência de evento
+  cumulativo, recibo parcial e terminal, preserva evidência saneada de
+  conflito e retém reserva em divergência, mesmo com cleanup confirmado.
+  Eventos cumulativos antigos sem novos valores são duplicatas, não
+  confirmação terminal. Repetir um recibo divergente não o concilia;
+  um recibo terminal idêntico já liquidado é idempotente.
   Para futuros app-server threads, o chamador associa uma thread nova ao attempt
   via bind_thread; record_event rejeita identidade divergente e total duplicado.
   Não misturar threads ou retries.
@@ -71,7 +89,13 @@ garantia de que a execução cabe. Percentual é envelope conservador separado
 e todas as reservas pendentes e settlements posteriores ao snapshot são
 considerados, inclusive ante alteração externa. Não promete teto rígido
 durante a inferência; o backend pode consumir mais, e outros chats podem
-reduzir cota após o último read. A janela nunca reabilita por conta própria.
+reduzir cota após o último read. A janela nunca reabilita por conta própria. O watermark de observação reside no mesmo
+journal privado sob o mesmo flock que admissão/revalidação, separado da
+lista de tentativas. Uma leitura posterior é persistida mesmo se a quota
+negar; uma leitura anterior é recusada, inclusive entre reservas e resets.
+No mesmo segundo, combina-se o maior percentual e o menor prazo e exige-se
+permissão ordinária em ambas. Reset incompatível ou unknown no mesmo
+segundo bloqueia até observação posterior; não inferir ordem inexistente.
 Orçamento global é medido localmente desde época configurada, não saldo
 ChatGPT; não alterar a época para liberar reservas pendentes. Um único
 journal por conta, compartilhado por todos os futuros slots; sem garantia
@@ -83,7 +107,17 @@ políticas concorrentes divergentes. O slot operacional existente continua 1.
 Seam candidato Controller(budget=..., quota_reader=...): opção de injeção
 em testes e futuro escalonador #554, não habilitada pelo CLI/produção.
 Bloqueio inicial não causa claim/launch; bloqueio após claim mantém
-receibo/reserva para reconciliação sem replay. O campo opcional budget
+recibo/reserva para reconciliação sem replay. O controlador guarda o recibo
+terminal antes da gravação no orçamento. Só `settled` ou exatamente o
+mesmo recibo `already_settled` conclui a contabilização. Falha de lock,
+identidade, persistência, parcial ou conflito é registrada separadamente
+do resultado da tarefa e no retorno imutável; gera pendência e impede
+novo lançamento. Se houver crash após commit do orçamento e antes de
+confirmar contabilização no controlador, retomar apenas o mesmo recibo
+é idempotente, sem nova ação do agente ou duplicação de devolutiva.
+`reconcile_budget_receipt` é seam candidato para retry explícito pela
+auditoria em falhas transitórias, sem novo POST/launch; não autoriza a
+resolução automática de divergência de contadores nem a mudança de cota. O campo opcional budget
 versão 1 estende state-v1.json de modo retrocompatível (leitor antigo ignora).
 Observabilidade expõe agregados mínimos, contagem de incertezas e janela
 percentual; não expõe identidade de conta, entradas brutas, mensagens,
