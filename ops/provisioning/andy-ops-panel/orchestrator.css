@@ -1,0 +1,22 @@
+/* Adapted from Symphony elixir/priv/static/dashboard.css (Apache-2.0).
+   Scoped to MGMT; palette and sizing adapted to the existing dark theme. */
+.orc-shell {display:grid;gap:1rem;min-width:0}
+.orc-metric-grid {
+  display: grid;
+  gap: 0.85rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px,100%), 1fr));
+}
+.orc-metric-card {border-radius: 16px;padding:1rem 1.05rem 1.1rem}
+.orc-section-card {border-radius:16px;padding:1.15rem}
+.orc-metric-card,.orc-section-card {border:1px solid #334155;background:#111b2b;min-width:0;overflow-wrap:anywhere}
+.orc-metric-label {margin:0;color:#b8c5d4;font-size:.82rem;font-weight:600;letter-spacing:.01em}
+.orc-metric-value {margin:.35rem 0 0;font-size:clamp(1.6rem,2vw,2.1rem);line-height:1.05;letter-spacing:-.03em}
+.orc-metric-detail {margin:.45rem 0 0;color:#b8c5d4;font-size:.88rem}
+.orc-section-card h2,.orc-section-card h3 {margin:0 0 .5rem}
+.orc-section-card p {margin:.4rem 0;color:#c7d4e3}
+.orc-table-wrap {overflow-x:auto;margin-top:1rem}
+.orc-table-wrap table {width:100%;border-collapse:collapse}
+.orc-table-wrap th {padding:0 .5rem .75rem 0;text-align:left;color:#b8c5d4;font-size:.78rem;text-transform:uppercase;letter-spacing:.04em}
+.orc-table-wrap td {padding:.9rem .5rem .9rem 0;border-top:1px solid #334155;vertical-align:top;font-size:.94rem}
+.orc-shell a {color:#8de4cb;text-decoration:underline}
+.orc-shell .orc-alert {color:#ffc5bb;font-weight:700}

@@ -1,0 +1,166 @@
+# ORCHESTRATOR — candidato #536
+
+A aba consome exclusivamente o snapshot v1 de #535 (PR #537, contrato
+focalmente aceito no SHA 14656b1cbc4fbb5bb9069e1c5bb977f2c1136876).
+Configure `ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR` somente na configuração
+privada do MGMT. Diretório local, absoluto, fora da raiz estática, modo
+0700 ou 0750; arquivo regular state-v1.json, modo 0600 ou 0640, publicado
+atomicamente pelo produtor. O grupo deve permitir somente a leitura a
+MGMT; não conceder acesso ao journal, logs ou material de autenticação.
+Sem configuração, a aba mostra fonte não configurada.
+
+GET same-origin /api/orchestrator/state, somente leitura; não há refresh
+POST, endpoint de comando, novo listener, banco ou serviço. O MGMT
+permanece atrás da autenticação existente e seu listener loopback.
+O leitor limita a entrada a 128 KiB, rejeita symlinks finais/FIFO, valida
+versão, UTC, slots, enumerações e números; serializa apenas campos
+permitidos e não retorna erros brutos. O navegador usa textContent,
+links GitHub construídos a partir de issue numérica e AbortController
+de 4 s; a leitura local de arquivo regular não tem deadline rígido para
+falhas de kernel/filesystem, portanto não usar filesystem remoto.
+A validade vencida remove o runtime, sem fallback para zeros.
+
+A fila é o estado observado do Project, não autoridade vigente; os
+pilotos allowlisted também não comprovam autorização atual. Duração da
+sessão é calculada no instante observado, não previsão nem heartbeat.
+Cache é subconjunto da entrada, raciocínio da saída; não somar. Agregados,
+saldo, custo, limites, heartbeat individual e motivos detalhados não
+são publicados no v1: desconhecidos. Não extrapolar para métricas reais.
+
+Reutilização concreta: composição hero / metric-grid / metric-card /
+section-card / table-wrap / data-table do DashboardLive e dashboard.css
+do Symphony upstream be10a1b79df723d6d7612b5651c8522704dafb2e, adaptadas
+para DOM nativo, escopo CSS e tema escuro MGMT. Layouts Phoenix/LiveView
+não importados; Presenter e ObservabilityApiController fundamentam a
+separação de projeção/visualização, sem importar refresh ou backend.
+Licença/NOTICE upstream preservados em SYMPHONY-LICENSE/SYMPHONY-NOTICE.
+Não é uma interface oficial do OpenAI.
+
+Validação isolada: `python3 -B -m unittest discover -s tests -p test_orchestrator_mgmt.py -v`.
+A fixture em tests/fixtures/orchestrator-mgmt-state-v1.json reproduz a
+fixture aprovada de #535 por SHA; timestamps fixos permitem testar o
+relógio injetado. Evidência gráfica sintética em
+docs/observability/evidence-536, não representa execução real.
+
+Integração com produtor real e verificação da autenticação de ponta a ponta
+do novo endpoint só em janela isolada após autorização/validação #538.
+Sem merge ou publicação autorizados. Rollback antes de publicação:
+descartar a branch candidata. Em eventual janela aprovada: backup e
+reversão dos arquivos compartilhados e ambiente aprovados, remover só
+os novos ativos e restaurar o serviço existente; não tocar produtor.
+
+## Revisão de fronteira após aceite focal
+
+Contrato e fixture reconferidos no produtor candidato #537 head
+389bf6cbdf86705f3e5e8a5942f84f58460a56fe. O blob da fixture permanece
+bf598d1f39d910db48f58f1c761230f488428f66. A implementação atual valida
+poll_seconds entre 10 e 3600 e publica valid_until = observed_at + 2 *
+poll_seconds; o consumidor rejeita validade maior que 7200 s, inclusive
+quando as datas estão no futuro. Não conhece o intervalo individual,
+portanto não presume que todos os snapshots tenham TTL de 120 s.
+
+Ao habilitar a fonte, o operador deve provisionar explicitamente
+ANDY_OPS_ORCHESTRATOR_PRODUCER_UID, ANDY_OPS_ORCHESTRATOR_PROJECTION_GID
+e ANDY_OPS_ORCHESTRATOR_READER_UID (IDs numéricos reais, não defaults).
+O processo confere EUID, grupo do diretório e arquivo e UID do produtor.
+Com identidades diferentes exige associação ao grupo, 0750 no diretório
+e 0640 no arquivo; a projeção é o único objeto autorizado. A configuração
+é privada e nunca publicada no browser. Nenhuma conta ou permissão do
+runtime foi alterada. O serviço MGMT atual roda como root; a checagem
+explícita de EUID não é isolamento DAC se produtor/leitor usam root.
+Uma futura janela deve aprovar os UIDs/GID reais e avaliar separação
+efetiva antes de afirmar isolamento de credenciais ou journal no nível
+do processo; o leitor não recebe acesso a esses objetos por design.
+
+Cada componente absoluto é aberto por dirfd com O_NOFOLLOW (sem resolve
+da origem), rejeitando ancestrais de dono não confiável ou escrita
+grupo/outros; exceção somente para diretório sticky do root, cujos
+filhos selecionados também são verificados. O arquivo deve ser regular,
+sem hardlink, dono/grupo esperados. A origem não pode situar-se na raiz
+estática. Permissões e identidade não dão ao leitor poderes de ação.
+
+## Evidência combinada (continuidade da auditoria de #536)
+
+Checkout descartável local, sem merge remoto: código #539
+c8e470bf3e04df2dad02d7afe91eed676519f8e6, delta #527 desde
+8405d43f2eb3d1590f33e0a17723a983e40a40c7 até
+6e88e96fcdb086c51b9edd7ed6543decf555f87b (primeiro ensaio no head
+c300b46cb5f15cd6a1593b37478bee33032e0504, atualizado após mudança).
+Aplicação three-way sem conflitos; árvore combinada local
+da38b8d641361a33866b35a9a03c520e9ee9b053. Não é commit homologado.
+Testes focais nessa árvore: 8 ORCHESTRATOR, 15 COMPUTE/wrapper,
+3 COMPUTE UI Node, 24 TCPBrain, total 50. Nenhuma suite pesada.
+Para reproduzir, aplicar o delta de #527 por git apply --3way --index
+em worktree descartável do SHA de código #539; executar:
+- python3 -B -m unittest discover -s tests -p test_orchestrator_mgmt.py
+- python3 -B -m unittest discover -s tests -p 'test_andy_ops_panel_compute*.py'
+- node --test tests/test_andy_ops_panel_compute_ui.cjs
+- python3 -B -m unittest discover -s tests -p 'test_tcpbrain_mgmt*.py'
+
+Staging local: OpsHandler real, sampler não iniciado, fixture sintética
+com horário atualizado, demais projeções sintéticas e configuração
+observability vazia. Apache descartável loopback com AuthType Basic,
+Require valid-user e ProxyPass same-origin, equivalentes à configuração
+MGMT existente; arquivo de senha exclusivamente sintético, sem copiar
+credenciais nem tocar proxy existente. Sem auth, raiz e GET do snapshot
+(inclusive query path hostil) 401; senha incorreta 401, auth correto GET
+200 fresh issue 900001; POST 501. Chromium por staging autenticado:
+5 cards do COMPUTE, CI04 desconhecido, 12 abas, navegação das 11
+anteriores, estado sintético ORCHESTRATOR, link fixo, sem overflow
+1440 e 390 px. Um primeiro ensaio da revisão atualizada aguardou
+tempo fixo insuficiente; repetição espera DOM pronto e passou, sem
+alterar app. Capturas marcadas DADOS SINTÉTICOS; o status global pode
+atualizar para AO VIVO ao renderizar os dados de staging, não é runtime
+real. SHA256 combined-desktop.png
+c714397f8b7bb88303a5b22c631fcd3a512a6c995e4fff2bbdb3a8d953a301e8;
+combined-mobile.png 4333f6fac6bfceae4c5c89e0ef07e7a95b5437d56029b2b28b3fccb39ede0ec0.
+Fixture do head #537 byte a byte idêntica SHA256
+87562d6fea265457c44607c990a63af47a278b1e9d77389c385e0667faafb36e.
+Capturas anteriores: SHA256 desktop
+522e183275e074201ab6e132597b73a2515211f153a9059604f685929bc54321;
+mobile f75401446e5fd3466e9692b7d3aaf7d649473643c9ff019e7b7e597b33a62e49.
+
+Prova Unix adicional em diretórios sintéticos: root produtor, grupo do
+leitor não-root real, leitura fresh com 0750/0640, access_denied quando
+arquivo 0600 ou diretório 0700; journal sintético 0700/0600 negado nos
+três casos. Não prova separação no serviço MGMT root existente.
+
+Ordem sugerida à auditoria: integrar #527 primeiro (COMPUTE/wrapper e
+testes próprios), depois atualizar/revalidar #539 na main resultante;
+a composição testada é compatível, não autoriza integração nem publicação.
+Se qualquer head mudar, revalidar o delta. A autenticação de staging não
+é prova de TLS, proxy/ACL de produção, identidade live ou #538.
+
+## Preparação de ACL/configuração futura (sem publicação)
+
+A origem fica desabilitada por padrão. Na janela autorizada, o operador
+deve identificar os UIDs efetivos e o GID do grupo exclusivo de leitura
+antes de configurar os quatro parâmetros privados:
+
+- ANDY_OPS_ORCHESTRATOR_PROJECTION_DIR: diretório absoluto dedicado, fora
+  de raiz estática, journal, logs e material de autenticação;
+- ANDY_OPS_ORCHESTRATOR_PRODUCER_UID: UID efetivo do produtor;
+- ANDY_OPS_ORCHESTRATOR_PROJECTION_GID: GID efetivo usado na publicação;
+- ANDY_OPS_ORCHESTRATOR_READER_UID: UID efetivo do leitor.
+
+Guardar o ambiente com modo 0600, fora da raiz estática; não incluir
+valores reais em Git. Provisionar diretório 0750 sob dono produtor/grupo
+exclusivo; leitor não-root distinto, membro desse grupo, sem permissão
+de escrita. A publicação atômica deve ocorrer com grupo efetivo
+configurado desde a criação do temporário, modo 0640, e preservar UID/GID
+em cada rename: mudar o grupo apenas do arquivo anterior não basta.
+Não adicionar bit setgid implicitamente (o leitor exige modos exatos).
+Validar ancestrais, UID/GID, modos e ausência de ACL que conceda acesso
+indevido. Journal/credenciais em guarda distinta, sem conceder leitura
+por esse grupo. Não alterar contas, grupos ou serviço MGMT nesta etapa.
+
+Ensaio de preparação em scratch isolado: configuração privada 0600
+com identidades sintéticas, escritor sintético root com EGID do grupo
+de leitura e leitor não-root existente distinto, sem alterar contas.
+Duas publicações sucessivas (temporário, chmod 0640, fsync, rename,
+fsync do diretório), inode mudou, ambas fresh; leitor não pôde abrir
+snapshot para append, criar substituto no diretório, ler journal
+sintético ou ler arquivo de ambiente privado. Não foi invocado
+o produtor #535, não houve credenciais reais nem mudança no proxy ou
+MGMT. A configuração e ACL reais, segregação do MGMT root e integração
+com produtor vivo continuam pendentes de gate e janela próprios.
