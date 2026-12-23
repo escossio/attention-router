@@ -29,6 +29,7 @@ class SuiteAdmission(unittest.TestCase):
             "notebook_capacity_host": "note",
             "notebook_budget": {
                 "max_reserved_memory_kib": 524288,
+                "min_unreserved_memory_kib": 5 * 1024**2,
                 "max_reserved_disk_kib": 1048576,
                 "suites": {
                     f"attention-router:{suite}": {"memory_kib": 262144, "disk_kib": 524288}
@@ -203,6 +204,22 @@ sys.exit(1 if mode=='fail' else 0)
                 out2,err2=second.communicate(timeout=10)
                 self.assertEqual(second.returncode,0,out2+err2)
         self.assertEqual(proc.returncode,0,out+err)
+        self.assertEqual(self.leases(),[])
+
+    def test_physical_floor_not_counted_twice(self):
+        config=json.loads(self.config.read_text())
+        config["notebook_budget"]["min_unreserved_memory_kib"]=3 * 1024**2
+        self.config.write_text(json.dumps(config))
+        release=self.root/"release"
+        proc=self.hold("ci04","python",self.root/"mark",release)
+        try:
+            self.assertEqual(self.dispatch("ci03","postgres").returncode,0)
+            trace=self.trace.read_text()
+            self.assertIn("5242880",trace)
+            self.assertNotIn("5767168",trace)
+        finally:
+            release.touch()
+            proc.communicate(timeout=10)
         self.assertEqual(self.leases(),[])
 
     def test_combined_budget_rejects_second_without_dispatch(self):

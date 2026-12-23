@@ -76,11 +76,15 @@ with at most two distinct active workers; CI01/CI02 are individual groups.
 Unknown groups fail closed. The private `notebook_budget` configuration
 requires positive integer KiB values `max_reserved_memory_kib` and
 `max_reserved_disk_kib`, plus `suites` keyed by `repository:suite`, each
-with `memory_kib` and `disk_kib`. Missing or invalid suite reservations
+with `memory_kib` and `disk_kib`, and a configured
+`min_unreserved_memory_kib` (at least 1 GiB). Missing or invalid suite reservations
 fail closed. Only configured, independently certified suites are eligible.
 The combined active reservations must fit both caps and the independently
-observed physical MemAvailable/root disk above existing 5 GiB/25 GiB
-floors. The guest floor remains 3 GiB RAM/5 GiB disk. The observation and
+observed resource budget. Physical MemAvailable must be at least
+the greater of the unchanged 5 GiB admission floor and the configured
+unreserved memory plus all reservations; disk must exceed 25 GiB plus
+all disk reservations. The floor already contains safety margin and
+must not be added a second time to a separate memory reserve. The guest floor remains 3 GiB RAM/5 GiB disk. The observation and
 reservation are serialized in the same SQLite transaction. A 10 s bound
 applies to the physical probe; a timeout or contention means no dispatch.
 No fixed numeric budget is embedded: operator configuration must be based

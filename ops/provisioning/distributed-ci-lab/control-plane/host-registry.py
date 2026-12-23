@@ -433,25 +433,26 @@ def owner_alive(row: sqlite3.Row) -> bool:
         return False
 
 
-def notebook_reservation(config: dict, args: argparse.Namespace) -> tuple[int, int, int, int]:
+def notebook_reservation(config: dict, args: argparse.Namespace) -> tuple[int, int, int, int, int]:
     policy = config["notebook_budget"]
     profile = policy["suites"][f"{args.repository}:{args.suite}"]
     values = (profile["memory_kib"], profile["disk_kib"],
-              policy["max_reserved_memory_kib"], policy["max_reserved_disk_kib"])
+              policy["max_reserved_memory_kib"], policy["max_reserved_disk_kib"],
+              policy["min_unreserved_memory_kib"])
     if any(type(value) is not int or value <= 0 for value in values):
         raise ValueError("invalid notebook reservation")
-    memory, disk, max_memory, max_disk = values
-    if memory > max_memory or disk > max_disk:
+    memory, disk, max_memory, max_disk, unreserved = values
+    if memory > max_memory or disk > max_disk or unreserved < 1024**2:
         raise ValueError("suite exceeds notebook budget")
-    return memory, disk, max_memory, max_disk
+    return memory, disk, max_memory, max_disk, unreserved
 
 
 def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
                   config: dict, parent: str | None) -> bool:
     group = group_for(args.host_id)
-    memory, disk, max_memory, max_disk = (0, 0, 0, 0)
+    memory, disk, max_memory, max_disk, unreserved = (0, 0, 0, 0, 0)
     if group == "notebook":
-        memory, disk, max_memory, max_disk = notebook_reservation(config, args)
+        memory, disk, max_memory, max_disk, unreserved = notebook_reservation(config, args)
     fingerprint = ""
     if group == "notebook":
         fingerprint = hashlib.sha256(json.dumps(
@@ -489,10 +490,11 @@ def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
             if total_memory > max_memory or total_disk > max_disk:
                 db.rollback()
                 return False
-            # Preserve the physical floors; reserve aggregate incremental
-            # capacity above them, including not-yet-started work.
+            # Preserve the physical admission floor, and independently
+            # protect configured unreserved RAM after all pending reservations.
+            # Do not count the existing admission margin twice.
             if ssh_command(db, args, parent, budget_command(
-                5 * 1024**2 + total_memory, 25 * 1024**2 + total_disk
+                max(5 * 1024**2, unreserved + total_memory), 25 * 1024**2 + total_disk
             ), timeout=10).returncode:
                 db.rollback()
                 return False
