@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import ipaddress
 import json
+import os
 import pathlib
 import re
 import sqlite3
@@ -71,13 +73,21 @@ def ensure_schema(db: sqlite3.Connection) -> None:
             UNIQUE(host_id, address_family, address, source)
         );
         CREATE TABLE IF NOT EXISTS ci_group_admissions (
-            group_id TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            owner TEXT NOT NULL UNIQUE,
             host_id TEXT NOT NULL,
             repository TEXT NOT NULL,
             suite TEXT NOT NULL,
             sha TEXT NOT NULL,
-            admitted_at TEXT NOT NULL
+            admitted_at TEXT NOT NULL,
+            memory_kib INTEGER NOT NULL CHECK(memory_kib >= 0),
+            disk_kib INTEGER NOT NULL CHECK(disk_kib >= 0),
+            owner_pid INTEGER NOT NULL,
+            owner_start TEXT NOT NULL,
+            owner_boot TEXT NOT NULL,
+            budget_fingerprint TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('active','quarantined')),
+            PRIMARY KEY(group_id,host_id)
         );
         CREATE TABLE IF NOT EXISTS host_health (
             host_id TEXT PRIMARY KEY REFERENCES hosts(host_id) ON DELETE CASCADE,
@@ -98,6 +108,27 @@ def ensure_schema(db: sqlite3.Connection) -> None:
     elif int(row["value"]) != SCHEMA_VERSION:
         raise SystemExit("HOST_REGISTRY_SCHEMA_MISMATCH")
     db.commit()
+    # The serial candidate was never activated. An older isolated registry may
+    # contain its schema; only an empty table is safe to migrate.
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(ci_group_admissions)")}
+        if "budget_fingerprint" not in columns:
+            if db.execute("SELECT 1 FROM ci_group_admissions LIMIT 1").fetchone():
+                raise SystemExit("CI_GROUP_ADMISSION_PENDING_RECONCILIATION")
+            db.execute("DROP TABLE ci_group_admissions")
+            db.execute("""CREATE TABLE ci_group_admissions (
+                group_id TEXT NOT NULL, owner TEXT NOT NULL UNIQUE, host_id TEXT NOT NULL,
+                repository TEXT NOT NULL, suite TEXT NOT NULL, sha TEXT NOT NULL,
+                admitted_at TEXT NOT NULL, memory_kib INTEGER NOT NULL CHECK(memory_kib >= 0),
+                disk_kib INTEGER NOT NULL CHECK(disk_kib >= 0),
+                owner_pid INTEGER NOT NULL, owner_start TEXT NOT NULL, owner_boot TEXT NOT NULL, budget_fingerprint TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('active','quarantined')),
+                PRIMARY KEY(group_id,host_id))""")
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def validate_host_id(value: str) -> str:
@@ -385,10 +416,52 @@ def group_for(host: str) -> str:
     raise SystemExit("CI_UNKNOWN_CAPACITY_GROUP")
 
 
-def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str) -> bool:
+def process_identity(pid: int) -> tuple[str, str]:
+    boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    if fields[0] == "Z":
+        raise ValueError("zombie admission owner")
+    return fields[19], boot
+
+
+def owner_alive(row: sqlite3.Row) -> bool:
+    if row["state"] != "active":
+        return False
+    try:
+        return process_identity(row["owner_pid"]) == (row["owner_start"], row["owner_boot"])
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def notebook_reservation(config: dict, args: argparse.Namespace) -> tuple[int, int, int, int]:
+    policy = config["notebook_budget"]
+    profile = policy["suites"][f"{args.repository}:{args.suite}"]
+    values = (profile["memory_kib"], profile["disk_kib"],
+              policy["max_reserved_memory_kib"], policy["max_reserved_disk_kib"])
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise ValueError("invalid notebook reservation")
+    memory, disk, max_memory, max_disk = values
+    if memory > max_memory or disk > max_disk:
+        raise ValueError("suite exceeds notebook budget")
+    return memory, disk, max_memory, max_disk
+
+
+def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
+                  config: dict, parent: str | None) -> bool:
     group = group_for(args.host_id)
-    # BEGIN IMMEDIATE serializes eligibility/claim on the same registry.
-    # A stale or killed dispatcher leaves the row, intentionally fail-closed.
+    memory, disk, max_memory, max_disk = (0, 0, 0, 0)
+    if group == "notebook":
+        memory, disk, max_memory, max_disk = notebook_reservation(config, args)
+    fingerprint = ""
+    if group == "notebook":
+        fingerprint = hashlib.sha256(json.dumps(
+            {"parent": parent, "policy": config["notebook_budget"]},
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+    pid = os.getpid()
+    start, boot = process_identity(pid)
+    # Reservation + resource observation + duplicate-check are atomic against
+    # other admissions in this registry; stale/ambiguous rows block the group.
     db.execute("BEGIN IMMEDIATE")
     try:
         if selection_policy(db) != "explicit":
@@ -397,27 +470,56 @@ def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str) 
             raise SystemExit("CI_SUITE_NOT_AUTHORIZED")
         if args.suite == "postgres" and args.host_id != args.postgres_worker:
             raise SystemExit("CI_POSTGRES_WORKER_NOT_AUTHORIZED")
-        cursor = db.execute(
-            """INSERT OR IGNORE INTO ci_group_admissions
-               VALUES(?,?,?,?,?,?,?)""",
-            (group, owner, args.host_id, args.repository, args.suite, args.sha, now_iso()),
-        )
+        rows = db.execute("SELECT * FROM ci_group_admissions WHERE group_id=?", (group,)).fetchall()
+        if (any(not owner_alive(row) for row in rows)
+            or any(row["host_id"] == args.host_id for row in rows)
+            or any(row["budget_fingerprint"] != fingerprint for row in rows)
+            or len(rows) >= (2 if group == "notebook" else 1)):
+            db.rollback()
+            return False
+        # Do not duplicate the same repo/SHA/suite on a sibling or other group.
+        if db.execute("""SELECT 1 FROM ci_group_admissions
+                          WHERE repository=? AND sha=? AND suite=?""",
+                      (args.repository, args.sha, args.suite)).fetchone():
+            db.rollback()
+            return False
+        if group == "notebook":
+            total_memory = memory + sum(row["memory_kib"] for row in rows)
+            total_disk = disk + sum(row["disk_kib"] for row in rows)
+            if total_memory > max_memory or total_disk > max_disk:
+                db.rollback()
+                return False
+            # Preserve the physical floors; reserve aggregate incremental
+            # capacity above them, including not-yet-started work.
+            if ssh_command(db, args, parent, budget_command(
+                5 * 1024**2 + total_memory, 25 * 1024**2 + total_disk
+            ), timeout=10).returncode:
+                db.rollback()
+                return False
+        db.execute("""INSERT INTO ci_group_admissions
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (group, owner, args.host_id, args.repository, args.suite, args.sha, now_iso(),
+                    memory, disk, pid, start, boot, fingerprint, "active"))
         db.commit()
-        return cursor.rowcount == 1
+        return True
     except BaseException:
         db.rollback()
         raise
 
 
 def release_group(db: sqlite3.Connection, host: str, owner: str) -> None:
-    db.execute(
-        "DELETE FROM ci_group_admissions WHERE group_id=? AND owner=?",
-        (group_for(host), owner),
-    )
+    db.execute("DELETE FROM ci_group_admissions WHERE group_id=? AND host_id=? AND owner=?",
+               (group_for(host), host, owner))
     db.commit()
 
 
-def ssh_command(db: sqlite3.Connection, args: argparse.Namespace, host: str, command: str):
+def quarantine_group(db: sqlite3.Connection, host: str, owner: str) -> None:
+    db.execute("UPDATE ci_group_admissions SET state='quarantined' WHERE group_id=? AND host_id=? AND owner=?",
+               (group_for(host), host, owner))
+    db.commit()
+
+
+def ssh_command(db: sqlite3.Connection, args: argparse.Namespace, host: str, command: str, timeout=None):
     row = db.execute(
         "SELECT access_target, expected_identity FROM hosts WHERE host_id=?", (host,)
     ).fetchone()
@@ -431,7 +533,7 @@ def ssh_command(db: sqlite3.Connection, args: argparse.Namespace, host: str, com
     return subprocess.run(
         [args.ssh_bin, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
          "-o", "ConnectTimeout=5", target, prefix + "(" + command + ")"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, timeout=timeout,
     )
 
 
@@ -511,21 +613,23 @@ def dispatch_suite(db: sqlite3.Connection, args: argparse.Namespace) -> int:
         parent = config.get("notebook_capacity_host")
         if group_for(host) == "notebook" and (not parent or parent in {"ci03", "ci04"}):
             raise ValueError("missing independent notebook capacity endpoint")
+        if group_for(host) == "notebook":
+            notebook_reservation(config, args)
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         print("CI_CAPABILITY_PREFLIGHT_FAILED")
         return 70
     owner = uuid.uuid4().hex
-    if not acquire_group(db, args, owner):
+    try:
+        admitted = acquire_group(db, args, owner, config, parent)
+    except (OSError, ValueError, sqlite3.OperationalError, subprocess.TimeoutExpired):
+        print("CI_WORKER_BUSY")
+        return 75
+    if not admitted:
         print("CI_WORKER_BUSY")
         return 75
     dispatched = False
     safe_release = False
     try:
-        if group_for(host) == "notebook":
-            if ssh_command(db, args, parent, budget_command(5 * 1024**2, 25 * 1024**2)).returncode:
-                print("CI_WORKER_BUSY")
-                safe_release = True
-                return 75
         path_prefix = ""
         if args.suite == "transport":
             path_prefix = f'export PATH={shlex.quote(node_dir)}:"$PATH"; '
@@ -577,6 +681,8 @@ def dispatch_suite(db: sqlite3.Connection, args: argparse.Namespace) -> int:
     finally:
         if safe_release or not dispatched:
             release_group(db, host, owner)
+        else:
+            quarantine_group(db, host, owner)
 
 
 

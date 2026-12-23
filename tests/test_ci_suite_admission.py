@@ -27,6 +27,14 @@ class SuiteAdmission(unittest.TestCase):
         self.trace = self.root / "trace"
         self.config.write_text(json.dumps({
             "notebook_capacity_host": "note",
+            "notebook_budget": {
+                "max_reserved_memory_kib": 524288,
+                "max_reserved_disk_kib": 1048576,
+                "suites": {
+                    f"attention-router:{suite}": {"memory_kib": 262144, "disk_kib": 524288}
+                    for suite in ("python", "transport", "postgres")
+                },
+            },
             "workers": {
                 host: {"runner_sha256": DIGEST, "node_bin_dir": "/synthetic/node/bin"}
                 for host in ("ci01", "ci02", "ci03", "ci04")
@@ -158,30 +166,129 @@ sys.exit(1 if mode=='fail' else 0)
         self.assertEqual(self.dispatch("ci04","python",mode="partial").returncode,70)
         self.assertEqual(self.leases(),[("notebook","ci04")])
 
+    def hold(self, host, suite, marker, release):
+        env = dict(os.environ, TRACE=str(self.trace), FAKE_MODE="hold",
+                   MARKER=str(marker), RELEASE=str(release))
+        proc = subprocess.Popen([sys.executable, str(REGISTRY), "--db", str(self.db),
+                                 *self.args(host, suite)],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(300):
+            if marker.exists() or proc.poll() is not None:
+                break
+            time.sleep(.01)
+        if not marker.exists():
+            proc.terminate()
+            out, err = proc.communicate(timeout=10)
+            self.fail(out+err)
+        return proc
+
     def test_concurrent_admission_two_guests(self):
-        marker=self.root/"mark"
-        release=self.root/"release"
-        env=dict(os.environ, TRACE=str(self.trace), FAKE_MODE="hold",
-                 MARKER=str(marker), RELEASE=str(release))
-        proc=subprocess.Popen([sys.executable,str(REGISTRY),"--db",str(self.db),
-                               *self.args("ci04","python")],
-                              env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        marker, release = self.root/"mark", self.root/"release"
+        proc = self.hold("ci04", "python", marker, release)
+        second_release = self.root/"release2"
+        second = None
         try:
-            for _ in range(300):
-                if marker.exists():
-                    break
-                if proc.poll() is not None:
-                    break
-                time.sleep(.01)
-            self.assertTrue(marker.exists())
-            second=self.dispatch("ci03","postgres")
-            self.assertEqual(second.returncode,75)
+            second = self.hold("ci03", "postgres", self.root/"mark2", second_release)
+            self.assertCountEqual(self.leases(), [("notebook","ci04"),("notebook","ci03")])
+            self.assertEqual(self.dispatch("ci04","transport").returncode,75)
+            self.assertEqual(self.dispatch("ci03","postgres").returncode,75)
+            trace = self.trace.read_text()
+            self.assertIn("5767168", trace)  # 5 GiB + two 256 MiB reservations.
+            self.assertIn("27262976", trace)  # 25 GiB + two 512 MiB reservations.
         finally:
             release.touch()
+            second_release.touch()
             out,err=proc.communicate(timeout=10)
+            if second:
+                out2,err2=second.communicate(timeout=10)
+                self.assertEqual(second.returncode,0,out2+err2)
         self.assertEqual(proc.returncode,0,out+err)
         self.assertEqual(self.leases(),[])
-        self.assertEqual(self.dispatch("ci03","postgres").returncode,0)
+
+    def test_combined_budget_rejects_second_without_dispatch(self):
+        config=json.loads(self.config.read_text())
+        config["notebook_budget"]["max_reserved_memory_kib"]=262144
+        self.config.write_text(json.dumps(config))
+        release=self.root/"release"
+        proc=self.hold("ci04","python",self.root/"mark",release)
+        try:
+            trace=self.trace.read_text()
+            self.assertEqual(self.dispatch("ci03","postgres").returncode,75)
+            self.assertEqual(self.trace.read_text(),trace)
+        finally:
+            release.touch()
+            proc.communicate(timeout=10)
+        self.assertEqual(self.leases(),[])
+
+    def test_different_budget_policy_blocks_sibling(self):
+        release=self.root/"release"
+        proc=self.hold("ci04","python",self.root/"mark",release)
+        try:
+            config=json.loads(self.config.read_text())
+            config["notebook_budget"]["max_reserved_disk_kib"] += 1024
+            self.config.write_text(json.dumps(config))
+            self.assertEqual(self.dispatch("ci03","postgres").returncode,75)
+        finally:
+            release.touch()
+            proc.communicate(timeout=10)
+        self.assertEqual(self.leases(),[])
+
+    def test_disk_budget_rejects_second(self):
+        config=json.loads(self.config.read_text())
+        config["notebook_budget"]["max_reserved_disk_kib"]=524288
+        self.config.write_text(json.dumps(config))
+        release=self.root/"release"
+        proc=self.hold("ci04","python",self.root/"mark",release)
+        try:
+            self.assertEqual(self.dispatch("ci03","postgres").returncode,75)
+        finally:
+            release.touch()
+            proc.communicate(timeout=10)
+        self.assertEqual(self.leases(),[])
+
+    def test_same_sha_suite_other_group_rejected(self):
+        release=self.root/"release"
+        proc=self.hold("ci04","transport",self.root/"mark",release)
+        try:
+            self.assertEqual(self.dispatch("ci01","transport").returncode,75)
+        finally:
+            release.touch()
+            proc.communicate(timeout=10)
+        self.assertEqual(self.leases(),[])
+
+    def test_missing_reservation_fail_closed(self):
+        config=json.loads(self.config.read_text())
+        del config["notebook_budget"]
+        self.config.write_text(json.dumps(config))
+        self.assertEqual(self.dispatch("ci04","python").returncode,70)
+        self.assertFalse(self.trace.exists())
+
+    def test_stale_owner_blocks_sibling(self):
+        # Simulate a lost owner while the durable record survives.
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("notebook","stale","ci04","attention-router","python",SHA,"now",
+                        262144,524288,999999999,"0","old-boot","old-policy","active"))
+        self.assertEqual(self.dispatch("ci03","postgres").returncode,75)
+        self.assertEqual(self.leases(),[("notebook","ci04")])
+        self.assertFalse(self.trace.exists())
+
+    def test_old_serial_schema_migration_only_empty(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TABLE ci_group_admissions")
+            db.execute("""CREATE TABLE ci_group_admissions
+                (group_id TEXT PRIMARY KEY, owner TEXT, host_id TEXT, repository TEXT,
+                 suite TEXT, sha TEXT, admitted_at TEXT)""")
+            db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?,?,?,?,?)",
+                       ("notebook","old","ci04","attention-router","python",SHA,"now"))
+        result=self.reg("selection-policy",check=False)
+        self.assertNotEqual(result.returncode,0)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ci_group_admissions").fetchone()[0],1)
+            db.execute("DELETE FROM ci_group_admissions")
+        self.assertEqual(self.reg("selection-policy").stdout.strip(),"explicit")
+        self.assertEqual(self.dispatch("ci04","python").returncode,0)
+        self.assertEqual(self.leases(),[])
 
     def test_command_cannot_change_repository_or_run_other_command(self):
         result=self.reg(*self.args("ci04","python","echo unauthorized"),

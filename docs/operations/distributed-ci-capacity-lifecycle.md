@@ -40,7 +40,7 @@ Esta janela de CI é independente da implantação contextual. [Governança do C
 ## Candidate: explicit suite authorization and physical admission (#519)
 
 This proposal does **not** activate a worker, migrate the live registry or
-certify concurrent load. The persisted registry selection policy defaults
+certify arbitrary concurrent load. The persisted registry selection policy defaults
 to `legacy` for old installations. All three updated entrypoints (generic,
 exclusive PostgreSQL and reprofile) read the same policy. `shadow` compares
 eligible pools without dispatch or health changes; use an isolated registry
@@ -70,21 +70,36 @@ the same isolated PATH for preflight and execution. Missing configuration
 or identity blocks. Health/benchmark observations remain advisory; live
 checks do not replace certification.
 
-The additive registry table `ci_group_admissions` reserves one group
-atomically before a runner invocation. CI03/CI04 share the notebook group;
-CI01/CI02 are individual groups. Unknown groups fail closed. Physical
-notebook preflight requires at least 5 GiB available RAM and 25 GiB free
-root disk; guest at least 3 GiB RAM/5 GiB disk. These are provisional
-sequential admission floors, not certified load limits or peak measurements.
+The registry table `ci_group_admissions` reserves one worker atomically
+before a runner invocation. CI03/CI04 share the notebook capacity group
+with at most two distinct active workers; CI01/CI02 are individual groups.
+Unknown groups fail closed. The private `notebook_budget` configuration
+requires positive integer KiB values `max_reserved_memory_kib` and
+`max_reserved_disk_kib`, plus `suites` keyed by `repository:suite`, each
+with `memory_kib` and `disk_kib`. Missing or invalid suite reservations
+fail closed. Only configured, independently certified suites are eligible.
+The combined active reservations must fit both caps and the independently
+observed physical MemAvailable/root disk above existing 5 GiB/25 GiB
+floors. The guest floor remains 3 GiB RAM/5 GiB disk. The observation and
+reservation are serialized in the same SQLite transaction. A 10 s bound
+applies to the physical probe; a timeout or contention means no dispatch.
+No fixed numeric budget is embedded: operator configuration must be based
+on observed overlap, with margin and fresh preflight. No same-worker,
+same repository/SHA/suite duplicate, third notebook reservation or
+over-budget admission is permitted. The remainder of the workflow
+does not infer authorization from a resource pass.
 The existing worker flock remains authoritative for the individual worker.
 The common dispatch helper is used for generic, manual PG, publisher PG,
 discovery and reprofile execution. It accepts only the exact runner
 command/repo/suite/SHA and bounded PG flags; no arbitrary remote commands.
 
 On proven pre-admission contention or matching terminal runner receipt
-markers after SSH returns, the owner releases its group. Ambiguous loss or
-partial receipt preserves the durable row, including across restart; the
-scheduler must not retry that ambiguous dispatch. The row is not an
+markers after SSH returns, the owner releases only its own worker row.
+Ambiguous loss or partial receipt marks the durable row quarantined,
+including across restart; the scheduler must not retry that ambiguous
+dispatch. A sibling may be admitted only while every existing reservation
+is active and its owning coordinator PID/start token/boot ID still matches.
+A stale or quarantined owner blocks the group's new admissions. The row is not an
 expiring lease; absence of a process or elapsed time is not proof of safe
 release. Reconcile privately against worker lock, identity, job/receipt,
 publisher lifecycle and check ID, then obtain a separate disposition for
@@ -103,12 +118,20 @@ with `set-selection-policy --mode explicit`. Do not mix versions or use
 alternate registry paths; direct SSH to the runner or a stale binary can
 bypass the coordinator and is outside this candidate's enforcement boundary.
 A completely drained window and restriction of direct access are required
-before enabling CI04. Observe receipt and group state; no overlapping
-CI03/CI04 job is authorized. The group gate covers heavy runner invocations,
+before enabling CI04. The serial candidate's empty admission table may
+be migrated transactionally; a nonempty table must be reconciled first.
+Observe receipts and group state; CI03/CI04 may overlap only with
+independently certified suite reservations within the aggregate budget
+and fresh physical/guest probes. Active reservations bind the canonical
+private budget policy fingerprint; a mismatched scheduler configuration
+blocks new sibling admission. The group gate covers runner invocations,
 not the lightweight SSH observations and PG shard-file preparation.
 To rollback, stop admissions, drain/reconcile every group and publisher
 lease, restore the previous coordinated binaries and policy only when the
-registry contains no admission row; retain the additive schema/history.
+registry contains no admission row; retain the admitted history and backup. The prior serial candidate
+cannot write the expanded worker-row schema; if reverting to that
+unactivated candidate is ever required, restore its empty table schema
+only in a drained window after checking the rows and backing up the registry.
 No automatic deletion of ambiguous rows. Record operational proof and
 separate approval; do not replay old check results. #324 coordinates checks;
 #519 supplies candidate only.
