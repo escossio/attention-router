@@ -71,6 +71,39 @@ def entry(v, returned=False):
     return result
 
 
+def execution_health(value, observed, now):
+    """Optional v1 extension. No private provenance, PID, argv or raw errors."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) > 256:
+        raise ValueError("execution health")
+    states = ("active", "waiting", "unknown", "suspect_inactive", "terminated_without_return", "orphan")
+    reasons = ("evidence_unavailable", "host_or_boot_changed", "sample_expired",
+               "identity_mismatch", "absence_confirmed", "return_recorded",
+               "live_without_expected_owner", "heartbeat_unavailable", "heartbeat_expired",
+               "waiting_ci", "waiting_dependency", "verified_checkpoint")
+    rows = []
+    for row in value:
+        attempt, run = row["attempt"], row["run"]
+        if any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v) for v in (attempt, run)):
+            raise ValueError("attempt or run")
+        elapsed = row["heartbeat_age_seconds"]
+        duration = integer(row["valid_for_seconds"])
+        if duration > 8:
+            raise ValueError("execution health validity")
+        validity = observed + dt.timedelta(seconds=duration)
+        state, reason = choice(row["state"], states), choice(row["reason"], reasons)
+        elapsed = None if elapsed is None else integer(elapsed)
+        if now >= validity and state != "unknown":
+            state, reason, elapsed = "unknown", "sample_expired", None
+        rows.append({"issue": issue(row["issue"]), "run": run, "attempt": attempt,
+                     "state": state, "reason": reason, "valid_until": validity.isoformat(),
+                     "heartbeat_age_seconds": elapsed})
+    if len({row["attempt"] for row in rows}) != len(rows):
+        raise ValueError("duplicate attempt")
+    return rows
+
+
 def sanitize(raw, now):
     if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
         raise ValueError("schema")
@@ -114,6 +147,9 @@ def sanitize(raw, now):
         if len({p["issue"] for p in pilots}) != len(pilots):
             raise ValueError("duplicate pilot")
         queue = {"counts": {k: integer(queue["counts"][k]) for k in STATES}, "pilots": pilots}
+    health_rows = execution_health(raw.get("execution_health"), observed, now)
+    if scope == "queue_only" and health_rows is not None:
+        raise ValueError("queue observation cannot assert execution health")
     poll = raw["last_poll"]
     return {"status": "fresh", "schema_version": 1, "observed_at": observed.isoformat(),
             "valid_until": valid.isoformat(), "mode": choice(raw["mode"], ("inactive", "dry_run", "isolated_pilot")),
@@ -123,7 +159,7 @@ def sanitize(raw, now):
             "observation_scope": scope,
             "last_poll": {"at": time_value(poll["at"]), "outcome": choice(poll["outcome"], (None, "ok", "error"))},
             "queue": queue, "running": running, "last_return": entry(raw["last_return"], True),
-            "historical_return": historical}
+            "historical_return": historical, "execution_health": health_rows}
 
 
 def configured_id(name):
