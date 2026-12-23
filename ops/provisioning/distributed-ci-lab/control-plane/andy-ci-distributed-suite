@@ -36,6 +36,13 @@ case "$REPOSITORY:$SUITE" in
   *) echo 'invalid repository/suite pair' >&2; exit 64 ;;
 esac
 
+# One-shot bootstrap is opt-in and refuses to fall back to the legacy pool.
+if [[ -n "${ANDY_CI_BOOTSTRAP_CONFIG+x}" ]]; then
+  [[ -n "$ANDY_CI_BOOTSTRAP_CONFIG" ]] || { echo 'CI_BOOTSTRAP_CONFIG_EMPTY' >&2; exit 64; }
+  exec python3 "$BASE/bin/andy-ci-bootstrap-python.py" --config "$ANDY_CI_BOOTSTRAP_CONFIG" \
+    --registry "$REGISTRY_DB" --repository "$REPOSITORY" --sha "$SHA" --suite "$SUITE"
+fi
+
 for required in "$REGISTRY_CLI" "$CAPACITY"; do
   [[ -e "$required" ]] || {
     echo "missing scheduler dependency: $required" >&2
@@ -398,3 +405,4 @@ for log in "$RUN_DIR"/*.log; do
   fi
 done
 exit 1
+
