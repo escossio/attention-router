@@ -50,6 +50,12 @@
   const statuses = {disabled:"Fonte não configurada", unavailable:"Snapshot indisponível",
     access_denied:"Acesso à fonte negado", invalid:"Snapshot inválido", stale:"Dados expirados",
     timeout:"Tempo limite da consulta", auth:"Autenticação MGMT necessária", error:"Falha na consulta"};
+  // Progress and witnessed phase have their own evidence lifetime, not the heartbeat's.
+  function recentProgressAge(row, observedAt, now) {
+    if (row.progress_age_seconds == null) return null;
+    const age = row.progress_age_seconds + Math.max(0,(now-Date.parse(observedAt))/1000);
+    return Number.isFinite(age) && age <= 30 ? Math.floor(age) : null;
+  }
   let current = null;
   function render(d) {
     current = d;
@@ -87,7 +93,29 @@
       const duration = d.running.started_at ? Math.max(0, Math.floor((Date.parse(d.observed_at)-Date.parse(d.running.started_at))/1000)) + " s" : unknown;
       table(active,["Chamado","Início","Duração na observação","Tokens"],[[issue(d.running.issue),d.running.started_at,duration,usage(d.running.tokens)]]);
     } else active.append(node("p",queueOnly ? "Sessões não observadas nesta coleta." : "Nenhuma sessão ativa observada."));
-    active.append(node("p","Heartbeat individual: desconhecido; apenas validade do snapshot disponível."));
+    const states = {active:"Heartbeat verificado",waiting:"Espera legítima",
+      unknown:"Atividade desconhecida",suspect_inactive:"Inatividade suspeita",
+      terminated_without_return:"Término sem devolutiva",orphan:"Órfão"};
+    const reasons = {evidence_unavailable:"Evidência indisponível",host_or_boot_changed:"Host/boot mudou",
+      sample_expired:"Amostra expirada",identity_mismatch:"Identidade divergente",
+      absence_confirmed:"Ausência confirmada",return_recorded:"Recibo registrado",
+      live_without_expected_owner:"Sem controlador/estado esperado",heartbeat_unavailable:"Heartbeat indisponível",
+      heartbeat_expired:"Heartbeat vencido",waiting_ci:"Aguardando CI",
+      waiting_dependency:"Aguardando dependência",verified_checkpoint:"Checkpoint verificado",unbound_remote:"Fila observada, agente não correlacionado"};
+    const execution = section("Saúde por tentativa — somente observação");
+    if (Array.isArray(d.execution_health) && d.execution_health.length)
+      table(execution,["Chamado","Tentativa","Saúde","Evidência","Idade heartbeat (s)","Progresso recente","Fase testemunhada"],
+        d.execution_health.map(x => {
+          const expired = x.state !== "unknown" && Date.parse(x.valid_until) <= Date.now();
+          const progressAge = recentProgressAge(x,d.observed_at,Date.now());
+          const progress = progressAge == null ? unknown :
+            ({codex_event:"Evento Codex",workspace_checkpoint:"Checkpoint workspace",terminal:"Terminal"}[x.progress_source] || unknown) + " · " + progressAge + " s";
+          return [issue(x.issue),x.attempt,expired ? states.unknown : states[x.state] || unknown,
+            expired ? reasons.sample_expired : reasons[x.reason] || unknown,
+            expired ? null : x.heartbeat_age_seconds,progress,progressAge != null ? ({thread_open:"Sessão iniciada",turn_open:"Turno iniciado",turn_closed:"Turno encerrado"}[x.agent_phase] || unknown) : unknown];
+        }));
+    else execution.append(node("p","Heartbeat individual: desconhecido; nenhuma evidência por tentativa disponível."));
+    execution.append(node("p","Heartbeat não prova progresso, conclusão nem autorização de reexecução."));
     const events = section("Coleta, bloqueios e últimas devolutivas");
     events.append(node("p","Última coleta: " + text(d.last_poll?.at) + " · " + text(d.last_poll?.outcome)));
     events.append(node("p","Motivo detalhado de espera/bloqueio: desconhecido (não publicado pelo produtor)."));
@@ -119,7 +147,22 @@
   tab.addEventListener("click",poll);
   window.setInterval(poll,5000);
   window.setInterval(() => {
-    if (current?.status === "fresh" && Date.parse(current.valid_until) < Date.now())
+    const now = Date.now();
+    if (current?.status !== "fresh") return;
+    if (Date.parse(current.valid_until) < now) {
       render({status:"stale",observed_at:current.observed_at});
+      return;
+    }
+    let changed = false;
+    const rows = current.execution_health?.map(x => {
+      let row = x;
+      if (x.state !== "unknown" && Date.parse(x.valid_until) <= now)
+        row = {...row,state:"unknown",reason:"sample_expired",heartbeat_age_seconds:null};
+      if (x.progress_age_seconds != null && recentProgressAge(x,current.observed_at,now) == null)
+        row = {...row,progress_source:"none",progress_age_seconds:null,agent_phase:"unknown"};
+      if (row !== x) changed = true;
+      return row;
+    });
+    if (changed) render({...current,execution_health:rows});
   },1000);
 })();

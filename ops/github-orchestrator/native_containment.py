@@ -7,9 +7,11 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 NAME = re.compile(r"andy-doc-[0-9a-f]{32}")
@@ -119,7 +121,98 @@ def verify_bound(root, bound, info):
         raise ContainmentError("bound_identity_mismatch")
 
 
-def start(root, seconds, job):
+
+def observe_binding(root, bound, info):
+    """Reuse already verified systemd identity; never use display names alone."""
+    try:
+        from linux_processes import process_identity
+        verify_bound(root, bound, info)
+        identity = process_identity(int(info["MainPID"]))
+        if identity["boot"] != bound["intent"]["boot"]:
+            return None
+        # Recheck process and cgroup membership around the read.
+        if Path(f"/proc/{identity['pid']}/cgroup").read_text().strip() != "0::"+bound["intent"]["cgroup"]:
+            return None
+        if process_identity(identity["pid"]) != identity:
+            return None
+        return dict(identity, unit=bound["intent"]["unit"],
+                    invocation=bound["invocation"], kernel=bound["kernel"])
+    except (ContainmentError, OSError, ValueError, KeyError, ImportError):
+        return None
+
+
+def progress_from_log(root):
+    """Bounded read of the existing private Codex JSONL; no payload export.
+    A buffered/partial stream is not evidence of inactivity or internal thought.
+    """
+    try:
+        fd = os.open(root / "smoke.stdout", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            elapsed = time.time() - info.st_mtime
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or not 0 <= info.st_size <= 262144 or not 0 <= elapsed <= 30):
+                return None
+            data = f.read(262145)
+        if len(data) > 262144:
+            return None
+        lines = data.split(b"\n")
+        phase, count, ids = "unknown", 0, set()
+        for line in lines[:-1]:  # never accept a partial event
+            row = json.loads(line)
+            kind = row.get("type")
+            if kind == "thread.started" and phase == "unknown" and str(uuid.UUID(row["thread_id"])) == row["thread_id"]:
+                phase = "thread_open"
+            elif kind == "turn.started" and phase == "thread_open":
+                phase = "turn_open"
+            elif kind == "item.completed" and phase == "turn_open" and isinstance(row.get("item"),dict) and row["item"].get("type") in ("reasoning","agent_message"):
+                identifier = row["item"].get("id")
+                if not isinstance(identifier,str) or not re.fullmatch(r"item_[0-9]+",identifier) or identifier in ids:
+                    return None
+                ids.add(identifier)  # completed item is progress, never current reasoning
+            elif kind == "item.completed" and phase == "thread_open":
+                from controller import CODE_MODE_WARNING
+                if row.get("item") != {"id":"item_0","type":"error","message":CODE_MODE_WARNING} or "item_0" in ids:
+                    return None
+                ids.add("item_0")
+            elif kind == "turn.completed" and phase == "turn_open":
+                phase = "turn_closed"
+            else:
+                return None
+            count += 1
+        if count:
+            return {"source":"codex_event","phase":phase,"count":count,
+                    "at":max(0,time.monotonic()-elapsed)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ImportError):
+        pass
+    return None
+
+
+def notify_observation(guard, binding, presence, heartbeat=False, progress=None):
+    callback = getattr(guard, "observe_execution", None)
+    if callback is not None:
+        callback(binding, presence, heartbeat, progress)
+
+
+def inspect_observation(root, binding):
+    """No signals, no recovery writes; a missing/reused unit is not success."""
+    try:
+        root = private_attempt(root)
+        bound = load(root / "unit-bound.json")
+        rec = intent_for(root)
+        info = show(root)
+        if info is None and kernel_identity(rec["cgroup"]) is None:
+            if (bound["intent"] == rec and binding["boot"] == rec["boot"]
+                    and binding["unit"] == rec["unit"] and binding["invocation"] == bound["invocation"]
+                    and binding["kernel"] == bound["kernel"]):
+                return binding, "absent"
+        current = observe_binding(root, bound, info)
+        return current, "present" if current else "unknown"
+    except (ContainmentError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None, "unknown"
+
+
+def start(root, seconds, job, guard=None):
     root = private_attempt(root)
     if type(seconds) is not int or not 6 <= seconds <= 120:
         raise ContainmentError("invalid_containment_window")
@@ -162,17 +255,25 @@ def start(root, seconds, job):
             bound = {"intent": record, "invocation": info["InvocationID"], "kernel": identity}
             verify_bound(root, bound, info)
             atomic(root / "unit-bound.json", bound)
+            if guard is not None:
+                identity = observe_binding(root, bound, info)
+                notify_observation(guard, identity, "present" if identity else "unknown")
             return bound
         time.sleep(.05)
     raise ContainmentError("transient_identity_not_bound")
 
 
-def renew(root, bound):
-    verify_bound(root, bound, show(root))
+def renew(root, bound, guard=None):
+    info = show(root)
+    verify_bound(root, bound, info)
     expiry = min(bound["intent"]["deadline"]-STOP_SECONDS, time.monotonic()+LEASE_SECONDS)
     if expiry <= time.monotonic():
         raise ContainmentError("lease_expired")
     atomic(root / "unit-lease.json", {"invocation": bound["invocation"], "expires": expiry})
+    if guard is not None:
+        identity = observe_binding(root, bound, info)
+        notify_observation(guard, identity, "present" if identity else "unknown", heartbeat=identity is not None,
+                           progress=progress_from_log(root) if identity else None)
 
 
 def clean(root):
@@ -235,7 +336,9 @@ def run_unit(root, dedicated, context, seconds, guard):
     guard()
     result = None
     try:
-        bound = start(root, seconds, {"mode": "native", "dedicated": str(dedicated), "context": context})
+        job = {"mode": "native", "dedicated": str(dedicated), "context": context}
+        observer = hasattr(guard, "observe_execution")
+        bound = start(root, seconds, job, guard) if observer else start(root, seconds, job)
         while time.monotonic() < bound["intent"]["deadline"]-STOP_SECONDS:
             if clean(root):
                 break
@@ -243,7 +346,10 @@ def run_unit(root, dedicated, context, seconds, guard):
             if clean(root):
                 break
             try:
-                renew(root, bound)
+                if observer:
+                    renew(root, bound, guard)
+                else:
+                    renew(root, bound)
             except ContainmentError:
                 if clean(root):
                     break

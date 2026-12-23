@@ -12,6 +12,7 @@ ENV_PATH="/etc/default/andy-ops-panel"
 }
 
 install -d -m 0755 "$INSTALL_DIR"
+install -m 0644 "$ROOT_DIR/../../github-orchestrator/linux_processes.py" "$INSTALL_DIR/linux_processes.py"
 install -m 0755 "$ROOT_DIR/server.py" "$INSTALL_DIR/server.py"
 install -m 0644 "$ROOT_DIR/transport_observability.py" "$INSTALL_DIR/transport_observability.py"
 install -m 0644 "$ROOT_DIR/message_tracing.py" "$INSTALL_DIR/message_tracing.py"

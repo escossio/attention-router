@@ -858,7 +858,13 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
     except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         pass
     stamp = clock()
-    projection.publish({
+    # This pure helper lives next to controller.py (also for source test loaders).
+    import sys
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from execution_health import unbound_rows
+    unbound = unbound_rows({n: v[1] for n,v in items.items()} if items is not None else None)
+    snapshot = {
         "schema_version": 1, "observation_scope": "queue_only",
         "observed_at": stamp.isoformat(),
         "valid_until": (stamp + dt.timedelta(seconds=2*config["poll_seconds"])).isoformat(),
@@ -867,7 +873,10 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
         "last_poll": {"at": stamp.isoformat(), "outcome": outcome},
         "queue": project_queue(items, config["pilots"]),
         "running": None, "last_return": None, "historical_return": history,
-    })
+    }
+    if unbound:
+        snapshot["execution_health"] = unbound
+    projection.publish(snapshot)
     return 0 if outcome == "ok" else 2
 
 
@@ -877,6 +886,7 @@ class Controller:
         self.projection, self.mode, self.stop = projection, mode, stop
         self.observed_items, self.last_poll, self.poll_outcome = None, None, None
         self.active = None
+        self.health_attempt = None
         self.projection_errors = 0
 
     def publish(self, health):
@@ -899,8 +909,60 @@ class Controller:
                     "last_poll": {"at": self.last_poll, "outcome": self.poll_outcome},
                     "queue": queue, "running": self.active, "last_return": last_return}
         try:
+            observations = [r for r in records if r.get("execution_observation")]
+            if observations:
+                from execution_health import project, alert_transition, age, SAMPLE_TTL, unbound_rows
+                from linux_processes import host_boot
+                try:
+                    identity = host_boot()
+                except (OSError, ValueError):
+                    identity = None
+                for key, record in self.j.data.items():
+                    obs = record.get("execution_observation")
+                    if (not obs or not obs.get("binding") or record["phase"] == "done"
+                            or obs["attempt"] == self.health_attempt or not isinstance(self.runner, NativeRunner)):
+                        continue
+                    current_age = age(time.monotonic(), (obs.get("sample") or {}).get("at"))
+                    if current_age is None or current_age > SAMPLE_TTL:
+                        binding, presence = self.runner.inspect_health(record["worker_name"], obs["binding"])
+                        updated = dict(obs, sample={"binding": binding, "presence": presence,
+                                                    "at": time.monotonic()})
+                        self.j.save(key, phase=record["phase"], execution_observation=updated)
+                poll_age = (stamp - dt.datetime.fromisoformat(self.last_poll)).total_seconds() if self.last_poll else None
+                queue_states = {n: value[1] for n, value in (self.observed_items or {}).items()} if (
+                    self.poll_outcome == "ok" and poll_age is not None
+                    and 0 <= poll_age <= 2*self.c.get("poll_seconds", 60)) else {}
+                rows = project(observations, now=time.monotonic(), host_boot=identity,
+                               active_attempts={self.health_attempt} if self.health_attempt else set(), queue=queue_states)
+                if rows is not None:
+                    remote = unbound_rows(queue_states, {row["issue"] for row in rows})
+                    snapshot["execution_health"] = rows + remote if remote is not None and len(rows)+len(remote) <= 256 else None
+                else:
+                    snapshot["execution_health"] = None
+                if rows is not None:
+                    by_attempt = {row["attempt"]: row for row in rows}
+                    for key, record in self.j.data.items():
+                        obs = record.get("execution_observation")
+                        row = by_attempt.get(obs["attempt"]) if obs else None
+                        if row and record["phase"] != "done":
+                            signature, alert = alert_transition(record.get("health_signature"), row["state"], row["reason"])
+                            if signature != record.get("health_signature"):
+                                # Pending alerts are private receipts, not a delivery
+                                # claim. Keep distinct transitions until explicit ACK.
+                                alerts = list(record.get("health_alerts", []))
+                                overflow = record.get("health_alert_overflow", False)
+                                if alert:
+                                    if len(alerts) < 32:
+                                        alerts.append({"sequence": len(alerts)+1, "attempt": obs["attempt"],
+                                                       "state": row["state"], "reason": row["reason"],
+                                                       "observed_at": stamp.isoformat()})
+                                    else:
+                                        overflow = True
+                                self.j.save(key, phase=record["phase"], health_signature=signature,
+                                            health_alerts=alerts, health_alert_overflow=overflow,
+                                            health_alert_pending=bool(alerts) or overflow)
             self.projection.publish(snapshot)
-        except (OSError, ValueError, Blocked):
+        except (OSError, ValueError, Blocked, ImportError):
             # Observation failure does not grant or remove authority.
             self.projection_errors += 1
 
@@ -1089,6 +1151,13 @@ class Controller:
             self.ensure_open_window()
             worker_name = "andy-doc-" + uuid.uuid4().hex
             self.j.save(key, phase="launch_attempted", worker_name=worker_name)
+            # An attempt-local identity is journaled before a native launch.
+            # Legacy/fake runners without the observation seam do not assert health.
+            if isinstance(self.runner, NativeRunner):
+                self.health_attempt = uuid.uuid4().hex
+                self.j.save(key, phase="launch_attempted", execution_observation={
+                    "attempt": self.health_attempt, "run": uuid.uuid4().hex,
+                    "binding": None, "sample": None, "heartbeat": None, "phase": "running"})
             start = time.monotonic()
             self.active = {"issue": n, "sha": sha, "started_at": self.clock().isoformat(), "tokens": None}
             self.publish("running")
@@ -1097,6 +1166,39 @@ class Controller:
                 if self.check(n, pilot, sha, RUN, marker) != item:
                     raise Blocked("item_drift")
                 self.publish("running")
+            def observe_execution(binding, presence, heartbeat=False, progress=None):
+                record = self.j.data[key]
+                old = record.get("execution_observation")
+                if old is None:
+                    return
+                stamp = time.monotonic()
+                # No repeated disk writes on every lease tick. Always persist a
+                # first binding or changed identity/presence immediately.
+                sample = old.get("sample") or {}
+                new_progress = progress is not None and progress.get("count",0) > (old.get("progress") or {}).get("count",0)
+                if (not new_progress and sample.get("binding") == binding and sample.get("presence") == presence
+                        and stamp - sample.get("at", -100) < 2
+                        and not (heartbeat and old.get("heartbeat") is None)):
+                    return
+                expected = old["binding"] or binding
+                checkpoints = list(old.get("checkpoints", []))
+                if len(checkpoints) < 128:
+                    checkpoints.append({"at": stamp, "presence": presence,
+                                        "identity_matched": binding is not None and binding == expected,
+                                        "heartbeat": bool(heartbeat and binding is not None and binding == expected)})
+                observed = dict(old, binding=expected, checkpoints=checkpoints,
+                                checkpoint_overflow=len(checkpoints) >= 128,
+                                sample={"binding": binding, "presence": presence, "at": stamp})
+                if heartbeat and binding is not None and binding == expected:
+                    observed["heartbeat"] = stamp
+                    if new_progress:
+                        observed["progress"] = dict(progress, attempt=old["attempt"])
+                try:
+                    self.j.save(key, phase=record["phase"], execution_observation=observed)
+                except OSError:
+                    # A failed health write must not turn into positive evidence.
+                    record["execution_observation"] = dict(old, sample=None, heartbeat=None)
+            guard.observe_execution = observe_execution
             receipt = {}
             try:
                 receipt = self.runner.run(worker_name, task_context(n, sha, pilot), pilot["max_seconds"], guard)
@@ -1110,6 +1212,11 @@ class Controller:
                 receipt = {**receipt, "outcome": "blocked_or_failed"}
             finally:
                 self.active = None
+                self.health_attempt = None
+                obs = self.j.data[key].get("execution_observation")
+                if obs and obs.get("binding"):
+                    current, presence = self.runner.inspect_health(worker_name, obs["binding"])
+                    observe_execution(current, presence)
             # No model text in public issue; only bounded machine-generated fields.
             outcome = receipt.get("outcome")
             if gate is not None and outcome == "ok" and (
@@ -1237,6 +1344,8 @@ class NativeRunner:
             finally:
                 COMMAND_DEADLINE.reset(token)
 
+        if hasattr(original_guard, "observe_execution"):
+            guard.observe_execution = original_guard.observe_execution
         guard()
         directory = self.root / name
         directory.mkdir(mode=0o700)  # no reuse after any uncertain launch
@@ -1282,6 +1391,12 @@ class NativeRunner:
         if time.monotonic() - started > seconds:
             return {**result, "outcome": "timeout"}
         return result
+
+    def inspect_health(self, name, binding):
+        from native_containment import inspect_observation
+        if not re.fullmatch(r"andy-doc-[0-9a-f]{32}", name):
+            return None, "unknown"
+        return inspect_observation(self.root / name, binding)
 
     def abort(self, name):
         # No implicit recovery by PID/name, nor Docker fallback. The integrated
@@ -1351,6 +1466,7 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
             gate.close()
         controller.mode = "inactive"
         controller.active = None
+        controller.health_attempt = None
         controller.publish("blocked" if failed or any(r["phase"] != "done" for r in controller.j.data.values()) else "idle")
 
 

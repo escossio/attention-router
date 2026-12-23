@@ -247,3 +247,87 @@ compreensível sem transformar observação em autorização. Não é prova
 de automação contínua, orçamento global, isolamento de produção ou
 homologação de supervisor. Ciclo de vida, limites de consumo, escolha de
 modelo/esforço e auditoria manual permanecem sob os gates do #541.
+
+## #552 — identidade e saúde de execução (candidato, não ativado)
+
+A extensão opcional `execution_health` do snapshot v1 é uma lista de
+issue, run ID e attempt ID opacos, estado, motivo fixo, idade do heartbeat e validade
+individual em segundos (até 8). O leitor calcula a expiração e o navegador
+invalida a linha independentemente do TTL global. Origem ausente, lista
+vazia ou overflow superior a 256 não provam zero processos. A projeção
+queue_only não pode afirmar saúde. O controlador continua single-slot;
+o correlacionador aceita múltiplos attempts/owners para o futuro #554
+sem alterar admissão, tokens, orçamento, autoridade ou capacidade declarada.
+
+A fonte Linux compartilhada `linux_processes.py` conserva a leitura ps
+e o filtro visual do CHAT/CONSOLE. A prova de identidade utiliza os campos
+kernel de /proc (PID, início em ticks, sessão, host e boot) e a unidade,
+invocation ID e inode/device do cgroup já verificados pela contenção
+nativa. Nenhum destes identificadores privados, argumentos ou conteúdo é
+publicado. O vínculo issue/run/attempt nasce no journal antes do lançamento;
+o binding verificado é registrado ao iniciar a unidade e checkpoints de
+lease atualizam a observação (coalescimento de 2s, checkpoints privados até 128; divergências não são
+coalescidas). Uma falha de aquisição ou persistência não concede evidência.
+Amostras antigas após reinício/boot diferente não demonstram presença.
+Para registros pendentes fora do slot ativo, a projeção pode inspecionar
+a identidade local verificada sem sinalizar ou alterar unidade. O mesmo
+run/attempt não é relançado por essa observação.
+
+Estados:
+- active: presença exata recente e heartbeat explícito de checkpoint;
+  **não prova progresso de inferência ou resultado**.
+- waiting: fase explicitamente registrada waiting_ci/waiting_dependency,
+  presença e heartbeat válidos. O piloto documental atual não produz
+  essas fases; o escalonador futuro deverá registrar sua evidência.
+- unknown: amostra ausente/inválida/expirada, boot ou identidade divergente,
+  heartbeat indisponível ou recibo já registrado sem prova conclusiva.
+- suspect_inactive: presença verificada recentemente, heartbeat >12s.
+- terminated_without_return: ausência confirmada de unidade/cgroup com
+  vínculo exato e devolutiva ainda não confirmada.
+- orphan: presença exata com controlador inativo ou projeção recente
+  incompatível com Em execução. Status GitHub isolado não prova órfão.
+
+O journal conserva a última assinatura estado/motivo por tentativa e
+conserva recibos privados dos alertas de transição suspeita/órfão/término ainda pendentes (até 32, overflow explícito, sem descartar os anteriores); nenhuma
+transmissão automática ou ACK Zabbix foi adicionada. A falta de evidência
+isolada não gera alerta de paralisação. #530 continua canal de transição
+de Project; eventual entrega destes alertas pelo canal existente exige
+contrato de leitura/ACK/TTL homologado, sem novo coletor, banco ou decisão
+de despacho. A reconciliação de retorno existente continua autoridade
+procedimental: nenhuma ausência, silêncio, CPU baixa ou heartbeat autoriza
+sucesso, cleanup, repetição ou fechamento. Contenção e auditoria manual
+permanecem inalteradas. O estado de alerta não é prova de entrega.
+
+Provas offline: `python3 -B -m unittest discover -s tests -p
+test_execution_health_552.py -v` e suites focais controlador, leitor,
+COMPUTE e UI. Identidades e timestamps são sintéticos; não há execução
+real de agentes nem publicação. O custo de leituras e fsync nos deadlines
+da contenção, a presença de múltiplos agentes reais, recuperação de host,
+entrega de alertas e ACL real não foram homologados; são gates posteriores.
+O propósito fundador é tornar evidências de atividade inteligíveis ao
+proprietário sem transformar observação em autoridade. O contrato não
+certifica inteligência contextual, execução multiagente ou produção.
+
+### Complemento obrigatório #552 — silêncio não é paralisação
+
+A projeção distingue heartbeat de contenção, evento recente de sessão/turno
+Codex, terminal e checkpoint de workspace. A fonte nativa observa o prefixo
+completo do JSONL privado já coletado pelo harness, limitado a 256 KiB,
+sem copiar texto ou thread ID; eventos fora da sequência suportada, arquivo
+antigo, parcial ou inacessível produzem ausência de evidência. A idade usa
+mtime como limite conservador de observação recente, convertido para o
+relógio monotônico; novo contador é registrado apenas para o mesmo binding
+e tentativa. Turno aberto é evento testemunhado, não diagnóstico de
+raciocínio interno; turno encerrado não é sucesso de operação. Buffering
+do stdout pode ocultar eventos até flush: nesse intervalo o progresso é
+desconhecido. A classificação de atividade por lease não é progresso.
+O próprio CHAT/CONSOLE publica terminal observado ou desconhecido e estado
+do agente desconhecido; sessões vazias, chamadas recentes e mtime não
+provam o estado de agente. Sem vínculo autorizado entre worktree/issue/attempt
+um mtime de chat remoto não é atribuído a um chamado. O contrato aceita um
+checkpoint de workspace identificado como indício recente, não heartbeat;
+a efetiva aquisição desses checkpoints de chats remotos fica desconhecida
+até uma fonte correlacionada ser disponibilizada. A coleta queue_only pode
+enumerar números dos chamados Em execução com run/attempt nulos e saúde
+unknown, sem afirmar runtime, sem Project item IDs. A UI apresenta progresso
+separado da saúde e o expira em 30s; não altera timeout operacional.
