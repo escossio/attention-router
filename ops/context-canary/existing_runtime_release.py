@@ -643,6 +643,20 @@ def execute(operation, *, directory, root, comment_id, binding):
             require(authorization_ref(directory, operation, binding) == approval_ref,
                     "TRANSITION_BINDING_CHANGED")
             held()
+            if operation == "canary_enable" and authority_snapshot is not None:
+                receipt = authority_snapshot.get("receipt")
+                if isinstance(receipt, dict) and receipt.get("status") == "OFFLINE_PROVISION_ADOPTED":
+                    authority = runpy.run_path(str(root / "ops/context-canary/existing_context_authority.py"))
+                    proof = authority["verify_offline_provision"](
+                        directory, Path(authority_snapshot["offline_database_directory"]),
+                        receipt["journal_sha256"], held=held)
+                    require(all(proof[k] == receipt[k] for k in (
+                        "attempt_id", "plan_sha256", "database_sha256",
+                        "authority_receipt_sha256", "anchor_sha256", "custody_sha256",
+                        "reopened_observation_sha256")),
+                        "OFFLINE_AUTHORITY_CHANGED")
+                    require(read(directory / "authority-state.json") == authority_snapshot,
+                            "TRANSITION_AUTHORITY_CHANGED")
             require(not any(a["comment_id"] == comment_id for a in state["attempts"]), "APPROVAL_ALREADY_USED")
             state["state"] = "IN_PROGRESS"
             state["attempts"].append({"operation": operation, "comment_id": comment_id,

@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import uuid4
 
 OPS = Path(__file__).resolve().parent
+ROOT = OPS.parents[1]
 WINDOW = runpy.run_path(str(OPS / "offline_window.py"))
 PHASES = ("schema_apply", "roles_apply", "authority_apply")
 FIXTURE_ORIGIN = "SYNTHETIC_CI_ONLY"
@@ -324,6 +325,145 @@ def inspect_fixture_handoff(directory, *, journal_sha256):
             **({"stopped_inventory_sha256": journal["backup_boundary"]["stopped_sha256"]}
                if isinstance(journal["backup_boundary"], dict) else {}),
             "evidence_sha256": journal["evidence_sha256"]}
+
+
+def inspect_v2_authority_handoff(directory, runtime_directory, *, journal_sha256):
+    """Reverify a productive V2 attempt; never accept the CI rehearsal journal."""
+    directory = sealed(directory, directory=True)
+    runtime_directory = sealed(runtime_directory, directory=True)
+    path = directory / "offline-journal.json"
+    raw = private_bytes(path)
+    require(is_digest(journal_sha256) and sha256(raw).hexdigest() == journal_sha256,
+            "AUTHORITY_JOURNAL_CHANGED")
+    journal = json.loads(raw, object_pairs_hook=unique_pairs)
+    require(journal.get("version") == 3
+            and journal.get("approval_origin") == "GITHUB_V2"
+            and journal.get("production_authorization") is True
+            and journal.get("phase_approval_mode") == "BOUND_GITHUB_V2"
+            and journal.get("status") == "COMPLETED"
+            and journal.get("phase") == "reopened"
+            and journal.get("admission") == "OPEN_CONFIRMED"
+            and "active_v2_context" not in journal
+            and "active_v2_reference" not in journal
+            and "authority_mutation_started" in journal,
+            "AUTHORITY_PRODUCTIVE_ATTEMPT_REQUIRED")
+    rows = journal.get("completed")
+    require(isinstance(rows, list) and [row.get("phase") for row in rows] == list(PHASES)
+            and set(journal.get("phase_approvals", {})) == set(PHASES)
+            and set(journal.get("publication_events", {})) == set(PHASES),
+            "AUTHORITY_PHASES_INCOMPLETE")
+    preflight = runpy.run_path(str(OPS / "offline_v2_preflight.py"))
+    plan_raw = private_bytes(directory / "offline-plan.json")
+    plan_hash = sha256(plan_raw).hexdigest()
+    plan = json.loads(plan_raw, object_pairs_hook=unique_pairs)
+    preflight["validate_plan"](plan)
+    require(plan["version"] == 2 and plan_hash == journal["plan_sha256"]
+            and plan["attempt_id"] == journal["attempt_id"]
+            and plan["evidence_sha256"] == journal["evidence_sha256"]
+            and plan["inputs_sha256"] == journal["runtime_inputs_sha256"],
+            "AUTHORITY_PLAN_CHANGED")
+    runtime = runpy.run_path(str(OPS / "existing_runtime_release.py"))
+    package, state = runtime["check"](runtime_directory)
+    require(state["state"] == "OFF" and package["sha"] == plan["sha"]
+            and package["candidate_image"] == "sha256:" + plan["oci_image_id"]
+            and package["archive_sha256"] == plan["oci_archive_sha256"],
+            "AUTHORITY_RUNTIME_CHANGED")
+    prepared = preflight["verify_bound_inputs"](
+        directory, runtime_directory, plan, require_empty_anchor=False,
+        allow_applied_off=True)
+    require(prepared["database_inputs_sha256"] == journal["database_inputs_sha256"]
+            and preflight["runner_digest"](ROOT) == plan["runner_sha256"]
+            and preflight["archive_digest"](package["archive"]) == plan["oci_archive_sha256"],
+            "AUTHORITY_INPUTS_CHANGED")
+    gate = preflight["load_gate"](ROOT)
+    gate["verify_checkout"](ROOT, plan["sha"], plan["tree"])
+    backup = runpy.run_path(str(OPS / "offline_backup_evidence.py"))
+    facts, before = backup["verify_artifacts"](
+        directory, helpers=globals(), as_of=datetime.fromisoformat(journal["started_at"]))
+    boundary = journal["backup_boundary"]
+    require(facts == journal["evidence"]
+            and digest(directory / "evidence.json") == journal["evidence_sha256"]
+            and digest(directory / "custody.json") == facts["custody_sha256"]
+            and isinstance(boundary, dict)
+            and {**backup["verify_continuity"](
+                before["snapshot"], journal["closure_snapshot"]),
+                 "bundle_sha256": backup["seal"](facts),
+                 "stopped_sha256": before["stopped"]["stopped_sha256"]} == boundary,
+            "AUTHORITY_CUSTODY_CHANGED")
+    verify_reopened_receipt(journal.get("reopened_observation"), boundary)
+    require(journal["reopened_observation_sha256"] ==
+            sha256(canonical(journal["reopened_observation"])).hexdigest(),
+            "AUTHORITY_REOPEN_CHANGED")
+    predecessors = []
+    used = set()
+    for phase, row in zip(PHASES, rows, strict=True):
+        accepted = journal["phase_approvals"][phase]
+        record = accepted["record"]
+        context = row["phase_context"]
+        require(context["predecessors"] == predecessors
+                and context["boundary"] == boundary
+                and context["closure_snapshot"] == journal["closure_snapshot"]
+                and context["closed_observation"] == row["phase_observation"]
+                and context["runtime_inputs_sha256"] == plan["inputs_sha256"]
+                and context["database_inputs_sha256"] == journal["database_inputs_sha256"]
+                and row["phase_context_sha256"] == sha256(canonical(context)).hexdigest(),
+                "AUTHORITY_CONTEXT_CHANGED")
+        verify_phase_observation(row["phase_observation"], boundary)
+        ref = preflight["database_phase_reference"](plan, plan_hash, phase, context)
+        require(ref == row["approval_ref"] == accepted["approval_ref"],
+                "AUTHORITY_REFERENCE_CHANGED")
+        verified = preflight["verify_operation_record"](
+            gate, plan, phase, accepted["comment_id"], root=ROOT,
+            archive=package["archive"], approval_ref=ref)
+        require(verified == record
+                and accepted["record_sha256"] == sha256(canonical(record)).hexdigest()
+                and row["approval_sha256"] == accepted["record_sha256"]
+                and row["comment_id"] == accepted["comment_id"]
+                and row["receipt_sha256"] == sha256(canonical(row["receipt"])).hexdigest()
+                and row["receipt"]["status"] == "COMMITTED"
+                and row["receipt"]["operation"] == phase
+                and row["receipt"]["inputs_sha256"] == journal["database_inputs_sha256"],
+                "AUTHORITY_RECEIPT_CHANGED")
+        preflight["recheck_operation_record"](
+            gate, plan, phase, accepted["comment_id"], record)
+        ids = {accepted["comment_id"], record["technical_acceptance_id"]}
+        require(not used.intersection(ids), "AUTHORITY_APPROVAL_REUSED")
+        used.update(ids)
+        events = journal["publication_events"][phase]
+        require([event["state"] for event in events] == [
+            "TECHNICAL_POST_STARTED", "TECHNICAL_POSTED",
+            "OPERATION_POST_STARTED", "OPERATION_POSTED", "VERIFIED"]
+            and events[1]["comment_id"] == record["technical_acceptance_id"]
+            and events[3]["comment_id"] == accepted["comment_id"]
+            and events[4]["comment_id"] == accepted["comment_id"]
+            and datetime.fromisoformat(journal["started_at"])
+            <= datetime.fromisoformat(accepted["verified_at"])
+            <= datetime.fromisoformat(row["completed_at"])
+            <= datetime.fromisoformat(journal["finished_at"]),
+            "AUTHORITY_PUBLICATION_INCOMPLETE")
+        predecessors.append({
+            "operation": phase, "approval_origin": "GITHUB_V2",
+            "comment_id": accepted["comment_id"],
+            "technical_acceptance_id": record["technical_acceptance_id"],
+            "approval_ref": ref, "record_sha256": accepted["record_sha256"],
+            "receipt": row["receipt"], "receipt_sha256": row["receipt_sha256"]})
+    receipt = rows[-1]["receipt"]
+    require(receipt.get("anchor_sha256") and is_digest(receipt["anchor_sha256"])
+            and is_digest(receipt.get("authority_receipt_sha256"))
+            and rows[0]["receipt"].get("revision") == "0072_context_index_fence"
+            and rows[1]["receipt"].get("legacy_acl_preserved") is True,
+            "AUTHORITY_PROVISION_RECEIPT_INVALID")
+    require(digest(path) == journal_sha256, "AUTHORITY_JOURNAL_CHANGED")
+    return {"status": "V2_AUTHORITY_HANDOFF_VERIFIED",
+            "journal_sha256": journal_sha256,
+            "attempt_id": journal["attempt_id"],
+            "plan_sha256": plan_hash,
+            "package_sha256": runtime["digest"](runtime_directory / "package.json"),
+            "database_sha256": plan["database_sha256"],
+            "anchor_sha256": receipt["anchor_sha256"],
+            "authority_receipt_sha256": receipt["authority_receipt_sha256"],
+            "custody_sha256": facts["custody_sha256"],
+            "reopened_observation_sha256": journal["reopened_observation_sha256"]}
 
 
 def execute(directory, *, control, target, evidence, approvals, phases, reconcile):

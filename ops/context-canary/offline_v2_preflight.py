@@ -53,7 +53,8 @@ def archive_digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def prepared_inputs(directory, runtime_directory, *, require_empty_anchor=True):
+def prepared_inputs(directory, runtime_directory, *, require_empty_anchor=True,
+                    allow_applied_off=False):
     """Pin reviewable inputs BEFORE custody; this is not a window receipt."""
     directory = HELPERS["sealed"](directory, directory=True)
     runtime_directory = HELPERS["sealed"](runtime_directory, directory=True)
@@ -84,8 +85,11 @@ def prepared_inputs(directory, runtime_directory, *, require_empty_anchor=True):
                 and archive_digest(runtime_directory / name) == expected, "RUNTIME_FILE_CHANGED")
     runtime = runpy.run_path(str(OPS / "existing_runtime_release.py"))
     checked, state = runtime["check_package"](runtime_directory)
-    require(checked == package and state["state"] == "PREPARED"
-            and state["attempts"] == [], "RUNTIME_PREPARATION_STATE_INVALID")
+    require(checked == package and
+            ((state["state"] == "PREPARED" and state["attempts"] == []) or
+             (allow_applied_off and state["state"] == "OFF" and
+              [row.get("operation") for row in state["attempts"]] == ["runtime_apply"])),
+            "RUNTIME_PREPARATION_STATE_INVALID")
     require(runtime["digest"](package["gateway"]["source"]) == package["gateway"]["baseline_sha256"],
             "RUNTIME_GATEWAY_BASELINE_REQUIRED")
     service = package["identity"]["service"]
@@ -129,10 +133,12 @@ def prepared_inputs(directory, runtime_directory, *, require_empty_anchor=True):
             "image_id": package["candidate_image"], "archive_sha256": package["archive_sha256"]}
 
 
-def verify_bound_inputs(directory, runtime_directory, plan, *, require_empty_anchor=True):
+def verify_bound_inputs(directory, runtime_directory, plan, *, require_empty_anchor=True,
+                        allow_applied_off=False):
     """Bind post-stop artifact files, but do not assert live custody or closure."""
     prepared = prepared_inputs(directory, runtime_directory,
-                               require_empty_anchor=require_empty_anchor)
+                               require_empty_anchor=require_empty_anchor,
+                               allow_applied_off=allow_applied_off)
     require(prepared["inputs_sha256"] == plan["inputs_sha256"]
             and prepared["source_sha"] == plan["sha"]
             and prepared["artifact"] == "ghcr.io/escossio/attention-router@sha256:" + plan["oci_manifest_sha256"]

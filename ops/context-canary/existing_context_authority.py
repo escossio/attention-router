@@ -160,6 +160,129 @@ def ref(runtime, directory, operation, binding):
         "operation": operation, "maintenance": runtime["read"](binding)})).hexdigest()
 
 
+def verify_offline_provision(directory, database_directory, journal_sha256, *, held):
+    """Observe an already provisioned authority without mutating PostgreSQL or epoch."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from attention_router.application.context_epoch import ContextEpoch
+    from attention_router.application.context_validity import ContextValidity
+    from attention_router.infrastructure.context_epoch_durable import DurableEpochAuthority
+
+    runtime = runpy.run_path(str(ROOT / "ops/context-canary/existing_runtime_release.py"))
+    executor = runpy.run_path(str(ROOT / "ops/context-canary/execute_offline_database.py"))
+    role_plan = runpy.run_path(str(ROOT / "ops/context-canary/role_plan.py"))
+    roles = runpy.run_path(str(ROOT / "ops/context-canary/release_roles.py"))
+    handoff = executor["inspect_v2_authority_handoff"](
+        database_directory, directory, journal_sha256=journal_sha256)
+    package, state = runtime["check"](directory)
+    require(state["state"] == "OFF"
+            and handoff["package_sha256"] == runtime["digest"](directory / "package.json"),
+            "OFFLINE_RUNTIME_CHANGED")
+    inputs = authority_inputs(runtime, directory, package)
+    scope = inputs["scope"]
+    acl = json.loads(executor["private_bytes"](Path(database_directory) / "acl.json"),
+                     object_pairs_hook=executor["unique_pairs"])
+    expected_database = handoff["database_sha256"]
+    expected_anchor = handoff["anchor_sha256"]
+    require(sha256(inputs["anchor_path"].read_bytes()).hexdigest() == expected_anchor,
+            "OFFLINE_EPOCH_FILE_CHANGED")
+    config = runtime["unescape_interpolation"](
+        runtime["read"](directory / "on.json"))["services"][package["identity"]["service"]]
+    engine = create_engine(config["environment"]["DATABASE_URL"],
+                           hide_parameters=True, connect_args={"connect_timeout": 4})
+    try:
+        held()
+        with engine.connect() as connection, connection.begin():
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            connection.execute(text("SET LOCAL statement_timeout='5000ms'"))
+            identity = connection.execute(text(
+                "SELECT (pg_control_system()).system_identifier::text, current_database(), "
+                "(SELECT oid::bigint FROM pg_database WHERE datname=current_database())")).one()
+            observed = {"system_id": identity[0], "database": identity[1], "oid": identity[2]}
+            require(sha256(executor["canonical"](observed)).hexdigest() == expected_database,
+                    "OFFLINE_DATABASE_CHANGED")
+            require(connection.execute(text("SELECT version_num FROM alembic_version")).all()
+                    == [("0072_context_index_fence",)], "OFFLINE_SCHEMA_CHANGED")
+            require(connection.execute(text(
+                "SELECT tenant_id,enabled FROM andy_context_fenced_tenants")).all()
+                    == [(scope["tenant_id"], True)], "OFFLINE_FENCE_CHANGED")
+            for role in role_names(scope):
+                flags = connection.execute(text(
+                    "SELECT rolsuper,rolbypassrls,rolcreaterole,rolcreatedb,"
+                    "rolreplication,rolcanlogin FROM pg_roles WHERE rolname=:role"),
+                    {"role": role}).one_or_none()
+                require(flags is not None and not any(flags[:5]) and flags[5],
+                        "OFFLINE_ROLE_CHANGED")
+            observed_acl = role_plan["audit_catalog"](connection, legacy_roles=acl["roles"])
+            require(all(observed_acl["tables"][table]["roles"] == acl["tables"][table]["roles"]
+                        for table in acl["tables"]), "OFFLINE_LEGACY_ACL_CHANGED")
+            names = role_names(scope)
+            for role in names:
+                roles["_verify_effective_privileges"](
+                    connection, role, reader=role == names[0], plan=role_plan)
+            with Session(bind=connection, join_transaction_mode="rollback_only") as session:
+                context = ContextValidity(
+                    session, tenant_id=scope["tenant_id"], binding_id=scope["binding_id"],
+                    owner_human_identity_id=scope["owner_id"], source_account=scope["account"],
+                    start=datetime.fromisoformat(scope["start"]), now=datetime.now(UTC),
+                    source_allowed=lambda *a, **kw: False)
+                durable = DurableEpochAuthority(
+                    inputs["anchor_path"], authority_id=inputs["authority_id"], key=inputs["key"])
+                epoch = ContextEpoch(
+                    durable, authority_id=inputs["authority_id"],
+                    environment=inputs["environment"], key=inputs["key"])
+                require(epoch.token(context).revision == 0, "OFFLINE_EPOCH_CHANGED")
+            held()
+        require(sha256(inputs["anchor_path"].read_bytes()).hexdigest() == expected_anchor,
+                "OFFLINE_EPOCH_FILE_CHANGED")
+        held()
+    finally:
+        engine.dispose()
+    return handoff
+
+
+def adopt_offline(directory, database_directory, journal_sha256, binding):
+    """Transfer a verified offline provision into the existing runtime state."""
+    runtime = runpy.run_path(str(ROOT / "ops/context-canary/existing_runtime_release.py"))
+    with runtime["locked"](directory):
+        package, state = runtime["check"](directory)
+        require(state["state"] == "OFF", "RUNTIME_MUST_BE_OFF")
+        marker_path = directory / "authority-state.json"
+        require(not marker_path.exists() and not marker_path.is_symlink(),
+                "AUTHORITY_MARKER_ALREADY_EXISTS")
+        runtime["join_runtime_gate"](package)
+        from attention_router.infrastructure.maintenance_gate import configured_gate
+        gate = configured_gate()
+        require(gate is not None, "MAINTENANCE_REQUIRED")
+        with gate.verify_maintenance_hold(runtime["read"](binding)) as held:
+            held()
+            handoff = verify_offline_provision(
+                directory, database_directory, journal_sha256, held=held)
+            require(runtime["check"](directory) == (package, state)
+                    and not marker_path.exists() and not marker_path.is_symlink(),
+                    "OFFLINE_INPUT_CHANGED")
+            held()
+            runtime["write"](marker_path, {
+                "state": "PROVISIONED",
+                "package_sha256": handoff["package_sha256"],
+                "attempts": [],
+                "receipt": {
+                    "status": "OFFLINE_PROVISION_ADOPTED",
+                    "attempt_id": handoff["attempt_id"],
+                    "journal_sha256": journal_sha256,
+                    "plan_sha256": handoff["plan_sha256"],
+                    "database_sha256": handoff["database_sha256"],
+                    "authority_receipt_sha256": handoff["authority_receipt_sha256"],
+                    "anchor_sha256": handoff["anchor_sha256"],
+                    "custody_sha256": handoff["custody_sha256"],
+                    "reopened_observation_sha256": handoff["reopened_observation_sha256"],
+                },
+                "offline_database_directory": str(database_directory),
+            })
+    return {"status": "PROVISIONED", "source_grants": "UNCHANGED",
+            "admission": "OBSERVED_OPEN"}
+
+
 def execute(operation, directory, comment_id, binding):
     require(operation in OPS, "OPERATION_INVALID")
     runtime = runpy.run_path(str(ROOT / "ops/context-canary/existing_runtime_release.py"))
@@ -237,16 +360,23 @@ def execute(operation, directory, comment_id, binding):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=sorted(OPS | {"authorization-ref"}))
+    parser.add_argument("operation", choices=sorted(OPS | {"authorization-ref", "authority_adopt_offline"}))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--for-operation", choices=sorted(OPS))
     parser.add_argument("--binding", required=True, type=Path)
     parser.add_argument("--comment-id", type=int)
+    parser.add_argument("--database-directory", type=Path)
+    parser.add_argument("--journal-sha256")
     args = parser.parse_args()
     try:
         if args.operation == "authorization-ref":
             module = runpy.run_path(str(ROOT / "ops/context-canary/existing_runtime_release.py"))
             print(ref(module, args.directory, args.for_operation, args.binding))
+        elif args.operation == "authority_adopt_offline":
+            require(args.database_directory is not None and args.journal_sha256,
+                    "OFFLINE_HANDOFF_INPUTS_REQUIRED")
+            print(json.dumps(adopt_offline(args.directory, args.database_directory,
+                                           args.journal_sha256, args.binding), sort_keys=True))
         else:
             require(args.comment_id, "APPROVAL_REQUIRED")
             print(json.dumps(execute(args.operation, args.directory, args.comment_id, args.binding), sort_keys=True))
