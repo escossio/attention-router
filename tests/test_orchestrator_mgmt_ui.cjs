@@ -51,3 +51,50 @@ test("queue-only observation renders unknown runtime, historical receipt, and ex
   assert.match(flatten(root),/Dados expirados/);
   assert.doesNotMatch(flatten(root),/#900001|Entrada: 25/);
 });
+
+for (const initiallyUnknown of [true,false]) {
+  test(`progress and phase expire without fetch (initial health ${initiallyUnknown ? "unknown" : "active"})`, async () => {
+    const observed = Date.parse(fixture.observed_at);
+    const data = {...fixture,status:"fresh",execution_health:[{
+      issue:552,attempt:"a".repeat(32),state:initiallyUnknown ? "unknown" : "active",
+      reason:initiallyUnknown ? "heartbeat_unavailable" : "verified_checkpoint",
+      valid_until:new Date(observed + 5000).toISOString(),
+      heartbeat_age_seconds:initiallyUnknown ? null : 0,
+      progress_age_seconds:10,progress_source:"codex_event",agent_phase:"turn_open",
+    }]};
+    let now = observed;
+    class Clock extends Date {static now() {return now;}}
+    const root = new Element(), tab = new Element(), timers = [];
+    let fetches = 0;
+    vm.runInContext(source,vm.createContext({
+      document:{getElementById:()=>root,querySelector:()=>tab,createElement:()=>new Element()},
+      Node:Element,Date:Clock,AbortController,setTimeout:()=>0,clearTimeout:()=>{},
+      window:{setInterval:(callback,ms)=>timers.push([callback,ms])},
+      fetch:async()=>{fetches++;return {ok:true,json:async()=>data};},
+    }));
+    await tab.listeners.click();
+    const tick = timers.find(timer=>timer[1]===1000)[0];
+    assert.match(flatten(root),/Evento Codex · 10 s/);
+    assert.match(flatten(root),/Turno iniciado/);
+    now = observed + 5000;
+    tick();
+    assert.match(flatten(root),/Atividade desconhecida/);
+    assert.match(flatten(root),initiallyUnknown ? /Heartbeat indisponível/ : /Amostra expirada/);
+    assert.match(flatten(root),/Evento Codex/);
+    assert.match(flatten(root),/Turno iniciado/);
+    now = observed + 20000;
+    tick();
+    assert.match(flatten(root),/Evento Codex/);
+    assert.match(flatten(root),/Turno iniciado/);
+    now = observed + 20500;
+    tick();
+    assert.doesNotMatch(flatten(root),/Evento Codex|Turno iniciado/);
+    assert.match(flatten(root),initiallyUnknown ? /Heartbeat indisponível/ : /Amostra expirada/);
+    assert.match(flatten(root),/Atividade desconhecida/);
+    assert.equal(fetches,1);
+    const rendered = root.children;
+    now += 1000;
+    tick();
+    assert.equal(root.children,rendered,"expired evidence must not trigger repeated renders");
+  });
+}
