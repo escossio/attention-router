@@ -12,9 +12,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops/github-orchestrator"))
-from execution_health import classify, project, alert_transition, progress_evidence, unbound_rows
-from linux_processes import process_rows, process_identity
-import native_containment
+from execution_health import classify, project, alert_transition, progress_evidence, unbound_rows  # noqa: E402
+from linux_processes import process_rows, process_identity  # noqa: E402
+import native_containment  # noqa: E402
 
 BINDING = {"host": "host-fixture", "boot": "boot-fixture", "pid": 123,
            "start_ticks": 100, "session": 17, "unit": "fixture.service",
@@ -179,7 +179,8 @@ class HealthTests(unittest.TestCase):
         if os.geteuid() != 0:
             self.skipTest("private root-owned native log fixture; pure source tests remain portable")
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d); log=root/"smoke.stdout"
+            root=Path(d)
+            log=root/"smoke.stdout"
             events=[{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"},
                     {"type":"turn.started"},
                     {"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"PRIVATE"}}]
@@ -188,7 +189,8 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(data["phase"],"turn_open")
             self.assertEqual(data["count"],3)
             self.assertNotIn("PRIVATE",json.dumps(data))
-            with log.open("a") as f: f.write('{"type":"turn.completed"') # incomplete
+            with log.open("a") as f:
+                f.write('{"type":"turn.completed"') # incomplete
             self.assertEqual(native_containment.progress_from_log(root)["phase"],"turn_open")
             os.utime(log,(time.time()-31,time.time()-31))
             self.assertIsNone(native_containment.progress_from_log(root))
@@ -207,14 +209,16 @@ class HealthTests(unittest.TestCase):
         self.assertIsNone(p.value["running_count"])
         self.assertNotIn("private-item",json.dumps(p.value))
         spec=importlib.util.spec_from_file_location("unbound_mgmt",ROOT/"ops/provisioning/andy-ops-panel/orchestrator_observability.py")
-        mgmt=importlib.util.module_from_spec(spec);spec.loader.exec_module(mgmt)
+        mgmt=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mgmt)
         actual=mgmt.sanitize(p.value,now)
         self.assertEqual(actual["execution_health"][0]["state"],"unknown")
         self.assertIsNone(actual["execution_health"][0]["attempt"])
 
     def test_mgmt_projection_ignores_hostile_fields(self):
         spec=importlib.util.spec_from_file_location("health_mgmt", ROOT/"ops/provisioning/andy-ops-panel/orchestrator_observability.py")
-        mgmt=importlib.util.module_from_spec(spec); spec.loader.exec_module(mgmt)
+        mgmt=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mgmt)
         raw=json.loads((ROOT/"tests/fixtures/orchestrator-mgmt-state-v1.json").read_text())
         raw["execution_health"]=[{"issue":900001,"run":"b"*32,"attempt":ATTEMPT,"state":"unknown",
                                  "reason":"identity_mismatch","heartbeat_age_seconds":None,"valid_for_seconds":0,
@@ -227,8 +231,10 @@ class HealthTests(unittest.TestCase):
         observed=dt.datetime.fromisoformat(raw["observed_at"])
         self.assertEqual(mgmt.sanitize(raw,observed+dt.timedelta(seconds=1))["execution_health"][0]["state"],"active")
         self.assertEqual(mgmt.sanitize(raw,observed+dt.timedelta(seconds=9))["execution_health"][0]["state"],"unknown")
-        bad=copy.deepcopy(raw); bad["execution_health"].append(raw["execution_health"][0])
-        with self.assertRaises(ValueError): mgmt.sanitize(bad,dt.datetime.fromisoformat("2030-01-01T12:01:00+00:00"))
+        bad=copy.deepcopy(raw)
+        bad["execution_health"].append(raw["execution_health"][0])
+        with self.assertRaises(ValueError):
+            mgmt.sanitize(bad,dt.datetime.fromisoformat("2030-01-01T12:01:00+00:00"))
 
 
 if __name__ == "__main__":
