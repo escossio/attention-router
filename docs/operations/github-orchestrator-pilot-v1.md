@@ -709,3 +709,28 @@ a narrow governance obligations slice using only the fixed README, AGENTS and
 GitHub-first protocol documents; it does not implement or complete #522.
 The original issue remains unchanged in authority, and #538 remains
 non-replayable. No generic issue-prose execution is admitted.
+
+### #557 — bounded native check-run inventory (candidate, no activation)
+
+For V3 only, enumerate the exact revision with REST `filter=all`,
+`per_page=100`, explicit pages and an empty terminal page for exact
+multiples. Reject incomplete or inconsistent counts, malformed identities,
+repeated run IDs and wrong revisions. Never deduplicate names or select the
+latest receipt: the existing policy evaluates every observed run, including
+auxiliary repeated names, and still rejects ambiguous required/optional
+receipts. The historical read-only path is unchanged.
+
+The conservative cap is 500 runs per revision (at most six pages per
+sweep); over-cap is a denial, never a partial result. GitHub documents an
+additional ref-endpoint limit of the newest 1000 check suites; independently
+check the suite total and refuse >1000 or missing evidence
+([REST contract](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)).
+For multiple pages, repeat the complete ordered inventory and suite count
+and require exact equality, including receipt identity and state. Re-read
+protection, rules, PR and main after the extended read. No cache, retries, or deadline
+extension; the existing 4s guard is inherited (standalone read bounded by
+30s). This is a conservative consistency observation, not a transactional
+GitHub snapshot; transient drift can deny a release and changes between
+observations cannot be ruled out. No guarantee of live latency or availability
+is made. The candidate does not authorize a pilot, change protection,
+relax the App/SHA checks or make prior evidence retroactively valid.

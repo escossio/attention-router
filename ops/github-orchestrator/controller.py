@@ -187,23 +187,106 @@ class GitHub:
     def main(self):
         return json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main"]))["commit"]["sha"]
 
+    def _native_check_inventory(self, revision, get):
+        """Bounded, fail-closed REST inventory; never collapse distinct runs."""
+        # GitHub's ref endpoint only covers the newest 1000 check suites.
+        # A smaller run cap limits both memory and requests (max 6 pages
+        # per sweep, including an empty terminator at exact multiples).
+        page_size, max_runs = 100, 500
+        path = f"commits/{revision}"
+        with command_window(time.monotonic() + 30):
+            def fetch(endpoint):
+                if time.monotonic() >= COMMAND_DEADLINE.get():
+                    raise Blocked("control_plane_deadline")
+                try:
+                    data = get(endpoint)
+                except subprocess.TimeoutExpired as exc:
+                    raise Blocked("native_checks_timeout") from exc
+                except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+                    raise Blocked("native_checks_api_failure") from exc
+                if time.monotonic() >= COMMAND_DEADLINE.get():
+                    raise Blocked("control_plane_deadline")
+                if not isinstance(data, dict):
+                    raise Blocked("native_checks_incomplete")
+                return data
+
+            def suite_count():
+                data = fetch(f"{path}/check-suites?per_page=1&page=1")
+                total, rows = data.get("total_count"), data.get("check_suites")
+                if type(total) is not int or not 0 <= total <= 1000:
+                    raise Blocked("native_check_suite_limit")
+                if not isinstance(rows, list) or len(rows) != min(1, total):
+                    raise Blocked("native_checks_incomplete")
+                return total
+
+            def sweep():
+                total, rows, seen = None, [], set()
+                for page in range(1, max_runs // page_size + 2):
+                    data = fetch(f"{path}/check-runs?filter=all&per_page={page_size}&page={page}")
+                    count, batch = data.get("total_count"), data.get("check_runs")
+                    if type(count) is not int or not 0 <= count <= max_runs:
+                        raise Blocked("native_check_inventory_limit")
+                    if total is not None and count != total:
+                        raise Blocked("native_check_inventory_drift")
+                    total = count
+                    if not isinstance(batch, list) or len(batch) != min(page_size, total-len(rows)):
+                        raise Blocked("native_checks_incomplete")
+                    for row in batch:
+                        if (not isinstance(row, dict) or type(row.get("id")) is not int
+                                or row["id"] <= 0 or not isinstance(row.get("name"), str)
+                                or not row["name"] or row.get("head_sha") != revision
+                                or not isinstance(row.get("app"), dict)
+                                or type(row["app"].get("id")) is not int
+                                or row["app"]["id"] <= 0
+                                or not isinstance(row.get("status"), str)
+                                or "conclusion" not in row):
+                            raise Blocked("native_check_inventory_identity")
+                        if row["id"] in seen:
+                            raise Blocked("native_check_inventory_duplicate_id")
+                        seen.add(row["id"])
+                    rows.extend(batch)
+                    if len(batch) < page_size:
+                        return {"total_count": total, "check_runs": rows}
+                raise Blocked("native_check_inventory_limit")
+
+            suites, first = read_group(suite_count, sweep)
+            # No offset race on one partial page. On multiple pages, compare
+            # a fresh complete ordered sweep, not merely the reported count.
+            if first["total_count"] and not suites:
+                raise Blocked("native_checks_incomplete")
+            if first["total_count"] >= page_size:
+                suites_again, second = read_group(suite_count, sweep)
+                if suites != suites_again or first != second:
+                    raise Blocked("native_check_inventory_drift")
+            return first
+
     def native_checks(self, sha, pilot=None):
+        if pilot:
+            with command_window(time.monotonic() + 30):
+                return self._native_checks(sha, pilot)
+        return self._native_checks(sha, pilot)
+
+    def _native_checks(self, sha, pilot):
         if not SHA.fullmatch(sha):
             raise Blocked("native_implementation_sha")
         def get(path):
             return json.loads(cmd(["gh", "api", f"repos/{self.repo}/{path}"]))
+        def inventory(revision):
+            if pilot:
+                return self._native_check_inventory(revision, get)
+            return get(f"commits/{revision}/check-runs?filter=all&per_page=100")
         reads = [
             lambda: get(f"pulls/{pilot['pr'] if pilot else 537}"),
             lambda: get("branches/main/protection/required_status_checks"),
             lambda: get("rules/branches/main"),
-            lambda: get(f"commits/{sha}/check-runs?filter=all&per_page=100"),
+            lambda: inventory(sha),
         ]
         integrated = pilot["integrated_sha"] if pilot else None
         if integrated:
             reads += [
                 lambda: get(f"git/commits/{integrated}"), self.main,
                 lambda: get(f"compare/{sha}...{integrated}"),
-                lambda: get(f"commits/{integrated}/check-runs?filter=all&per_page=100"),
+                lambda: inventory(integrated),
             ]
         pr, protection, rules, payload, *post_main = read_group(*reads)
         if (pr["state"] != ("closed" if pilot else "open") or pr["head"]["sha"] != sha
@@ -219,6 +302,15 @@ class GitHub:
                     or commit.get("tree", {}).get("sha") != pilot["integrated_tree"]
                     or comparison.get("merge_base_commit", {}).get("sha") != sha
                     or comparison.get("status") not in ("ahead", "identical")):
+                raise Blocked("native_integration_provenance")
+        if pilot and max(payload["total_count"], integrated_runs["total_count"]) >= 100:
+            # Extended inventory reads widen the observation window. Refuse
+            # protection/rules drift rather than certify against stale policy.
+            pr_again, protection_again, rules_again, main_again = read_group(
+                reads[0], reads[1], reads[2], self.main)
+            if protection_again != protection or rules_again != rules:
+                raise Blocked("native_protection_drift")
+            if pr_again != pr or main_again != main:
                 raise Blocked("native_integration_provenance")
         expected = {name.casefold(): app for name, app in NATIVE_CHECKS.items()}
         actual = {}
