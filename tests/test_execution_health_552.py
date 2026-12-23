@@ -215,6 +215,21 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(actual["execution_health"][0]["state"],"unknown")
         self.assertIsNone(actual["execution_health"][0]["attempt"])
 
+    def test_chat_recent_unrelated_tool_is_not_terminal_evidence(self):
+        from test_tcpbrain_mgmt_http import load_panel
+        panel=load_panel()
+        stamp=dt.datetime.now(dt.timezone.utc).isoformat()
+        with patch.object(panel,"_desktop_commander_pid",return_value=3), \
+             patch.object(panel,"_active_console_sessions",return_value=[]), \
+             patch.object(panel,"_recent_tool_calls",return_value=[{"tool":"list_devices","timestamp":stamp}]):
+            self.assertEqual(panel._chat_status()["terminal_activity"],"unknown")
+            self.assertEqual(panel._chat_status()["agent_activity"],"unknown")
+        with patch.object(panel,"_desktop_commander_pid",return_value=3), \
+             patch.object(panel,"_active_console_sessions",return_value=[]), \
+             patch.object(panel,"_recent_tool_calls",return_value=[{"tool":"start_process","timestamp":stamp}]):
+            self.assertEqual(panel._chat_status()["terminal_activity"],"observed")
+            self.assertEqual(panel._chat_status()["agent_activity"],"unknown")
+
     def test_mgmt_projection_ignores_hostile_fields(self):
         spec=importlib.util.spec_from_file_location("health_mgmt", ROOT/"ops/provisioning/andy-ops-panel/orchestrator_observability.py")
         mgmt=importlib.util.module_from_spec(spec)
