@@ -267,6 +267,22 @@ def test_fair_claims_and_one_execution_per_pr(staging):
     assert manager.claim(3) == []
 
 
+def test_explicit_admits_distinct_suites_same_pr_without_duplicate(staging, tmp_path, monkeypatch):
+    _, _, _, manager = staging
+    registry = tmp_path / "registry.sqlite3"
+    with sqlite3.connect(registry) as db:
+        db.execute("CREATE TABLE registry_meta(key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("INSERT INTO registry_meta VALUES('ci_selection_policy','explicit')")
+    monkeypatch.setenv("ANDY_CI_HOST_REGISTRY_DB", str(registry))
+    for suite in ("transport", "docker", "python"):
+        enqueue(staging, 17, suite)
+    enqueue(staging, 18, "python")  # same SHA/suite, not another certification
+    picked = manager.claim(3)
+    assert {job["suite"] for job in picked} == {"python", "transport", "docker"}
+    assert len(picked) == 3
+    assert manager.claim(3) == []
+
+
 def test_deferred_job_superseded_closes_only_its_exact_check(staging):
     _, github, clock, _ = staging
     job_id = enqueue(staging)
@@ -400,7 +416,9 @@ def scheduler_environment(tmp_path, busy):
     registry = tmp_path / "registry.py"
     registry.write_text("""import sys
 cmd=sys.argv[3]
-if cmd in ('list-workers','field'):
+if cmd=='selection-policy':
+    print('legacy')
+elif cmd in ('list-workers','field'):
     print('ci03')
 elif cmd=='snapshot':
     print('{"hosts": []}')

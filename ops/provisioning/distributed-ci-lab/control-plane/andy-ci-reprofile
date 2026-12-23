@@ -10,6 +10,10 @@ CAPACITY="${ANDY_CI_CAPACITY_FILE:-$BASE/worker-capacity.json}"
 SSH_BIN="${ANDY_CI_SSH_BIN:-ssh}"
 CAPACITY_WAIT_SECONDS="${ANDY_CI_CAPACITY_WAIT_SECONDS:-300}"
 PERSISTENT_JOB="${ANDY_CI_PERSISTENT_JOB:-0}"
+SELECTION_REQUEST="${ANDY_CI_SELECTION_MODE:-auto}"
+SUITE_CONFIG="${ANDY_CI_SUITE_CONFIG:-}"
+case "$SELECTION_REQUEST" in auto|legacy|shadow|explicit) ;; *) exit 64 ;; esac
+
 if [[ "$PERSISTENT_JOB" == 1 ]]; then CAPACITY_WAIT_SECONDS=0; fi
 
 capacity_pending() {
@@ -31,6 +35,37 @@ mkdir -p "$RUN_DIR" "$PROFILE_ROOT"
 registry() { python3 "$REGISTRY_CLI" --db "$REGISTRY_DB" "$@"; }
 host_target() { registry field --host-id "$1" --name access_target; }
 set_health() { registry set-health --host-id "$1" --state "$2" --reason "$3"; }
+
+# The same persisted policy controls official manual and publisher entrypoints.
+POLICY="$(registry selection-policy)" || exit 70
+case "$POLICY" in legacy|explicit) ;; *) echo CI_INVALID_SELECTION_POLICY; exit 70 ;; esac
+SELECTION_MODE="$POLICY"
+if [[ "$SELECTION_REQUEST" == shadow ]]; then
+  SELECTION_MODE=shadow
+elif [[ "$SELECTION_REQUEST" != auto && "$SELECTION_REQUEST" != "$POLICY" ]]; then
+  echo CI_SELECTION_POLICY_MISMATCH
+  exit 70
+fi
+
+STRICT_SSH=()
+[[ "$SELECTION_MODE" != explicit ]] || STRICT_SSH=(-o StrictHostKeyChecking=yes)
+
+dispatch_worker() {
+  local worker="$1" target="$2" remote_command="$3"
+  if [[ "$SELECTION_MODE" == explicit ]]; then
+    registry dispatch-suite --repository attention-router --suite postgres --sha "$SHA" \
+      --host-id "$worker" --postgres-worker "$POSTGRES_WORKER" --config "$SUITE_CONFIG" \
+      --ssh-bin "$SSH_BIN" --remote-command "$remote_command"
+  else
+    "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" "$remote_command"
+  fi
+}
+
+if [[ "$SELECTION_MODE" == shadow ]]; then
+  registry list-suite-workers --repository attention-router --suite postgres
+  echo CI_SELECTION_SHADOW_NO_DISPATCH
+  exit 69
+fi
 
 mapfile -t POSTGRES_CAPABLE_WORKERS < <(registry list-workers --capability postgres-worker)
 CONFIGURED_WORKERS=()
@@ -62,7 +97,7 @@ probe_dependency() {
     fi
   done < <(registry dependencies --host-id "$host")
   local target; target="$(host_target "$host")"
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" true >/dev/null 2>&1; then
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" true >/dev/null 2>&1; then
     PROBED_DEPENDENCIES[$host]=READY
     set_health "$host" READY ssh_ready
     return 0
@@ -82,13 +117,13 @@ probe_worker() {
     fi
   done < <(registry dependencies --host-id "$worker")
   local target; target="$(host_target "$worker")"
-  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  if ! "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
       'test -x /srv/andy-ci/bin/andy-ci-run && docker info >/dev/null' >/dev/null 2>&1; then
     set_health "$worker" UNAVAILABLE worker_preflight_failed
     return 1
   fi
 
-  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "${STRICT_SSH[@]}" "$target" \
       'flock -n /srv/andy-ci/worker.lock -c true' >/dev/null 2>&1; then
     set_health "$worker" READY worker_ready
     return 0
@@ -136,7 +171,7 @@ while [[ "$PERSISTENT_JOB" == 1 ]] || (( $(date +%s) < DISCOVERY_DEADLINE )); do
     target="$(host_target "$worker")"
     raw="$RUN_DIR/discovery-${worker}.txt"
     # andy-ci-run owns the worker flock. A nested flock would deadlock.
-    if "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+    if dispatch_worker "$worker" "$target" \
         "$DISCOVERY_COMMAND" >"$raw" 2>/dev/null; then
       if python3 "$BASE/bin/parse-postgres-discovery.py" \
           --sha "$SHA" --log "$raw" --output "$RUN_DIR/postgres-files.txt" \
@@ -147,6 +182,10 @@ while [[ "$PERSISTENT_JOB" == 1 ]] || (( $(date +%s) < DISCOVERY_DEADLINE )); do
       fi
       echo "CI_REPROFILE_DISCOVERY_INVALID worker=$worker"
       set_health "$worker" DEGRADED invalid_discovery_manifest
+      exit 70
+    fi
+    if grep -Fxq CI_GROUP_UNRECONCILED "$raw"; then
+      echo CI_GROUP_UNRECONCILED
       exit 70
     fi
     if grep -q '^CI_STATUS=FAIL$' "$raw"; then
@@ -194,7 +233,7 @@ while [[ "$PERSISTENT_JOB" == 1 ]] || (( $(date +%s) < PROFILE_DEADLINE )); do
   target="$(host_target "$worker")"
   stdout="$RUN_DIR/${worker}-profile.stdout.log"
   set +e
-  "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+  dispatch_worker "$worker" "$target" \
     "ANDY_CI_PROFILE_DURATIONS=1 ANDY_CI_POSTGRES_SELECTION_SHA256='$SELECTION_SHA' \
      /srv/andy-ci/bin/andy-ci-run '$SHA' postgres" \
     > "$stdout" 2>&1

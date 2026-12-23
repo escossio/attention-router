@@ -36,3 +36,143 @@ O lock singleton do publisher é mantido pelo processo, em inode estável no dir
 4. Em erro no smoke anterior à retomada, restaurar o conjunto anterior e hashes, conferir SQLite e reiniciar os publishers autorizados. Se já houver atividade no candidato, preservar os eventos e resultados posteriores ao backup. Antes de voltar, drenar ou reconciliar as linhas novas ainda em `PENDING` com check, `RUNNING` ou `FINALIZING`. O código antigo não sabe reutilizar sua identidade. As colunas aditivas podem permanecer durante rollback de código. Restaurar arquivo de banco é decisão própria e requer prova de que nenhum evento posterior será perdido. Manter os locks enquanto qualquer processo os usa e preservar o histórico no GitHub.
 
 Esta janela de CI é independente da implantação contextual. [Governança do CI](https://github.com/escossio/attention-router/issues/430#issuecomment-7133404133) · [E5 e sequência contextual](https://github.com/escossio/attention-router/issues/428#issuecomment-7132989322)
+
+## Candidate: explicit suite authorization and physical admission (#519)
+
+This proposal does **not** activate a worker, migrate the live registry or
+certify arbitrary concurrent load. The persisted registry selection policy defaults
+to `legacy` for old installations. All three updated entrypoints (generic,
+exclusive PostgreSQL and reprofile) read the same policy. `shadow` compares
+eligible pools without dispatch or health changes; use an isolated registry
+copy. `explicit` cannot fall back to the generic or PostgreSQL capability
+for a generic suite. An environment override cannot switch an explicit
+registry back to legacy. The PostgreSQL capability remains exclusively
+assigned to the configured PostgreSQL worker.
+
+The explicit mapping uses repo/suite-specific capabilities:
+`ci-attention-router-python`, `ci-attention-router-transport`,
+`ci-attention-router-docker`, and `ci-andy-android-android`. Eligibility
+requires an enabled registry host with the precise capability, not a
+benchmark, probe or previously reported direct receipt. Keep CI01/CI04
+unregistered/disabled until their independent configuration and certification
+gates; CI01's Python validation and MGMT collection are independent. Do not
+grant Docker/Android/PostgreSQL to them by inference.
+
+A private JSON configuration, supplied to every scheduler using
+`ANDY_CI_SUITE_CONFIG`, contains `notebook_capacity_host` (registry identity
+of the independently reachable physical host) and `workers` keyed by
+registry ID, each with `runner_sha256` and for Transport `node_bin_dir`
+(absolute service toolchain directory). No actual addresses, keys, paths or
+digests belong in Git. SSH explicitly requires strict host-key checking and
+expected hostname; the candidate verifies runner digest and suite
+prerequisites, including Python 3.12/venv/FFmpeg and Node >=22.12/npm using
+the same isolated PATH for preflight and execution. Missing configuration
+or identity blocks. Health/benchmark observations remain advisory; live
+checks do not replace certification.
+
+The registry table `ci_group_admissions` reserves one worker atomically
+before a runner invocation. CI03/CI04 share the notebook capacity group
+with at most two distinct active workers; CI01/CI02 are individual groups.
+Unknown groups fail closed. The private `notebook_budget` configuration
+requires positive integer KiB values `max_reserved_memory_kib` and
+`max_reserved_disk_kib`, plus `suites` keyed by `repository:suite`, each
+with `memory_kib` and `disk_kib`, and a configured
+`min_unreserved_memory_kib` (at least 1 GiB). Missing or invalid suite reservations
+fail closed. Only configured, independently certified suites are eligible.
+The combined active reservations must fit both caps and the independently
+observed resource budget. Physical MemAvailable must be at least
+the greater of the unchanged 5 GiB admission floor and the configured
+unreserved memory plus all reservations; disk must exceed 25 GiB plus
+all disk reservations. The floor already contains safety margin and
+must not be added a second time to a separate memory reserve. The guest floor remains 3 GiB RAM/5 GiB disk. The observation and
+reservation are serialized in the same SQLite transaction. A 10 s bound
+applies to the physical probe; a timeout or contention means no dispatch.
+No fixed numeric budget is embedded: operator configuration must be based
+on observed overlap, with margin and fresh preflight. No same-worker,
+same repository/SHA/suite duplicate, third notebook reservation or
+over-budget admission is permitted. The remainder of the workflow
+does not infer authorization from a resource pass.
+The existing worker flock remains authoritative for the individual worker.
+The common dispatch helper is used for generic, manual PG, publisher PG,
+discovery and reprofile execution. It accepts only the exact runner
+command/repo/suite/SHA and bounded PG flags; no arbitrary remote commands.
+
+On proven pre-admission contention or matching terminal runner receipt
+markers after SSH returns, the owner releases only its own worker row.
+Ambiguous loss or partial receipt marks the durable row quarantined,
+including across restart; the scheduler must not retry that ambiguous
+dispatch. A sibling may be admitted only while every existing reservation
+is active and its owning coordinator PID/start token/boot ID still matches.
+A stale or quarantined owner blocks the group's new admissions. The row is not an
+expiring lease; absence of a process or elapsed time is not proof of safe
+release. Reconcile privately against worker lock, identity, job/receipt,
+publisher lifecycle and check ID, then obtain a separate disposition for
+the exact row before any manual recovery. No automatic force-release is
+provided. This does not itself validate the bytes of the remote receipt or
+replace existing PostgreSQL manifest / publisher check verification.
+
+**Migration/rollback, not executed:** back up registry and verify restore
+in isolation. Reconstruct explicit legacy certifications without promoting
+partial workers. Validate configuration and capacity (including host swap
+trends), compare shadow pools, drain every legacy publisher/manual scheduler
+and direct runner ingress; prove all entrypoints use the same registry and
+install the coordinated set including containers. Only after review,
+official checks and explicit operational approval, set the registry policy
+with `set-selection-policy --mode explicit`. Do not mix versions or use
+alternate registry paths; direct SSH to the runner or a stale binary can
+bypass the coordinator and is outside this candidate's enforcement boundary.
+A completely drained window and restriction of direct access are required
+before enabling CI04. The serial candidate's empty admission table may
+be migrated transactionally; a nonempty table must be reconciled first.
+Observe receipts and group state; CI03/CI04 may overlap only with
+independently certified suite reservations within the aggregate budget
+and fresh physical/guest probes. Active reservations bind the canonical
+private budget policy fingerprint; a mismatched scheduler configuration
+blocks new sibling admission. The group gate covers runner invocations,
+not the lightweight SSH observations and PG shard-file preparation.
+To rollback, stop admissions, drain/reconcile every group and publisher
+lease, restore the previous coordinated binaries and policy only when the
+registry contains no admission row; retain the admitted history and backup. The prior serial candidate
+cannot write the expanded worker-row schema; if reverting to that
+unactivated candidate is ever required, restore its empty table schema
+only in a drained window after checking the rows and backing up the registry.
+No automatic deletion of ambiguous rows. Record operational proof and
+separate approval; do not replay old check results. #324 coordinates checks;
+#519 supplies candidate only.
+
+### Successor: resource-scoped main priority and exact publisher identity
+
+In **legacy** mode the existing cross-queue main priority remains unchanged.
+In **explicit** mode each active main publisher declares its repository, SHA,
+suite and process identity in `ci_main_intents` in the existing host registry.
+The declaration is not an authorization or a worker lease. The registry
+continues to authorize each worker dynamically by the exact capability,
+physical budget, identity, worker lock and verified receipt. A pending main
+suite has priority over a candidate competing for its eligible worker or
+remaining notebook RAM/disk. Once main has an admission, its existing
+reservation accounts for that capacity and other workers remain available.
+Different main suites arbitrate through the same atomic group budget. A
+stale intent is retained for reconciliation rather than silently expiring;
+only affected resources are reserved, and a stale declaration cannot grant
+priority for the same identity. The publishing process and the registry
+coordinator must share the host PID namespace for process identity checks.
+Drain all intents and admissions before
+changing policy or rolling back code. No second registry is introduced.
+
+Publishers in explicit mode share a stable lock keyed by repository, exact
+SHA and suite, including across different PR numbers and queue tables.
+The shadow queue can fill otherwise idle slots with distinct suites of one
+PR after considering distinct ready PRs. Only the exact suite identity is
+excluded when already active; legacy mode retains one active row per PR.
+Before
+creating a new manual check, the publisher rejects an existing official check,
+an unresolved queue claim, or a durable manual claim. Manual claims in the
+existing events SQLite are retained even after terminal completion or an
+uncertain POST: a retry requires explicit reconciliation, not deletion of
+markers or reuse of another check. Queued retries retain their established
+external check identity and fail closed on a conflicting official check.
+Resource admission still protects the actual runner and is not a substitute
+for check identity. Manual and queued publishers must be upgraded together
+in a drained window alongside registry code; legacy ingress cannot coexist
+with explicit mode. This candidate does not authorize live cutover or worker
+capabilities; retain previous artifacts and prove restoration before rollout.
