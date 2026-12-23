@@ -80,13 +80,93 @@ versionado; não reconstruir contexto a partir da memória do chat.
   decisão pendente do proprietário. Encerramento da investigação não
   implica aprovação arquitetural nem autorização de implantação.
 
+### Fila nativa de coordenação no GitHub Projects
+
+O [Project Andy — Fluxo de Execução e Auditoria](https://github.com/users/escossio/projects/1)
+(proprietário `escossio`, número 1) é privado e vinculado ao repositório.
+As views **Quadro de fluxo**, **Execução** e **Auditoria** projetam um único
+campo nativo `Status`; não são filas concorrentes nem fontes de autorização.
+O comentário da issue continua sendo o registro oficial de escopo, condições,
+assunção, decisão e evidências. A projeção indica quem deve agir:
+
+| Status | Encaminhamento |
+| --- | --- |
+| Planejado | Backlog ou dependência registrada pela auditoria, com condição de retomada; não presume autorização. |
+| Fila de execução | Candidato autorizado por registro válido da issue, inclusive correções. |
+| Em execução | Assunção/retomada registrada pela execução. |
+| Fila de auditoria | Retorno registrado, aguardando avaliação. |
+| Aguardando proprietário | Decisão material necessária, registrada pela auditoria. |
+| Concluído | Disposição final e encerramento registrados pela auditoria. |
+
+A execução consulta a fila **Execução**, relê a issue e a situação da PR
+quando aplicável, confirma o Status e a ausência de assunção concorrente.
+Registra a assunção na issue **antes** de mover para `Em execução`; verifica
+a transição antes de executar os efeitos autorizados. Na entrega, concluída
+ou bloqueada, registra na issue o resultado por critério, evidências (SHA/recibos quando pertinentes),
+limitações, causa de bloqueio, próxima ação, responsável e condição de retomada
+**antes** de mover para `Fila de auditoria`. Entrega não é aceite.
+A auditoria consulta sua fila, registra a decisão e a continuidade antes de
+mover para `Fila de execução`, `Planejado` por dependência com condição de
+retomada, `Aguardando proprietário` por decisão material ou, após disposição
+final e encerramento da issue, `Concluído`. Após cada transição necessária,
+reler o Status no Project e confirmar a projeção esperada.
+
+Se o Status divergir do último registro válido, prevalece a issue. Reconciliar
+a projeção sem iniciar novos efeitos não autorizados. Se não for possível
+consultar ou verificar a fila ou completar uma transição necessária, registrar
+o bloqueio e a ação de reconciliação na issue quando o GitHub estiver
+acessível; não inventar estado nem avançar com novos efeitos. Se o conector
+não oferecer Projects, a CLI autenticada no AGT com escopo `project` já
+autorizado pode ser usada exclusivamente para as operações GitHub necessárias,
+sem expor credenciais. Não publicar dados internos do quadro privado;
+a referência estável e estas regras saneadas são suficientes.
+
+A fila não é um lock atômico, exclusividade garantida, enforcement técnico
+ou mecanismo de despertar/iniciar chats. Distinguir roteamento (Status),
+atividade efetiva do executor, sinal de continuidade/evidência terminal e
+autorização específica. `Em execução` não prova processo ativo nem heartbeat;
+a ausência de heartbeat só constitui evidência quando fonte, validade e
+limite foram definidos e a observação está disponível. Silêncio não prova
+falha. Continuidade pós-chat em um recorte não demonstra início autônomo,
+recuperação após crash ou limpeza de toda a árvore de processos.
+Preservar a separação procedimental entre papéis e a verificação de
+concorrência descrita abaixo.
+
+#### Devolutiva e reconciliação de interrupções
+
+- Se resposta de escrita for incerta, reler a issue e o Status antes de
+  repetir qualquer escrita. Correlacionar pelo registro válido e seu ID;
+  não duplicar a devolutiva lógica nem editar o histórico. Com comentário
+  confirmado mas Status divergente, reconciliar somente a projeção se a
+  decisão ainda for válida e não houver conflito; confirmar por readback.
+- Se houver Status adiantado sem retorno correspondente, registrar a
+  divergência e encaminhar à auditoria; não fabricar conclusão ou retorno.
+- Em interrupção, timeout ou perda de processo, preservar evidências e
+  distinguir efeitos/cleanup confirmados de incertos. Encaminhar a
+  discrepância à auditoria com registro idempotente referenciado ao evento
+  observado, sem presumir autorização, reexecutar ou despachar efeitos.
+  A auditoria decide a continuidade. Se as fontes estiverem indisponíveis,
+  congelar novos efeitos e registrar o bloqueio ao restabelecer o canal.
+- Verificação focal do procedimento: sessão fria pela main e issue/Project/PR;
+  retorno normal e bloqueado seguido de readback; interrupção/timeout com
+  efeito incerto; escrita parcial/ACK perdido, duplicidade e divergência;
+  dependência, drift de SHA e concorrência. Verificar que nenhuma condição
+  autoriza novo efeito nem substitui os gates. Cenários sintéticos do
+  controlador requerem etapa autorizada própria; checklist documental não
+  prova recuperação automática nem execução exatamente uma vez.
+
+Essas regras são procedimentais. Não criam supervisor, publicador concorrente,
+serviço de despacho, recuperação automatizada ou autorização adicional.
+
 ### Preflight obrigatório de entrada (inclusive em sessão sem histórico)
 
 A primeira ação da execução, antes de acessar hosts, executar comandos de
 trabalho, editar código ou despachar jobs, é descobrir e ler no repositório
-oficial a `main` atual, `AGENTS.md`, este protocolo, a issue autorizada e
-todos os comentários pertinentes, incluindo a última devolutiva da
-auditoria. Consultas GitHub de descoberta são permitidas sem assunção.
+oficial a `main` atual, `AGENTS.md`, este protocolo e a fila de execução do
+Project, a issue autorizada e todos os comentários pertinentes, incluindo a
+última devolutiva da auditoria (ou o registro inicial válido quando ainda
+não houver comentários). Consultas GitHub de descoberta são permitidas sem
+assunção; o Status da fila não substitui a leitura da autorização.
 Quando houver revisão candidata aplicável indicada na issue, conferir
 também o PR e o SHA, distinguindo contrato integrado de proposta.
 
@@ -98,7 +178,9 @@ Registrar na issue, como comentário de assunção ou retomada:
   válido da auditoria;
 - objetivo, operações autorizadas (incluindo pré-condições para efeitos),
   ações fora do escopo e próxima ação concreta;
-- pendências, concorrência e critérios de interrupção, se aplicáveis.
+- pendências, concorrência e critérios de interrupção, se aplicáveis;
+- Status consultado, confirmação de ausência de assunção concorrente e
+  encaminhamento para `Em execução` após registrar a assunção.
 
 Uma retomada só depende das referências versionadas e do histórico GitHub,
 não de mensagens privadas, memória de sessão ou instrução transportada por
@@ -126,7 +208,7 @@ Correções são novos registros. Rótulos e atribuições, se usados, são
 projeções auxiliares; o histórico e o escopo autorizado prevalecem.
 
 Antes de assumir atividade ou registrar transição, reler a issue, os
-comentários e o estado do PR. Se houver retorno novo, assunção concorrente,
+comentários, o Status no Project e o estado do PR (quando aplicável). Se houver retorno novo, assunção concorrente,
 autorização divergente, informação insuficiente ou GitHub indisponível,
 não iniciar novos efeitos; registrar a divergência e a ação de
 reconciliação assim que o canal esteja disponível. Retomar pelo último
