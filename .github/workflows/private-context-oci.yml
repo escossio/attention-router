@@ -59,7 +59,7 @@ jobs:
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$manifest" > "$RUNNER_TEMP/private-output/manifest.digest"
       - name: Generate SPDX from the built archive
-        uses: anchore/sbom-action@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: oci-archive:${{ runner.temp }}/private-output/private-context.oci.tar
           output-file: ${{ runner.temp }}/private-output/private-context.spdx.json
