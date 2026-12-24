@@ -58,65 +58,84 @@ class Candidate(TestCase):
         self.assertTrue(self.manager.manual_claimed(REPO,self.sha,"python"))
     def test_no_replay(self):
         self.r.reserve(self.a)
-        with self.assertRaises(Uncertain): self.r.reserve(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.reserve(self.a)
     def test_expired(self):
-        with self.assertRaises(Uncertain): self.r.reserve(replace(self.a,expires_at=10))
+        with self.assertRaises(Uncertain):
+            self.r.reserve(replace(self.a,expires_at=10))
     def test_authority_and_config(self):
         self.authority.return_value=False
-        with self.assertRaises(Uncertain): self.r.reserve(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.reserve(self.a)
         self.authority.return_value=True
         self.config.return_value=False
-        with self.assertRaises(Uncertain): self.r.reserve(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.reserve(self.a)
     def test_success_ineligible(self):
         self.check["conclusion"]="success"
-        with self.assertRaises(Uncertain): self.r.reserve(replace(self.a,prior_digest=digest(self.check)))
+        with self.assertRaises(Uncertain):
+            self.r.reserve(replace(self.a,prior_digest=digest(self.check)))
     def test_test_failure_ineligible(self):
         self.proof["classification"]="TEST_FAILURE"
-        with self.assertRaises(Uncertain): self.r.reserve(replace(self.a,proof_digest=digest(self.proof)))
+        with self.assertRaises(Uncertain):
+            self.r.reserve(replace(self.a,proof_digest=digest(self.proof)))
     def test_uncertain_dispatch_ineligible(self):
         self.proof["dispatch"]="UNKNOWN"
-        with self.assertRaises(Uncertain): self.r.reserve(replace(self.a,proof_digest=digest(self.proof)))
+        with self.assertRaises(Uncertain):
+            self.r.reserve(replace(self.a,proof_digest=digest(self.proof)))
     def test_incomplete_inventory(self):
         self.observe.side_effect=None
         self.observe.return_value=dict(complete=False,provenance=True,checks=[self.check])
-        with self.assertRaises(Uncertain): self.r.reserve(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.reserve(self.a)
     def test_duplicate(self):
         self.observe.side_effect=None
         self.observe.return_value=dict(complete=True,provenance=True,checks=[self.check,dict(self.check,id=43)])
-        with self.assertRaises(Uncertain): self.r.reserve(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.reserve(self.a)
     def test_drift(self):
         self.r.reserve(self.a)
         self.check["external_id"]="other"
-        with self.assertRaises(Uncertain): self.r.execute(self.a,self.dispatch,self.verify)
+        with self.assertRaises(Uncertain):
+            self.r.execute(self.a,self.dispatch,self.verify)
         self.dispatch.assert_not_called()
     def test_dispatch_ack_lost_never_restarts(self):
         self.r.reserve(self.a)
         self.dispatch.side_effect=TimeoutError
-        with self.assertRaises(TimeoutError): self.r.execute(self.a,self.dispatch,self.verify)
-        with self.assertRaises(Uncertain): self.core().execute(self.a,self.dispatch,self.verify)
+        with self.assertRaises(TimeoutError):
+            self.r.execute(self.a,self.dispatch,self.verify)
+        with self.assertRaises(Uncertain):
+            self.core().execute(self.a,self.dispatch,self.verify)
         self.dispatch.assert_called_once()
     def test_publish_ack_lost_before_patch(self):
         self.ready()
         send=Mock(side_effect=TimeoutError)
-        with self.assertRaises(TimeoutError): self.r.publish(self.a,send)
-        with self.assertRaises(Uncertain): self.core().reconcile(self.a)
-        with self.assertRaises(Uncertain): self.core().publish(self.a,send)
+        with self.assertRaises(TimeoutError):
+            self.r.publish(self.a,send)
+        with self.assertRaises(Uncertain):
+            self.core().reconcile(self.a)
+        with self.assertRaises(Uncertain):
+            self.core().publish(self.a,send)
         send.assert_called_once()
     def test_publish_ack_lost_after_patch(self):
         self.ready()
         def send(a,result):
             self.update(a,result)
             raise TimeoutError
-        with self.assertRaises(TimeoutError): self.r.publish(self.a,send)
+        with self.assertRaises(TimeoutError):
+            self.r.publish(self.a,send)
         self.core().reconcile(self.a)
-        with self.assertRaises(Uncertain): self.core().publish(self.a,Mock())
+        with self.assertRaises(Uncertain):
+            self.core().publish(self.a,Mock())
     def test_divergent_publication(self):
         self.ready()
         def send(a,result):
             self.update(a,result)
             self.check["output"]={"title":"wrong"}
-        with self.assertRaises(Uncertain): self.r.publish(self.a,send)
-        with self.assertRaises(Uncertain): self.core().reconcile(self.a)
+        with self.assertRaises(Uncertain):
+            self.r.publish(self.a,send)
+        with self.assertRaises(Uncertain):
+            self.core().reconcile(self.a)
     def test_concurrent_reservation(self):
         def reserve(_):
             try:
@@ -146,9 +165,11 @@ class Candidate(TestCase):
         check_config(config,"attention-router","docker",["ci04"])
         policy["max_reserved_disk_kib"]=10
         config.write_text(json.dumps(value))
-        with self.assertRaises(Uncertain): check_config(config,"attention-router","docker",["ci04"])
+        with self.assertRaises(Uncertain):
+            check_config(config,"attention-router","docker",["ci04"])
     def test_config_missing(self):
-        with self.assertRaises(Uncertain): check_config("", "attention-router","python",["ci01"])
+        with self.assertRaises(Uncertain):
+            check_config("", "attention-router","python",["ci01"])
 
 if __name__ == "__main__":
     main()

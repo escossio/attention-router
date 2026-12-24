@@ -18,8 +18,8 @@ APP = ROOT / "ops/provisioning/github-app-control-plane"
 CONTROL = ROOT / "ops/provisioning/distributed-ci-lab/control-plane"
 sys.path.insert(0, str(APP))
 
-import ci_job_lifecycle as lifecycle
-import merged_main_evidence as evidence
+import ci_job_lifecycle as lifecycle  # noqa: E402
+import merged_main_evidence as evidence  # noqa: E402
 
 REGISTRY_SPEC = spec_from_file_location("ci_host_registry", CONTROL / "host-registry.py")
 registry = module_from_spec(REGISTRY_SPEC)
@@ -123,3 +123,4 @@ class TerminalRecoveryBaseline(TestCase):
 
 if __name__ == "__main__":
     main()
+
