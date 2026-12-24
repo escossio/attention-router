@@ -137,3 +137,36 @@ test("budget expires without fetch independently of health and progress", async 
   assert.doesNotMatch(flatten(root),/Turno iniciado/);
   assert.equal(fetches,1);
 });
+
+test("manual activity and CI expire separately without fetch; chat health is unknown", async () => {
+  const observed = Date.parse(fixture.observed_at);
+  const data = {...fixture,status:"fresh",manual_presence:{status:"ok",rows:[{
+    issue:559,attempt:"a".repeat(32),activity:"recent",reason:"checkpoint",
+    phase:"waiting_dependency",dependency:554,dependency_state:"Planejado",
+    checkpoint_at:new Date(observed-115000).toISOString(),comment_id:123,
+    valid_until:new Date(observed+5000).toISOString(),ci:"pending",
+    ci_valid_until:new Date(observed+10000).toISOString()
+  }]}};
+  let now = observed, fetches = 0;
+  class Clock extends Date {static now() {return now;}}
+  const root = new Element(),tab = new Element(),timers=[];
+  vm.runInContext(source,vm.createContext({
+    document:{getElementById:()=>root,querySelector:()=>tab,createElement:()=>new Element()},
+    Node:Element,Date:Clock,AbortController,setTimeout:()=>0,clearTimeout:()=>{},
+    window:{setInterval:(callback,ms)=>timers.push([callback,ms])},
+    fetch:async()=>{fetches++;return {ok:true,json:async()=>data};}
+  }));
+  await tab.listeners.click();
+  assert.match(flatten(root),/Evidência recente/);
+  assert.match(flatten(root),/Espera por dependência declarada · #554 \(Planejado\)/);
+  assert.match(flatten(root),/CI pendente\/em curso/);
+  const tick=timers.find(t=>t[1]===1000)[0];
+  now=observed+5000;tick();
+  assert.match(flatten(root),/Não confirmado · Checkpoint expirado/);
+  assert.match(flatten(root),/Histórico: Espera por dependência declarada/);
+  assert.match(flatten(root),/CI pendente\/em curso/);
+  now=observed+10000;tick();
+  assert.doesNotMatch(flatten(root),/CI pendente\/em curso/);
+  assert.match(flatten(root),/Saúde do chat/);
+  assert.equal(fetches,1);
+});

@@ -157,14 +157,14 @@ class GitHub:
             found[n] = (item["id"], status)
         return found
 
-    def issue(self, n, page_size=100):
+    def issue(self, n, page_size=100, *, max_comments=10000):
         """Explicit REST pages, compatible with gh 2.46 (no --slurp)."""
         if type(page_size) is not int or not 1 <= page_size <= 100:
             raise Blocked("invalid_page_size")
         path = f"repos/{self.repo}/issues/{n}"
         issue = json.loads(cmd(["gh", "api", path]))
         total = issue["comments"]
-        if type(total) is not int or not 0 <= total <= 10000:
+        if type(total) is not int or not 0 <= total <= max_comments:
             raise Blocked("invalid_comment_count")
         comments = []
         # Include a terminating empty page when total is an exact multiple;
@@ -183,6 +183,40 @@ class GitHub:
                ("id", "number", "updated_at", "comments", "state", "assignees", "body")) or check["comments"] != len(comments):
             raise Blocked("issue_drift")
         return check, comments
+
+    def manual_ci(self, pr, sha):
+        """Bounded REST observation, not a native gate or complete CI history."""
+        if type(pr) is not int or pr <= 0 or not isinstance(sha, str) or not SHA.fullmatch(sha):
+            return "unknown"
+        path = f"repos/{self.repo}/pulls/{pr}"
+
+        def binding(info):
+            if (info["number"] != pr or info["state"] != "open"
+                    or info["head"]["sha"] != sha or info["head"]["repo"]["full_name"] != self.repo):
+                return None
+            return info["id"], info["head"]["sha"], info["head"]["repo"]["full_name"]
+
+        pending = ("in_progress", "queued", "requested", "waiting", "pending")
+        try:
+            before = binding(json.loads(cmd(["gh", "api", path])))
+            if before is None:
+                return "unknown"
+            checks = json.loads(cmd(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100&filter=all"]))
+            rows, total = checks["check_runs"], checks["total_count"]
+            if (type(total) is not int or not isinstance(rows, list) or not 0 < total == len(rows) <= 100
+                    or any(type(r["id"]) is not int or r["id"] <= 0 or r["head_sha"] != sha
+                           or r["status"] not in (*pending, "completed") for r in rows)
+                    or len({r["id"] for r in rows}) != len(rows)):
+                return "unknown"
+            # Re-read the PR: a previously associated SHA may cease to be its head.
+            if binding(json.loads(cmd(["gh", "api", path]))) != before:
+                return "unknown"
+            deadline = COMMAND_DEADLINE.get()
+            if deadline is not None and time.monotonic() >= deadline:
+                return "unknown"
+            return "pending" if any(r["status"] in pending for r in rows) else "completed"
+        except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return "unknown"
 
     def main(self):
         return json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main"]))["commit"]["sha"]
@@ -972,6 +1006,14 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
     }
     if unbound:
         snapshot["execution_health"] = unbound
+    if config.get("manual_presence") is True:
+        from manual_presence import collect
+        # Only the existing read-only observer; never compete with dispatch or gates.
+        with command_window(time.monotonic() + 12):
+            snapshot["manual_presence"] = collect(github, items, config, clock)
+        snapshot["observed_at"] = clock().isoformat()
+        # Do not refresh the queue validity using checkpoint collection.
+        snapshot["valid_until"] = (stamp + dt.timedelta(seconds=2*config["poll_seconds"])).isoformat()
     projection.publish(snapshot)
     return 0 if outcome == "ok" else 2
 
@@ -1667,6 +1709,8 @@ def run_window(controller, seconds, poll_seconds, *, monotonic=time.monotonic, s
 def validate(config):
     if config["project"] != 1 or config["repo"] != "escossio/attention-router" or config["project_owner"] != "escossio" or config["authority"] != "escossio":
         raise Blocked("wrong_scope")
+    if config.get("manual_presence") is True and not 30 <= config["poll_seconds"] <= 60:
+        raise Blocked("manual_presence_poll_interval")
     if not 10 <= config["poll_seconds"] <= 3600:
         raise Blocked("poll_interval")
     for n, p in config["pilots"].items():

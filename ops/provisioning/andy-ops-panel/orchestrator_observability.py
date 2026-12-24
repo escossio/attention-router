@@ -146,6 +146,63 @@ def budget_view(v, now):
     return result
 
 
+def manual_presence(value, observed, now):
+    """Allowlisted optional observation; invalid extension never breaks v1 readers."""
+    try:
+        status = choice(value["status"], ("ok", "overflow", "unavailable"))
+        rows = value["rows"]
+        if not isinstance(rows, list) or len(rows) > 256 or (status == "ok" and len(rows) > 8):
+            raise ValueError("manual rows")
+        out = []
+        for row in rows:
+            n = issue(row["issue"])
+            attempt = row["attempt"]
+            activity = choice(row["activity"], ("recent", "unknown"))
+            reason = choice(row["reason"], ("unbound", "incomplete", "invalid_event", "conflict", "checkpoint", "expired"))
+            checkpoint, valid = row["checkpoint_at"], row["valid_until"]
+            phase = choice(row["phase"], (None, "progress", "waiting_ci", "waiting_dependency"))
+            comment = row["comment_id"]
+            dep = row["dependency"]
+            dep_state = choice(row["dependency_state"], (None, *STATES))
+            ci = choice(row["ci"], ("unknown", "pending", "completed"))
+            ci_valid = row["ci_valid_until"]
+            if attempt is None:
+                if (any(v is not None for v in (checkpoint, valid, phase, comment, dep, dep_state, ci_valid))
+                        or activity != "unknown" or ci != "unknown" or reason in ("checkpoint", "expired")):
+                    raise ValueError("unbound manual row")
+            else:
+                if not isinstance(attempt, str) or not re.fullmatch("[0-9a-f]{32}", attempt):
+                    raise ValueError("attempt")
+                if (not phase or not issue(comment) or reason not in ("checkpoint", "expired")
+                        or stamp(checkpoint) > observed or stamp(valid)-stamp(checkpoint) != dt.timedelta(seconds=120)
+                        or (activity == "recent") != (reason == "checkpoint")):
+                    raise ValueError("checkpoint")
+                if now >= stamp(valid):
+                    activity, reason = "unknown", "expired"
+                if dep is not None and (not issue(dep) or dep == n or phase != "waiting_dependency"):
+                    raise ValueError("dependency")
+                if dep is None and dep_state is not None:
+                    raise ValueError("dependency state")
+                if ci == "unknown" and ci_valid is not None:
+                    raise ValueError("CI validity")
+                if ci != "unknown":
+                    if ci_valid is None or stamp(ci_valid) > observed + dt.timedelta(seconds=60):
+                        raise ValueError("CI validity")
+                    if now >= stamp(ci_valid):
+                        ci, ci_valid = "unknown", None
+            if status != "ok" and attempt is not None:
+                raise ValueError("partial inventory")
+            out.append(dict(issue=n, attempt=attempt, activity=activity, reason=reason,
+                phase=phase, checkpoint_at=time_value(checkpoint), valid_until=time_value(valid),
+                comment_id=comment, dependency=dep, dependency_state=dep_state,
+                ci=ci, ci_valid_until=time_value(ci_valid)))
+        if len({r["issue"] for r in out}) != len(out):
+            raise ValueError("duplicate issue")
+        return {"status":status, "rows":out}
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {"status":"unavailable", "rows":[]}
+
+
 def sanitize(raw, now):
     if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
         raise ValueError("schema")
@@ -202,7 +259,8 @@ def sanitize(raw, now):
             "last_poll": {"at": time_value(poll["at"]), "outcome": choice(poll["outcome"], (None, "ok", "error"))},
             "queue": queue, "running": running, "last_return": entry(raw["last_return"], True),
             "historical_return": historical, "execution_health": health_rows,
-            **({"budget": budget_view(raw["budget"], now)} if "budget" in raw else {})}
+            **({"budget": budget_view(raw["budget"], now)} if "budget" in raw else {}),
+            **({"manual_presence": manual_presence(raw["manual_presence"], observed, now)} if "manual_presence" in raw else {})}
 
 
 def configured_id(name):
