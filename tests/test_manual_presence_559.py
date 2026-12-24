@@ -4,12 +4,12 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops/github-orchestrator"))
-from manual_presence import correlate, collect
-from controller import GitHub
-from unittest.mock import patch
+from manual_presence import correlate, collect  # noqa: E402
+from controller import GitHub  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("mgmt559", ROOT / "ops/provisioning/andy-ops-panel/orchestrator_observability.py")
 mgmt = importlib.util.module_from_spec(spec)
@@ -57,7 +57,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.row()["reason"],"unbound")
         self.assertEqual(self.row(record(2,-10,issue=550))["reason"],"invalid_event")
         self.assertEqual(self.row(record(2,1))["reason"],"invalid_event")
-        e=record(2,-10); e["updated_at"]=NOW.isoformat()
+        e=record(2,-10)
+        e["updated_at"]=NOW.isoformat()
         self.assertEqual(self.row(e)["reason"],"invalid_event")
         self.assertEqual(self.row(record(2,-30),record(3,-10,kind="checkpoint",evidence_ref=f"{2:032x}"))["reason"],"invalid_event")
         self.assertEqual(self.row(record(2,-30),record(3,-10,kind="checkpoint",attempt=B))["reason"],"conflict")
@@ -92,7 +93,8 @@ class Tests(unittest.TestCase):
 
     def test_sanitizer_and_independent_expiration(self):
         row=self.row(record(2,-30))
-        row.pop("_pr"); row.pop("_sha")
+        row.pop("_pr")
+        row.pop("_sha")
         row.update(ci="pending",ci_valid_until=(NOW+dt.timedelta(seconds=60)).isoformat(),private="secret")
         v={"status":"ok","rows":[row]}
         self.assertEqual(mgmt.manual_presence(v,NOW,NOW)["rows"][0]["activity"],"recent")
