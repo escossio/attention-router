@@ -122,7 +122,7 @@
       const why = {unbound:"Sem vínculo",incomplete:"Coleta incompleta",invalid_event:"Evento inválido/editado",
         conflict:"Vínculo em conflito",expired:"Checkpoint expirado",checkpoint:"Checkpoint GitHub"};
       const phases = {progress:"Progresso declarado",waiting_ci:"Espera por CI declarada",waiting_dependency:"Espera por dependência declarada"};
-      const ci = {pending:"CI pendente/em curso",completed:"Checks encerrados (não certificação)",unknown};
+      const ci = {pending:"CI pendente/em curso",completed:"Checks observados encerrados (não certificação)",unknown};
       if (m.status !== "ok") manual.append(node("p",m.status === "overflow" ? "Limite de coleta excedido; atividade não confirmada." : "Fonte manual indisponível."));
       if (m.rows.length) table(manual,["Chamado","Estado administrativo","Tentativa","Atividade observada","Fase / dependência","Último checkpoint","Saúde do chat","CI"],m.rows.map(r => {
         const fresh = r.activity === "recent" && Date.parse(r.valid_until) > Date.now();

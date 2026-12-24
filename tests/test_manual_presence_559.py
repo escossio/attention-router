@@ -9,7 +9,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops/github-orchestrator"))
 from manual_presence import correlate, collect  # noqa: E402
-from controller import GitHub  # noqa: E402
+from controller import Blocked, COMMAND_DEADLINE, GitHub, observe_queue_once  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("mgmt559", ROOT / "ops/provisioning/andy-ops-panel/orchestrator_observability.py")
 mgmt = importlib.util.module_from_spec(spec)
@@ -87,9 +87,122 @@ class Tests(unittest.TestCase):
         with patch.object(f,"issue",side_effect=ValueError()):
             self.assertEqual(collect(f,{559:("id","Em execução")},config,lambda:NOW)["rows"][0]["reason"],"incomplete")
         # Native check status remains separate, even if all checks complete.
-        with patch("controller.cmd",side_effect=[json.dumps({"head":{"sha":"c"*40,"repo":{"full_name":REPO}}}),
+        with patch("controller.cmd",side_effect=[json.dumps({"id":42,"number":42,"state":"open","head":{"sha":"c"*40,"repo":{"full_name":REPO}}}),
                 json.dumps({"total_count":2,"check_runs":[{"id":1,"status":"in_progress","head_sha":"c"*40}]})]):
             self.assertEqual(GitHub(dict(repo=REPO,project=1)).manual_ci(42,"c"*40),"unknown")
+
+    def test_attempt_ids_never_recycled_across_decisions(self):
+        first = record(2, -60)
+        second = record(3, -40, kind="resume", previous=A, attempt=B)
+        self.assertEqual(self.row(first, second, record(4, -20, kind="resume",
+                                                     previous=B, attempt=A))["reason"], "conflict")
+        decision = comment(4, "AUDITORIA — nova decisão", -30)
+        self.assertEqual(self.row(first, second, decision, record(5, -10, decision=4))["reason"], "conflict")
+        self.assertEqual(self.row(first, second, record(4, -10, kind="checkpoint",
+                                                     attempt=A))["reason"], "conflict")
+        self.assertEqual(self.row(first, second, record(4, -10, kind="checkpoint",
+                                                     attempt=B))["attempt"], B)
+        self.assertEqual(self.row(first, second, decision,
+                                  record(5, -10, decision=4, attempt="c"*32))["activity"], "recent")
+
+    def test_manual_ci_bounded_readback(self):
+        gh = GitHub(dict(repo=REPO, project=1))
+        sha = "c"*40
+        pr = {"id": 123, "number": 42, "state": "open", "head": {"sha": sha, "repo": {"full_name": REPO}}}
+        run = {"id": 1, "status": "completed", "head_sha": sha, "name": "check"}
+        waiting = dict(run, id=2, status="queued")
+        drift = dict(pr, head=dict(pr["head"], sha="d"*40))
+        def observe(rows, total, after=pr):
+            with patch("controller.cmd", side_effect=list(map(json.dumps, [
+                    pr, {"total_count": total, "check_runs": rows}, after]))) as api:
+                result = gh.manual_ci(42, sha)
+                self.assertIn("filter=all", api.call_args_list[1].args[0][-1])
+                return result, api.call_count
+        self.assertEqual(observe([run, waiting], 2), ("pending", 3))
+        self.assertEqual(observe([run], 1), ("completed", 3))
+        self.assertEqual(observe([run], 1, drift), ("unknown", 3))
+        self.assertEqual(observe([run], 1, dict(pr, state="closed")), ("unknown", 3))
+        self.assertEqual(observe([run, run], 2), ("unknown", 2))
+        self.assertEqual(observe([run], 101), ("unknown", 2))
+        self.assertEqual(observe([run], 2), ("unknown", 2))
+        self.assertEqual(observe([waiting, dict(run, status="future")], 2), ("unknown", 2))
+        self.assertEqual(observe([dict(run, head_sha="d"*40)], 1), ("unknown", 2))
+        self.assertEqual(observe([], 0), ("unknown", 2))
+        with patch("controller.cmd") as api:
+            self.assertEqual(gh.manual_ci(None, sha), "unknown")
+            api.assert_not_called()
+
+    def test_opt_in_observer_integrated_cost_and_deadline(self):
+        numbers = list(range(559, 567))
+        items = {n: (str(n), "Em execução") for n in numbers}
+        cfg = dict(repo=REPO, authority=OWNER, project=1, poll_seconds=30, pilots={})
+        gh = GitHub(cfg)
+        sha = "c"*40
+        elapsed = 0.0
+        calls = []
+        cost = 0.1
+
+        def clock():
+            return NOW + dt.timedelta(seconds=elapsed)
+
+        def api(args):
+            nonlocal elapsed
+            deadline = COMMAND_DEADLINE.get()
+            self.assertEqual(deadline, 12.0)
+            if elapsed + cost > deadline:
+                elapsed = deadline
+                raise Blocked("control_plane_deadline")
+            elapsed += cost
+            path = args[-1]
+            calls.append(path)
+            if "/issues/" in path:
+                n = int(path.split("/issues/")[1].split("/")[0])
+                if "/comments?" in path:
+                    if "page=2" in path:
+                        return "[]"
+                    rows = [AUDIT, record(2, -10, issue=n, pr=42, sha=sha, phase="waiting_ci")]
+                    rows.extend(comment(i, "synthetic unrelated", -1) for i in range(3, 101))
+                    return json.dumps(rows)
+                return json.dumps(dict(id=n, number=n, state="open", comments=100,
+                                       updated_at=NOW.isoformat(), assignees=[], body="synthetic"))
+            if "/pulls/" in path:
+                return json.dumps(dict(id=42, number=42, state="open",
+                                       head=dict(sha=sha, repo=dict(full_name=REPO))))
+            self.assertIn("filter=all", path)
+            return json.dumps(dict(total_count=1, check_runs=[dict(id=1, head_sha=sha, status="queued")]))
+
+        class Projection:
+            def publish(self, snapshot):
+                self.snapshot = snapshot
+
+        projection = Projection()
+        with patch.object(gh, "items", return_value=items), patch("controller.cmd", side_effect=api), patch(
+                "controller.time.monotonic", side_effect=lambda: elapsed):
+            self.assertEqual(observe_queue_once(gh, projection, cfg, clock), 0)
+            self.assertEqual(calls, [])
+            self.assertNotIn("manual_presence", projection.snapshot)
+            self.assertEqual(observe_queue_once(gh, projection, dict(cfg, manual_presence=True), clock), 0)
+            self.assertEqual(len(calls), 56)
+            self.assertAlmostEqual(elapsed, 5.6)
+            snapshot = projection.snapshot
+            self.assertEqual(snapshot["valid_until"], (NOW + dt.timedelta(seconds=60)).isoformat())
+            self.assertEqual(len(snapshot["manual_presence"]["rows"]), 8)
+            self.assertTrue(all(r["ci"] == "pending" and r["phase"] == "waiting_ci"
+                                for r in snapshot["manual_presence"]["rows"]))
+            self.assertTrue(all(r["state"] == "unknown" for r in snapshot["execution_health"]))
+            self.assertIsNone(snapshot["running"])
+            self.assertEqual(snapshot["health"], "unknown")
+            self.assertTrue(all("/issues/" in p or "/pulls/" in p or "/check-runs?" in p for p in calls))
+            elapsed, cost = 0.0, 3.0
+            calls.clear()
+            self.assertEqual(observe_queue_once(gh, projection, dict(cfg, manual_presence=True), clock), 0)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(elapsed, 12.0)
+            self.assertTrue(all(r["ci"] == "unknown" for r in projection.snapshot["manual_presence"]["rows"]))
+        with patch.object(gh, "items", side_effect=Blocked("global_failure")), patch("controller.cmd") as api_mock:
+            self.assertEqual(observe_queue_once(gh, projection, dict(cfg, manual_presence=True), clock), 2)
+            api_mock.assert_not_called()
+            self.assertEqual(projection.snapshot["manual_presence"], {"status": "unavailable", "rows": []})
 
     def test_sanitizer_and_independent_expiration(self):
         row=self.row(record(2,-30))

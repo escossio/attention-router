@@ -49,6 +49,7 @@ def correlate(n, comments, repo, owner, now, states):
     last_id = 0
     last_time = None
     seen_refs = set()
+    started_attempts = set()
     last_observed = None
     legacy_claim = False
     try:
@@ -109,15 +110,17 @@ def correlate(n, comments, repo, owner, now, states):
                 return unknown(n, "conflict")
             kind = record["kind"]
             if kind == "claim":
-                if active or record["previous"] is not None:
+                if active or record["previous"] is not None or attempt in started_attempts:
                     return unknown(n, "conflict")
+                started_attempts.add(attempt)
                 active = attempt
             elif kind == "checkpoint":
                 if not active or attempt != active or record["previous"] is not None:
                     return unknown(n, "conflict")
             elif kind == "resume":
-                if not active or record["previous"] != active or attempt == active:
+                if not active or record["previous"] != active or attempt in started_attempts:
                     return unknown(n, "conflict")
+                started_attempts.add(attempt)
                 active = attempt
             else:
                 return unknown(n, "invalid_event")

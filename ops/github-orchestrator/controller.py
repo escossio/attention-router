@@ -185,19 +185,38 @@ class GitHub:
         return check, comments
 
     def manual_ci(self, pr, sha):
-        """Bounded observation only; never reuse as native gate certification."""
-        info = json.loads(cmd(["gh", "api", f"repos/{self.repo}/pulls/{pr}"]))
-        if info["head"]["sha"] != sha or info["head"]["repo"]["full_name"] != self.repo:
+        """Bounded REST observation, not a native gate or complete CI history."""
+        if type(pr) is not int or pr <= 0 or not isinstance(sha, str) or not SHA.fullmatch(sha):
             return "unknown"
-        checks = json.loads(cmd(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100&filter=latest"]))
-        rows = checks["check_runs"]
-        if (not isinstance(rows, list) or len(rows) != checks["total_count"]
-                or len(rows) > 100 or len({r["id"] for r in rows}) != len(rows)
-                or any(r["head_sha"] != sha for r in rows)):
+        path = f"repos/{self.repo}/pulls/{pr}"
+
+        def binding(info):
+            if (info["number"] != pr or info["state"] != "open"
+                    or info["head"]["sha"] != sha or info["head"]["repo"]["full_name"] != self.repo):
+                return None
+            return info["id"], info["head"]["sha"], info["head"]["repo"]["full_name"]
+
+        pending = ("in_progress", "queued", "requested", "waiting", "pending")
+        try:
+            before = binding(json.loads(cmd(["gh", "api", path])))
+            if before is None:
+                return "unknown"
+            checks = json.loads(cmd(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100&filter=all"]))
+            rows, total = checks["check_runs"], checks["total_count"]
+            if (type(total) is not int or not isinstance(rows, list) or not 0 < total == len(rows) <= 100
+                    or any(type(r["id"]) is not int or r["id"] <= 0 or r["head_sha"] != sha
+                           or r["status"] not in (*pending, "completed") for r in rows)
+                    or len({r["id"] for r in rows}) != len(rows)):
+                return "unknown"
+            # Re-read the PR: a previously associated SHA may cease to be its head.
+            if binding(json.loads(cmd(["gh", "api", path]))) != before:
+                return "unknown"
+            deadline = COMMAND_DEADLINE.get()
+            if deadline is not None and time.monotonic() >= deadline:
+                return "unknown"
+            return "pending" if any(r["status"] in pending for r in rows) else "completed"
+        except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             return "unknown"
-        if any(r["status"] in ("in_progress", "queued", "requested", "waiting", "pending") for r in rows):
-            return "pending"
-        return "completed" if rows and all(r["status"] == "completed" for r in rows) else "unknown"
 
     def main(self):
         return json.loads(cmd(["gh", "api", f"repos/{self.repo}/branches/main"]))["commit"]["sha"]

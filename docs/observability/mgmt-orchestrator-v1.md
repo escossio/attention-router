@@ -364,7 +364,8 @@ configurada e timestamps de fonte imutáveis. Exemplo **sintético**:
 Campos exatos. kind claim/checkpoint/resume, phase progress/waiting_ci/
 waiting_dependency. Checkpoint mantém tentativa e decisão; resume identifica
 previous da tentativa anterior e gera tentativa nova. Uma nova decisão de
-auditoria invalida a vinculação; nova claim após decisão inicia novo contexto.
+auditoria invalida a vinculação; nova claim após decisão inicia novo contexto,
+com ID nunca iniciado no histórico completo, inclusive decisões anteriores.
 Um registro de execução legado não vinculável mantém unknown; conflito
 não pode ser resolvido por novo checkpoint. evidence_ref é nonce opaco único
 por evento (32 hex, sem conteúdo privado), não prova criptográfica de trabalho.
@@ -379,8 +380,9 @@ Não interpreta prosa livre como evidência, nem usa identidade GitHub como
 autenticação independente de chat.
 
 O único vínculo de CI nesta etapa é PR+SHA explicitamente declarados;
-confere head/repo pela API e checks do SHA exato. "Checks encerrados" não
-é êxito nem certificação. Sem vínculo ou resposta completa fica unknown.
+confere PR aberto/head/repo antes e depois dos checks do SHA exato, com
+filter=all (inclui runs anteriores com mesmo nome). "Checks observados encerrados"
+não é êxito, certificação, histórico integral de suites nem atomicidade REST. Sem vínculo ou resposta completa fica unknown.
 Não inferir atividade de commits/PRs não vinculados, nem coletar logs,
 prompts, conversas, comandos, tokens, identificadores privados ou detalhes
 brutos. Uma dependência ausente do inventário é declarada, não verificada.
@@ -388,11 +390,11 @@ brutos. Uma dependência ausente do inventário é declarada, não verificada.
 Limites: intervalo operacional futuro 30–60 s, no máximo 8 issues/observação
 (overflow explicito sem fanout, até 256 linhas administrativas). Usa a
 leitura existente issue + páginas por total + revalidação, teto de 100
-comentários (3–4 chamadas/issue); CI opcional mais 2 chamadas/issue, apenas
-em checkpoint recente. Teto adicional teórico 48 chamadas, janela global
+comentários (3–4 chamadas/issue); CI opcional mais 3 chamadas/issue, apenas
+em checkpoint recente. Teto adicional teórico 56 chamadas, janela global
 12 s para as consultas adicionais, sem retry e sem fallback pesado;
 timeout/overflow retornam unknown. Não há paginação ilimitada dos checks:
-mais de 100 ou discrepância no total retornam unknown; não altera
+mais de 100, IDs duplicados, status desconhecido, discrepância no total ou drift do PR retornam unknown; não altera
 `native_checks` nem os gates do #557. Contagem e latência reais deverão ser
 medidas numa janela autorizada, não implicitamente certificadas por fixtures.
 Latência ideal de detecção: intervalo 30–60 s mais tempo de coleta (até 12 s
@@ -406,5 +408,10 @@ Nenhuma nova integração Zabbix, AGT/workspace ou acesso a sessões privadas.
 Validação offline: `python3 -B -m unittest discover -s tests -p test_manual_presence_559.py -v`,
 `test_orchestrator_mgmt.py`, `test_execution_health_552.py`,
 `test_orchestrator_token_budget.py`, `test_github_orchestrator.py` e
-`node --test tests/test_orchestrator_mgmt_ui.cjs`. Não constitui homologação
-do runtime, da latência de API ou do layout real em desktop/mobile.
+`node --test tests/test_orchestrator_mgmt_ui.cjs`. Na fixture integrada de oito issues com 100 comentários e CI vinculado,
+56 chamadas a custo simulado de 100 ms totalizaram 5,6 s; custo de 3 s
+por chamada consumiu a janela de 12 s após quatro chamadas, sem CI confirmado.
+Falha global não gerou fanout; desligado, nenhuma consulta adicional.
+Preview Chromium sintético com CSS real da aba em 1440/390 px confirmou
+as colunas separadas e o wrapper restrito à largura disponível. Não constitui
+homologação do runtime, latência real de API ou layout da implantação live.
