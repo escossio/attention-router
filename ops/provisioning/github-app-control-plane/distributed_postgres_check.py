@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
 from ci_job_lifecycle import Lifecycle, Uncertain, serve
-from ci_configuration import effective_preflight
+from ci_configuration import effective_preflight, bind_provisioned_config
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -440,6 +440,7 @@ def main() -> None:
     run.add_argument("--pr", type=int, required=True)
     run.add_argument("--sha", required=True)
     run.add_argument("--merged-main", action="store_true", help="Certify the integrated commit of a merged main PR.")
+    run.add_argument("--suite-config", help="Use the verified provisioned suite profile for this manual context.")
     run.add_argument("--preflight", action="store_true", help="Validate merged main and App authority without publishing or dispatching.")
     sub.add_parser("daemon")
     args = parser.parse_args()
@@ -447,6 +448,11 @@ def main() -> None:
     if args.command == "daemon":
         daemon()
         return
+    try:
+        bind_provisioned_config(args.suite_config)
+    except Uncertain as error:
+        print(f"PREFLIGHT=REFUSED {error}")
+        raise SystemExit(1) from None
     if args.preflight:
         if not args.merged_main:
             parser.error("--preflight requires the canonical --merged-main target")
@@ -455,6 +461,12 @@ def main() -> None:
         except EvidenceError as error:
             print(f"PREFLIGHT=REFUSED {error}")
             raise SystemExit(1) from None
+        try:
+            configuration_preflight(args.repo, args.sha.lower(), "postgres")
+        except Uncertain as error:
+            print(f"APP_PREFLIGHT=PASS CONFIG_PREFLIGHT=REFUSED {error}")
+            raise SystemExit(1) from None
+        print("CONFIG_PREFLIGHT=PASS")
         print(f"PREFLIGHT=PASS app={APP_ID} pr={result.number} head={result.head} "
               f"commit={result.commit} tree={result.tree} strategy={result.strategy} head_checks={len(result.checks)}")
         return

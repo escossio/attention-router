@@ -91,8 +91,10 @@ class Lifecycle:
     def explicit_policy(self):
         path = self.registry_path()
         if not path.is_file():
-            return False  # legacy installations have no explicit registry
-        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            if os.getenv("ANDY_CI_SUITE_CONFIG") or "ANDY_CI_HOST_REGISTRY_DB" in os.environ:
+                raise Uncertain("CI_CONFIG_REGISTRY_UNAVAILABLE")
+            return False  # genuinely unconfigured legacy installation
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1) as db:
             row = db.execute("SELECT value FROM registry_meta WHERE key='ci_selection_policy'").fetchone()
             mode = row[0] if row else "legacy"
             if mode not in {"legacy", "explicit"}:
@@ -163,9 +165,8 @@ class Lifecycle:
             yield True
 
     def claim(self, limit, *, preflight=None):
-        with sqlite3.connect(self.path) as db:
+        with sqlite3.connect(self.path, timeout=1) as db:
             db.row_factory = sqlite3.Row
-            db.execute("BEGIN IMMEDIATE")
             suite_order = (
                 "CASE WHEN suite='python' THEN 0 ELSE 1 END,"
                 if self.table == "distributed_shadow_jobs"
@@ -193,24 +194,41 @@ class Lifecycle:
                     AND active.state='RUNNING' AND active.phase IS NOT NULL)
                 ORDER BY CASE WHEN job.state='FINALIZING' THEN 0 WHEN job.created_at<=? THEN 1
                     WHEN {priority} THEN 2 ELSE 3 END,
-                    job.created_at, {suite_order} job.id"""
+                    job.created_at, {suite_order} job.id LIMIT 64"""
+            parameters = (int(self.clock()), old, *self.priority_prs)
+            # Snapshot bounded candidates without holding the write lock.
+            # No external/config callback under BEGIN IMMEDIATE.
+            verdicts = {}
+            deadline = time.monotonic() + 2
+            if preflight is not None:
+                for row in db.execute(sql, parameters).fetchall():
+                    if time.monotonic() >= deadline:
+                        break
+                    if not row["publication"] and row["check_run_id"] is None and row["phase"] is None:
+                        suite = row["suite"] if self.table == "distributed_shadow_jobs" else "postgres"
+                        key = (row["id"], row["repository"], row["head_sha"], suite)
+                        try:
+                            preflight(row["repository"], row["head_sha"], suite)
+                            verdicts[key] = None
+                        except Uncertain as error:
+                            verdicts[key] = str(error)
+            db.execute("BEGIN IMMEDIATE")
             picked = []
             prs = set()
             identities = set()
             additional = []
-            for row in db.execute(sql, (int(self.clock()), old, *self.priority_prs)):
-                # Publication reconciliation must remain possible even when
-                # worker configuration is broken. Never consume a fresh claim
-                # for a known-invalid effective configuration.
+            for row in db.execute(sql, parameters):
                 if (preflight is not None and not row["publication"]
                         and row["check_run_id"] is None and row["phase"] is None):
-                    try:
-                        preflight(row["repository"], row["head_sha"],
-                                  row["suite"] if self.table == "distributed_shadow_jobs" else "postgres")
-                    except Uncertain as error:
+                    suite = row["suite"] if self.table == "distributed_shadow_jobs" else "postgres"
+                    key = (row["id"], row["repository"], row["head_sha"], suite)
+                    if key not in verdicts:
+                        continue
+                    error = verdicts[key]
+                    if error is not None:
                         pending = dict(row)
                         self.update(db, pending, "UNRECONCILED" if self.expired(pending) else "PENDING",
-                                    detail=str(error), lease_until=None,
+                                    detail=error, lease_until=None,
                                     not_before=int(self.clock()) + 30)
                         continue
                 pr = (row["repository"], row["pr_number"])

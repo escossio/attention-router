@@ -1,5 +1,5 @@
 """No real GitHub, SSH, workers or productive ledgers are accessed."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,10 +11,11 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/provisioning/github-app-control-plane"))
-from ci_configuration import effective_preflight
+from ci_configuration import effective_preflight, bind_provisioned_config
 from ci_job_lifecycle import Lifecycle, Uncertain
 from recovery_evidence import GithubRecovery, LedgerProof
 from recovery_native import NativeRecovery
+from preexecution_receipt import PreexecutionJournal
 from terminal_recovery import Authorization, APP, REPO, digest, verified_output
 import distributed_shadow_checks as shadow
 import distributed_postgres_check as pg
@@ -63,6 +64,22 @@ class Adapters(TestCase):
         effective_preflight(self.manager, REPO, "python")
         self.assertEqual(old, self.registry.read_bytes())
 
+    def test_shared_context_and_contention_remain_distinct(self):
+        profile = self.path / "config"
+        with patch.dict(os.environ, {"ANDY_CI_SUITE_CONFIG": ""}):
+            bind_provisioned_config(str(profile))
+            effective_preflight(self.manager, REPO, "python")
+            with self.assertRaisesRegex(Uncertain, "CI_CONFIG_CONTEXT_MISMATCH"):
+                bind_provisioned_config(str(self.path / "other"))
+        with sqlite3.connect(self.registry) as db:
+            db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?)",
+                       ("attention-router",self.sha,"python"))
+        # Valid config does not claim capacity, clear reservations or mistake
+        # contention for malformed configuration.
+        effective_preflight(self.manager, REPO, "python")
+        with sqlite3.connect(self.registry) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ci_group_admissions").fetchone()[0],1)
+
     def test_manual_refusal_before_app_and_claim(self):
         (self.path / "config").unlink()
         for publisher, args in ((shadow,(REPO,1,self.sha,"python")), (pg,(REPO,1,self.sha))):
@@ -108,8 +125,10 @@ class Adapters(TestCase):
             body={"status":"completed", **result})
 
     def test_owner_authority_exact(self):
+        target = asdict(self.a)
+        del target["decision_id"]
         record = {"version":1,"operation":"terminal_check_recovery","pr_number":17,
-                  "authorization":asdict(self.a)}
+                  "authorization":target}
         comment = dict(id=1, user={"login":"escossio"}, author_association="OWNER",
                        issue_url=f"https://api.github.com/repos/{REPO}/issues/324",
                        created_at="t", updated_at="t",body=json.dumps(record))
@@ -117,36 +136,102 @@ class Adapters(TestCase):
         self.assertTrue(adapter.authority(self.a))
         comment["updated_at"]="changed"
         self.assertFalse(adapter.authority(self.a))
+        comment["updated_at"]="t"
+        record["authorization"]["decision_id"]=1
+        comment["body"]=json.dumps(record)
+        self.assertFalse(adapter.authority(self.a))
 
     def test_inventory_pages_and_duplicate(self):
+        pg_check = dict(self.check,id=44,name="distributed-postgres")
         other = [dict(self.check,id=100+i,name=f"other-{i}") for i in range(100)]
+        rows = other + [self.check, pg_check]
         session = Mock()
-        session.read.side_effect = [
-            {"total_count":101,"check_runs":other},
-            {"total_count":101,"check_runs":[self.check]}, self.check]
+        rules = [{"type":"required_status_checks","parameters":{"required_status_checks":[
+            {"context":"distributed-python","integration_id":APP},
+            {"context":"distributed-postgres","integration_id":APP}]}}]
+        def get(path, source):
+            if path == "rules/branches/main":
+                return rules
+            if "/check-suites?" in path:
+                return {"total_count":1,"check_suites":[{}]}
+            if "/check-runs?" in path:
+                return {"total_count":102,"check_runs":rows[:100] if path.endswith("page=1") else rows[100:]}
+            return self.check
+        session.read.side_effect = get
         with patch("recovery_evidence.validate",return_value=SimpleNamespace(commit=self.sha)):
-            self.assertEqual(len(GithubRecovery(session,17).observe(self.a)["checks"]),101)
-        session.read.side_effect = [
-            {"total_count":101,"check_runs":other},
-            {"total_count":101,"check_runs":[other[0]]}]
+            self.assertEqual(len(GithubRecovery(session,17).observe(self.a)["checks"]),102)
+        rows[-1] = other[0]
         with patch("recovery_evidence.validate",return_value=SimpleNamespace(commit=self.sha)):
             with self.assertRaises(Uncertain):
                 GithubRecovery(session,17).observe(self.a)
+
+    def test_missing_explicit_registry_cannot_fallback(self):
+        self.registry.unlink()
+        with self.assertRaisesRegex(Uncertain, "CI_CONFIG_REGISTRY_UNAVAILABLE"):
+            effective_preflight(self.manager, REPO, "python")
+
+    def test_bounded_large_queue_preflight_outside_lock(self):
+        from datetime import datetime, timezone
+        stamp = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.queue) as db:
+            db.executemany("INSERT INTO distributed_shadow_jobs(repository,pr_number,head_sha,suite,state,created_at) "
+                           "VALUES(?,?,?,?,?,?)", [(REPO,i,f"{i:040x}","python","PENDING",stamp)
+                                                  for i in range(1000)])
+        called=[]
+        def preflight(repo,sha,suite):
+            # A second writer can take the lock while preflight runs.
+            with sqlite3.connect(self.queue, timeout=0) as db:
+                db.execute("BEGIN IMMEDIATE")
+            called.append(sha)
+            raise Uncertain("CI_CONFIG_INVALID_OR_UNAVAILABLE")
+        self.assertEqual(self.manager.claim(3, preflight=preflight),[])
+        self.assertLessEqual(len(called),64)
+        self.assertGreater(len(called),0)
+        with sqlite3.connect(self.queue) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM distributed_shadow_jobs WHERE state='RUNNING'").fetchone()[0],0)
+
+    def test_prospective_receipt_and_dispatch_fence(self):
+        journal = PreexecutionJournal(self.manager)
+        with journal.occurrence(REPO,self.sha,"python",lambda *_: True) as token:
+            self.manager.manual_claim(REPO,self.sha,"python")
+            check = dict(self.check,status="queued",conclusion=None)
+            journal.bind(token,check)
+            (self.path / "config").unlink()
+            proof_digest = journal.refuse(token)
+            with sqlite3.connect(self.queue) as db:
+                proof=json.loads(db.execute("SELECT proof FROM ci_preexecution_receipts").fetchone()[0])
+                self.assertEqual(digest(proof),proof_digest)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("DELETE FROM ci_preexecution_receipts")
+            with self.assertRaises(Uncertain):
+                journal.fence_dispatch(token)
+        with self.assertRaises(Uncertain):
+            with journal.occurrence(REPO,self.sha,"python",lambda *_: True):
+                self.fail("historical enrollment")
+        sha2="b"*40
+        with journal.occurrence(REPO,sha2,"python",lambda *_: True) as token:
+            self.manager.manual_claim(REPO,sha2,"python")
+            journal.bind(token,dict(check,id=43,head_sha=sha2))
+            journal.fence_dispatch(token)
+            with self.assertRaises(Uncertain):
+                journal.refuse(token)
 
     def test_no_receipt_no_proof(self):
         with self.assertRaises(Uncertain):
             LedgerProof(self.manager)(self.a)
 
     def test_positive_pinned_receipt_requires_no_admission(self):
-        with sqlite3.connect(self.queue) as db:
-            db.execute("CREATE TABLE ci_preexecution_receipts(repository,sha,suite,check_id,app_id,proof)")
-            db.execute("INSERT INTO ci_preexecution_receipts VALUES(?,?,?,?,?,?)",
-                       (REPO,self.sha,"python",42,APP,json.dumps(self.proof)))
-        self.assertEqual(LedgerProof(self.manager)(self.a),self.proof)
+        journal = PreexecutionJournal(self.manager)
+        with journal.occurrence(REPO,self.sha,"python",lambda *_: True) as token:
+            self.manager.manual_claim(REPO,self.sha,"python")
+            journal.bind(token,dict(self.check,status="queued",conclusion=None))
+            (self.path / "config").unlink()
+            bound = replace(self.a,proof_digest=journal.refuse(token))
+        self.assertEqual(digest(LedgerProof(self.manager)(bound)),bound.proof_digest)
         with sqlite3.connect(self.registry) as db:
             db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?)",("attention-router",self.sha,"python"))
         with self.assertRaises(Uncertain):
-            LedgerProof(self.manager)(self.a)
+            LedgerProof(self.manager)(bound)
 
     def test_api_owned_output_fields(self):
         result={"output":{"title":"pass","summary":"receipt"}}

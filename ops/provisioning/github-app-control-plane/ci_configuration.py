@@ -24,7 +24,10 @@ def require(condition, code):
 def check_config(path, project, suite, workers):
     """Pure configuration preflight; no SSH, registry mutations or claims."""
     try:
-        config = json.loads(Path(path).read_text())
+        with Path(path).open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        require(len(raw) <= 1024 * 1024, "CI_CONFIG_SIZE")
+        config = json.loads(raw)
         require(bool(workers) and len(set(workers)) == len(workers), "CI_CONFIG_WORKERS")
         for host in workers:
             worker = config["workers"][host]
@@ -68,10 +71,26 @@ def effective_preflight(manager, repository, suite):
     require(capability is not None, "CI_CONFIG_SUITE")
     try:
         with sqlite3.connect(manager.registry_path().resolve().as_uri() + "?mode=ro",
-                             uri=True, timeout=2) as db:
+                             uri=True, timeout=1) as db:
             workers = [row[0] for row in db.execute(
                 "SELECT h.host_id FROM hosts h JOIN host_capabilities c ON h.host_id=c.host_id "
                 "WHERE h.enabled=1 AND c.capability=? ORDER BY h.host_id", (capability,))]
     except (OSError, sqlite3.Error):
         raise Uncertain("CI_CONFIG_REGISTRY_UNAVAILABLE") from None
     check_config(os.getenv("ANDY_CI_SUITE_CONFIG", ""), project, suite, workers)
+
+
+def bind_provisioned_config(path):
+    """Manual CLI may name the same provisioned profile used by the daemon.
+
+    Never override a configured context, infer a path, or synthesize a profile.
+    Deployment must provide this path through its approved configuration.
+    """
+    if path is None:
+        return
+    configured = os.getenv("ANDY_CI_SUITE_CONFIG")
+    candidate = Path(path)
+    require(candidate.is_absolute(), "CI_CONFIG_PATH_NOT_ABSOLUTE")
+    if configured:
+        require(Path(configured).resolve() == candidate.resolve(), "CI_CONFIG_CONTEXT_MISMATCH")
+    os.environ["ANDY_CI_SUITE_CONFIG"] = str(candidate)
