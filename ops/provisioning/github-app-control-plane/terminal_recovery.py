@@ -8,11 +8,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, asdict
 import hashlib
 import json
-from pathlib import Path
 import re
 import sqlite3
 
 from ci_job_lifecycle import Uncertain
+from ci_configuration import check_config as check_config
 
 APP = 4982054
 REPO = "escossio/attention-router"
@@ -28,37 +28,29 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+
+def verified_output(result, actual):
+    """Compare API-owned output metadata separately from writable fields.
+
+    The real isolated App experiment must confirm this contract. No
+    annotation write, check recreation, or retry is supported.
+    """
+    expected = result.get("output")
+    observed = actual.get("output")
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return False
+    if not set(expected) <= {"title", "summary", "text"}:
+        return False
+    if not all(isinstance(expected.get(k), str) for k in ("title", "summary")):
+        return False
+    if any(not isinstance(v, str) for v in expected.values()):
+        return False
+    return all(observed.get(k) == expected.get(k) for k in ("title", "summary", "text"))
+
+
 def require(condition, code):
     if not condition:
         raise Uncertain(code)
-
-
-def check_config(path, project, suite, workers):
-    """Pure configuration preflight; no SSH, registry mutations or claims."""
-    try:
-        config = json.loads(Path(path).read_text())
-        require(bool(workers) and len(set(workers)) == len(workers), "CI_CONFIG_WORKERS")
-        for host in workers:
-            worker = config["workers"][host]
-            require(bool(re.fullmatch(r"[0-9a-f]{64}", worker["runner_sha256"])), "CI_CONFIG_RUNNER")
-            if suite == "transport":
-                node = worker["node_bin_dir"]
-                require(node.startswith("/") and not any(c in node for c in "\n\r:"), "CI_CONFIG_NODE")
-            if host in {"ci03", "ci04"}:
-                parent = config["notebook_capacity_host"]
-                require(bool(parent) and parent not in {"ci03", "ci04"}, "CI_CONFIG_PARENT")
-                policy = config["notebook_budget"]
-                profile = policy["suites"][f"{project}:{suite}"]
-                values = (profile["memory_kib"], profile["disk_kib"],
-                          policy["max_reserved_memory_kib"], policy["max_reserved_disk_kib"],
-                          policy["min_unreserved_memory_kib"])
-                require(all(type(v) is int and v > 0 for v in values), "CI_CONFIG_PROFILE")
-                memory, disk, max_memory, max_disk, unreserved = values
-                require(memory <= max_memory and disk <= max_disk and unreserved >= 1024**2,
-                        "CI_CONFIG_BUDGET")
-        require(suite != "postgres" or tuple(workers) == ("ci03",), "CI_CONFIG_POSTGRES")
-    except (OSError, KeyError, TypeError, ValueError, AttributeError):
-        raise Uncertain("CI_CONFIG_INVALID_OR_UNAVAILABLE") from None
 
 
 @dataclass(frozen=True)
@@ -84,7 +76,7 @@ class Recovery:
         self.authority, self.observe, self.proof, self.config = authority, observe, proof, config
 
     def identity(self, a):
-        require(a.repository == REPO and a.app_id == APP and a.suite in SUITES
+        require(a.repository == REPO and type(a.app_id) is int and a.app_id == APP and a.suite in SUITES
                 and a.name == SUITES[a.suite] and bool(re.fullmatch(r"[0-9a-f]{40}", a.sha))
                 and type(a.check_id) is int and a.check_id > 0
                 and type(a.decision_id) is int and a.decision_id > 0, "RECOVERY_IDENTITY")
@@ -104,7 +96,7 @@ class Recovery:
         require(len(checks) == 1, "RECOVERY_CHECK_AMBIGUOUS")
         c = checks[0]
         require(c.get("id") == a.check_id and c.get("head_sha") == a.sha
-                and c.get("status") == "completed", "RECOVERY_DRIFT")
+                and c.get("status") == "completed" and "external_id" in c, "RECOVERY_DRIFT")
         return c
 
     def preexecution(self, a):
@@ -193,7 +185,10 @@ class Recovery:
             # Crash after this fence is uncertain, and no automatic redispatch.
             self.move(a,"RESERVED","DISPATCH_UNCERTAIN")
             result, receipt = dispatch(a)
-            require(verify(a,result,receipt) is True, "RECOVERY_RESULT_UNVERIFIED")
+            if verify(a, result, receipt) is not True:
+                self.move(a, "DISPATCH_UNCERTAIN", "RESULT_REJECTED",
+                          canonical(result), canonical(receipt))
+                raise Uncertain("RECOVERY_RESULT_UNVERIFIED")
             require(result.get("conclusion") in {"success","failure","action_required"}
                     and isinstance(result.get("output"),dict), "RECOVERY_RESULT_INVALID")
             self.move(a,"DISPATCH_UNCERTAIN","RESULT_VERIFIED",canonical(result),canonical(receipt))
@@ -222,6 +217,8 @@ class Recovery:
         prior, result = json.loads(row[1]), json.loads(row[3])
         require(actual.get("external_id") == prior.get("external_id")
                 and actual.get("conclusion") == result["conclusion"]
-                and actual.get("output") == result["output"]
+                and verified_output(result, actual)
+                and (actual.get("output") or {}).get("annotations_count", 0)
+                    == (prior.get("output") or {}).get("annotations_count", 0)
                 and digest(actual) != a.prior_digest, "RECOVERY_PUBLICATION_UNRECONCILED")
         self.move(a,"PUBLICATION_UNCERTAIN","RECONCILED")

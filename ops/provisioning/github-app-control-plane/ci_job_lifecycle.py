@@ -162,7 +162,7 @@ class Lifecycle:
                     return
             yield True
 
-    def claim(self, limit):
+    def claim(self, limit, *, preflight=None):
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
@@ -199,6 +199,20 @@ class Lifecycle:
             identities = set()
             additional = []
             for row in db.execute(sql, (int(self.clock()), old, *self.priority_prs)):
+                # Publication reconciliation must remain possible even when
+                # worker configuration is broken. Never consume a fresh claim
+                # for a known-invalid effective configuration.
+                if (preflight is not None and not row["publication"]
+                        and row["check_run_id"] is None and row["phase"] is None):
+                    try:
+                        preflight(row["repository"], row["head_sha"],
+                                  row["suite"] if self.table == "distributed_shadow_jobs" else "postgres")
+                    except Uncertain as error:
+                        pending = dict(row)
+                        self.update(db, pending, "UNRECONCILED" if self.expired(pending) else "PENDING",
+                                    detail=str(error), lease_until=None,
+                                    not_before=int(self.clock()) + 30)
+                        continue
                 pr = (row["repository"], row["pr_number"])
                 identity = (row["repository"], row["head_sha"], row["suite"]) if exclusive_suite else pr
                 if identity in identities:
@@ -465,9 +479,9 @@ class Lifecycle:
             job, result["state"], detail=result["detail"][:2000], publication=None, phase=None
         )
 
-    def run(self, job, *, name, authenticate, current, create, complete, execute):
+    def run(self, job, *, name, authenticate, current, create, complete, execute, preflight=None):
         kwargs = dict(name=name, authenticate=authenticate, current=current,
-                      create=create, complete=complete, execute=execute)
+                      create=create, complete=complete, execute=execute, preflight=preflight)
         if not self.explicit_policy():
             return self.run_claimed(job, **kwargs)
         suite = job.get("suite", "postgres")
@@ -480,7 +494,7 @@ class Lifecycle:
                 return
             return self.run_claimed(job, **kwargs)
 
-    def run_claimed(self, job, *, name, authenticate, current, create, complete, execute):
+    def run_claimed(self, job, *, name, authenticate, current, create, complete, execute, preflight=None):
         """Run a claimed row, preserving the external identity at every retry."""
         try:
             token = authenticate()
@@ -510,6 +524,8 @@ class Lifecycle:
                     "PR closed or SHA superseded",
                 )
             else:
+                if preflight is not None:
+                    preflight(job["repository"], job["head_sha"], job.get("suite", "postgres"))
                 remote = self.ensure_check(
                     job, name, token, lambda external: create(token, external)
                 )
@@ -524,6 +540,8 @@ class Lifecycle:
                         "No verified run within the operational deadline.",
                     )
                 else:
+                    if preflight is not None:
+                        preflight(job["repository"], job["head_sha"], job.get("suite", "postgres"))
                     with self.candidate_admission() as can_dispatch:
                         if not can_dispatch:
                             self.defer(job, "Integrated main certification has dispatch priority")
@@ -560,7 +578,7 @@ class Lifecycle:
                 self.defer(job, detail, finalizing=bool(job["publication"]))
 
 
-def serve(lifecycle, enqueue, run, parallel):
+def serve(lifecycle, enqueue, run, parallel, *, preflight=None):
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
     with lifecycle.lock("daemon") as acquired:
@@ -575,7 +593,7 @@ def serve(lifecycle, enqueue, run, parallel):
                     lifecycle.recover(active=running.values())
                     free = parallel - len(running)
                     if free:
-                        for item in lifecycle.claim(free):
+                        for item in lifecycle.claim(free, preflight=preflight):
                             running[pool.submit(run, item)] = item["id"]
                     if not running:
                         time.sleep(1)
@@ -590,3 +608,4 @@ def serve(lifecycle, enqueue, run, parallel):
                 except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
                     print(f"DAEMON_ERROR={type(error).__name__}", flush=True)
                     time.sleep(3)
+

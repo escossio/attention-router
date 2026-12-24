@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
 from ci_job_lifecycle import Lifecycle, Uncertain, serve
+from ci_configuration import effective_preflight
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -50,6 +51,12 @@ MAX_PARALLEL = max(len(item["suites"]) for item in REPOSITORIES.values())
 
 def lifecycle() -> Lifecycle:
     return Lifecycle(DB_PATH, QUEUE_TABLE, request_json)
+
+
+def configuration_preflight(repo, sha, suite):
+    # The configured suite and host profiles must be valid before any new
+    # claim, check or main intent. No worker is selected or contacted here.
+    effective_preflight(lifecycle(), repo, suite)
 
 
 def now_iso() -> str:
@@ -326,6 +333,11 @@ def verified_shadow(summary: dict, project: str, sha: str, suite: str, output: s
 
 def execute_exact_sha(repo, pr_number, sha, suite, *, merged_main=False, queued=None):
     manager = lifecycle()
+    if queued is None:
+        try:
+            configuration_preflight(repo, sha, suite)
+        except Uncertain as error:
+            return "REFUSED", str(error), None
     if queued is not None or not manager.explicit_policy():
         return _execute_exact_sha(repo, pr_number, sha, suite, merged_main=merged_main, queued=queued)
     if not manager.path.is_file():
@@ -464,6 +476,7 @@ def run_job(job: dict) -> None:
             token, repo, sha=sha, pr_number=number, suite=job["suite"], external_id=external,
         ),
         complete=lambda token, *result: complete_check(token, repo, *result),
+        preflight=configuration_preflight,
         execute=lambda token, check, stage: execute_exact_sha(repo, number, sha, job["suite"], queued=(token, check, stage)),
     )
     print(f"JOB={job['id']} PR={number} SHA={sha[:12]} STATE={job['state']} CHECK={job['check_run_id']}", flush=True)
@@ -473,7 +486,7 @@ def daemon() -> None:
     ensure_tables()
     bootstrap_cursor()
     print("DISTRIBUTED_SHADOW_CI_DAEMON=READY", flush=True)
-    serve(lifecycle(), enqueue_new_deliveries, run_job, MAX_PARALLEL)
+    serve(lifecycle(), enqueue_new_deliveries, run_job, MAX_PARALLEL, preflight=configuration_preflight)
 
 
 def main() -> None:
@@ -513,6 +526,11 @@ def main() -> None:
     if args.suite not in REPOSITORIES[args.repo]["suites"]:
         raise SystemExit("invalid repository/suite pair")
 
+    try:
+        configuration_preflight(args.repo, args.sha.lower(), args.suite)
+    except Uncertain as error:
+        print(f"PREFLIGHT=REFUSED {error}")
+        raise SystemExit(1) from None
     priority = lifecycle().main_priority(args.repo, args.sha.lower(), args.suite) if args.merged_main and DB_PATH.is_file() else nullcontext()
     with priority:
         state, detail, check_id = execute_exact_sha(
@@ -530,3 +548,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
