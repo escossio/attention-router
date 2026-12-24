@@ -104,3 +104,50 @@ test_github_orchestrator.py (65 PASS); test_execution_health_552.py
 (13 PASS, 1 skip); test_native_containment.py (9 skips de ambiente).
 A prova de contenção real anterior não foi repetida; os 9 skips não são
 aprovações. Nenhum check oficial de novo SHA é reivindicado.
+
+## Segunda rodada: integração nativa inativa (8048168263)
+
+Controller.engineering_supervisor é uma entrada explícita de código, não uma
+opção da CLI. Exige modo engineering_offline, Budget e adapters injetados;
+rejeita o cliente GitHub real. O Journal exclusivo existente grava intenção
+antes da reserva Budget, slot, fence e SHA/decisão, claim e readback, launch
+intent, identidade, heartbeat/lease/hard deadline, terminal, contabilização e
+devolução. O tick documental recusa journal de engenharia. Sem segundo
+daemon, serviço, timer ou banco. O candidato valida aprovação estruturada
+pinada, dependências, colisões de branch/recursos, inventário sintético
+SHA/App, envelope efetivo, e o contrato congelado do Budget. A reserva sem
+WAL ou a intenção interrompida bloqueiam nova admissão; nunca apagar ou
+repetir. Retenção de reservas incertas é deliberada. Após restart não se
+retoma lançamento; apenas identidade vinculada pode ser limpa. O retorno
+faz readback do comentário exato e Status, sem repost após POST incerto.
+Conflito/revogação bloqueia efeito e exige reconciliação pela auditoria.
+
+Runner injetado: prepare (comparação do envelope efetivo), start com guard e
+deadline, inspect (identidade host/boot/unit/invocation/kernel e fence),
+poll, renew com confirmação e cleanup por identidade. O resultado exige
+fence/identidade, thread/turn correlacionados, cleanup e contadores completos;
+eventos sintéticos não são prova de Codex. A interface não conecta o runner
+documental ao modo de engenharia, deliberadamente: o confinamento real
+de engenharia com watchdog independente, enforcement físico do lease,
+validação de tool-surface, checkout/PR e recibo confiável ainda precisam de
+adapter homologado ancorado em native_containment. Não considerar a
+comparação de identidade do fake como atestado de cgroup real. Não
+publicar estes sinais no MGMT como atividade real. A integração futura deve
+reutilizar a fonte execution_health existente; a projeção produtiva permanece
+intocada. A inspeção de checks injetada exercita SHA/App, não a paginação e
+inventário nativo do #557; essa junção permanece obrigatória. Não há
+reconciliação automática que apague a incerteza quando falta identidade ou
+readback de claim; retorna bloqueio para prova externa, não reinicia.
+Um erro de controle interrompe novas admissões; leases dos demais slots
+precisam expirar independentemente da saúde do controlador (não provado
+com hardware). Nenhum uso operacional ou rollout está autorizado.
+
+Validação focal: 17 testes do supervisor, 15 do candidato anterior,
+65 controlador documental. Testes sobre fixtures locais, sem provider,
+credencial, Codex CLI, GitHub real ou serviço AGT. Os skips prévios de
+contenção continuam skips. Plano sentinela/rollback acima permanece
+condicional: antes de ensaio único de engenharia, certificar #553 e este
+candidato, identidade/topologia/reached/spend, contrato privado, checks
+exatos, adapter de confinamento e autorização específica. Não ampliar
+concorrência real. Live continuity da execução governada tem prioridade;
+aceleração histórica de conversas não é escopo e não deve alterar cursores.
