@@ -126,22 +126,50 @@ def budget_view(v, now):
               ("active_reservations", "reserved_tokens", "measured_tokens", "uncertain_attempts")}}
     q = v["quota"]
     out = {"status": "unknown", "source": "codex-app-server/account/rateLimits/read", "windows": []}
-    if q.get("source") != out["source"]:
+    if not isinstance(q, dict) or q.get("source") != out["source"]:
         raise ValueError("budget provenance")
+    enums = {
+        "identity": ("verified", "mismatch", "unknown"),
+        "bucket": ("coherent", "missing", "mismatch", "extra_unmapped", "conflict", "malformed", "unknown"),
+        "ordinary": ("allowed", "denied", "unknown"),
+        "spend": ("clear", "reached", "unknown"),
+        "reached": ("clear", "reached", "unknown"),
+    }
+    for k in ("primary", "secondary"):
+        enums[k] = ("valid", "absent", "null", "malformed", "used_invalid", "reset_missing",
+                    "reset_invalid", "expired", "duration_missing", "duration_invalid",
+                    "non_applicable", "unknown")
+    raw_states = q.get("classification")
+    if isinstance(raw_states, dict):
+        out["classification"] = {k: raw_states.get(k) if raw_states.get(k) in values
+                                 else "unknown" for k, values in enums.items()}
+    states = out.get("classification", {})
     if q.get("status") == "known":
         observed, valid = integer(q["observed_at"]), integer(q["valid_until"])
         if observed <= now.timestamp() < valid <= observed + 300:
             w = q["windows"]
-            if not isinstance(w, list) or len(w) != 2 or {x["kind"] for x in w} != {"primary", "secondary"}:
+            # Legacy two-window display is measured only, not authority.
+            topology = q.get("topology", ["primary", "secondary"])
+            typed = bool(states)
+            if (topology not in (["primary"], ["primary", "secondary"])
+                    or (not typed and topology != ["primary", "secondary"])
+                    or (typed and (states["identity"] != "verified" or states["bucket"] != "coherent"
+                        or any(states[k] != ("valid" if k in topology else "non_applicable")
+                               for k in ("primary", "secondary"))))
+                    or not isinstance(w, list) or len(w) != len(topology)
+                    or any(not isinstance(x, dict) for x in w)
+                    or [x.get("kind") for x in w] != topology):
                 raise ValueError("budget windows")
             rows = []
             for x in w:
                 used, reset, duration = integer(x["used_percent"]), integer(x["reset_at"]), integer(x["duration_minutes"])
-                if used > 100 or reset <= now.timestamp() or not 1 <= duration <= 525600:
+                if used > 100 or reset < valid or not 1 <= duration <= 525600:
                     raise ValueError("budget window")
                 rows.append({"kind": x["kind"], "used_percent": used, "reset_at": reset, "duration_minutes": duration})
-            out.update(status="known", windows=rows, observed_at=observed, valid_until=valid,
-                       ordinary_allowed=q.get("ordinary_allowed") is True)
+            out.update(status="known", windows=rows, topology=topology, observed_at=observed, valid_until=valid,
+                       ordinary_allowed=q.get("ordinary_allowed") is True and typed
+                       and all(states[k] == v for k, v in
+                               (("ordinary", "allowed"), ("spend", "clear"), ("reached", "clear"))))
     result["quota"] = out
     return result
 

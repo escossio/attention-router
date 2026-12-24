@@ -1,4 +1,5 @@
 """Offline-first budget contract; no authorization, inference or paid fallback."""
+import hashlib
 import json
 import os
 import re
@@ -36,36 +37,140 @@ def gross(u):
     return u[COUNTERS[0]] + u[COUNTERS[1]]
 
 
-def limits(result, expected_account, bucket, observed, ttl):
-    """Sanitize only provider fields; account ID is verified, never projected."""
-    unknown = {"source": SOURCE, "status": UNKNOWN, "observed_at": observed,
-               "valid_until": observed, "windows": [], "ordinary_allowed": False}
-    if (not isinstance(result, dict) or not isinstance(expected_account, str)
-            or not expected_account or result.get("accountId") != expected_account
-            or not integer(observed) or not integer(ttl, 1, 300)):
-        return unknown
+KINDS = ("primary", "secondary")
+PROTOCOL = "3d86e43b075adeba2193ec5c22ac92f55afd82e6"
+WINDOW_STATES = ("valid", "absent", "null", "malformed", "used_invalid",
+                 "reset_missing", "reset_invalid", "expired", "duration_missing",
+                 "duration_invalid", "non_applicable", "unknown")
+REACHED = ("rate_limit_reached", "workspace_owner_credits_depleted",
+           "workspace_member_credits_depleted", "workspace_owner_usage_limit_reached",
+           "workspace_member_usage_limit_reached")
+CLASSIFICATIONS = {
+    "identity": ("verified", "mismatch", "unknown"),
+    "bucket": ("coherent", "missing", "mismatch", "extra_unmapped", "conflict", "malformed", "unknown"),
+    "ordinary": ("allowed", "denied", "unknown"),
+    "spend": ("clear", "reached", "unknown"),
+    "reached": ("clear", "reached", "unknown"),
+    **{k: WINDOW_STATES for k in KINDS},
+}
+
+
+def contract_binding(contract):
+    """Trusted PRIVATE policy, not derived from the RPC response.
+    The audit evidence digest identifies the independent account, topology and
+    reached-null semantics approval. No default grant or live policy is installed.
+    """
+    if not isinstance(contract, dict):
+        return None
+    if (not isinstance(contract.get("account_id"), str) or not contract["account_id"]
+            or contract.get("bucket") != "codex" or contract.get("model") != MODEL
+            or contract.get("protocol") != PROTOCOL
+            or contract.get("windows") not in (["primary"], list(KINDS))
+            or contract.get("reached_null_approved") is not True
+            or not isinstance(contract.get("evidence_sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", contract["evidence_sha256"])):
+        return None
+    fields = {k: contract[k] for k in ("account_id", "bucket", "model", "protocol",
+                                      "windows", "reached_null_approved", "evidence_sha256")}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def classify_window(row, name, observed):
+    if name not in row:
+        return "absent", None
+    w = row[name]
+    if w is None:
+        return "null", None
+    if not isinstance(w, dict):
+        return "malformed", None
+    if not integer(w.get("usedPercent"), 0, 100):
+        return "used_invalid", None
+    if w.get("resetsAt") is None:
+        return "reset_missing", None
+    if not integer(w["resetsAt"]):
+        return "reset_invalid", None
+    if w["resetsAt"] <= observed:
+        return "expired", None
+    if w.get("windowDurationMins") is None:
+        return "duration_missing", None
+    if not integer(w["windowDurationMins"], 1, 525600):
+        return "duration_invalid", None
+    return "valid", {"kind": name, "used_percent": w["usedPercent"],
+                     "reset_at": w["resetsAt"], "duration_minutes": w["windowDurationMins"]}
+
+
+def limits(result, expected_account, bucket, observed, ttl, *, contract=None):
+    """Classify wire evidence independently from eligibility. No raw IDs projected."""
+    states = {k: UNKNOWN for k in CLASSIFICATIONS}
+    q = {"source": SOURCE, "status": UNKNOWN, "observed_at": observed,
+         "valid_until": observed, "windows": [], "ordinary_allowed": False,
+         "classification": states}
+    if not isinstance(result, dict) or not integer(observed) or not integer(ttl, 1, 300):
+        return q
+    account = result.get("accountId")
+    if isinstance(expected_account, str) and expected_account and isinstance(account, str) and account:
+        states["identity"] = "verified" if account == expected_account else "mismatch"
+    ordinary = result.get("ordinaryUsageAllowed")
+    states["ordinary"] = "allowed" if ordinary is True else "denied" if ordinary is False else UNKNOWN
     buckets = result.get("rateLimitsByLimitId")
-    row = buckets.get(bucket) if isinstance(buckets, dict) else None
+    row = buckets.get(bucket) if isinstance(buckets, dict) and isinstance(bucket, str) else None
     if not isinstance(row, dict):
-        return unknown
+        states["bucket"] = "missing" if row is None else "malformed"
+        return q
+    if bucket != "codex" or row.get("limitId") != bucket:
+        states["bucket"] = "mismatch"
+    elif set(buckets) != {bucket}:
+        states["bucket"] = "extra_unmapped"
+    elif not isinstance(result.get("rateLimits"), dict) or result["rateLimits"] != row:
+        states["bucket"] = "conflict"
+    else:
+        states["bucket"] = "coherent"
+    spend = row.get("spendControlReached")
+    states["spend"] = "clear" if spend is False else "reached" if spend is True else UNKNOWN
+    # Individual spend controls need independent applicable-limit semantics.
+    if row.get("individualLimit") is not None:
+        states["spend"] = UNKNOWN if spend is not True else "reached"
+    binding = contract_binding(contract)
+    bound = bool(binding and states["identity"] == "verified"
+                 and contract["account_id"] == expected_account and contract["bucket"] == bucket)
+    reached = row.get("rateLimitReachedType")
+    if isinstance(reached, str) and reached in REACHED:
+        states["reached"] = "reached"
+    elif "rateLimitReachedType" in row and reached is None and bound:
+        # Only an explicit, independently audited null interpretation permits clear.
+        states["reached"] = "clear"
     windows = []
-    for name in ("primary", "secondary"):
-        w = row.get(name)
-        if (not isinstance(w, dict) or not integer(w.get("usedPercent"), 0, 100)
-                or not integer(w.get("resetsAt"), observed + 1)
-                or not integer(w.get("windowDurationMins"), 1, 525600)):
-            return unknown
-        windows.append({"kind": name, "used_percent": w["usedPercent"],
-                        "reset_at": w["resetsAt"], "duration_minutes": w["windowDurationMins"]})
-    ordinary = (result.get("ordinaryUsageAllowed") is True
-                and not row.get("rateLimitReachedType")
-                and row.get("spendControlReached") is not True)
-    return {"source": SOURCE, "status": "known", "observed_at": observed,
-            "valid_until": min(observed + ttl, *(w["reset_at"] for w in windows)),
-            "windows": windows, "ordinary_allowed": ordinary}
+    for name in KINDS:
+        state, window = classify_window(row, name, observed)
+        if bound and name not in contract["windows"] and state in ("absent", "null"):
+            state = "non_applicable"
+        states[name] = state
+        if window is not None:
+            windows.append(window)
+    # Partial evidence is never a quota. Preserve classifications but not percentages.
+    if not bound or states["bucket"] != "coherent":
+        return q
+    applicable = contract["windows"]
+    if any(states[k] != ("valid" if k in applicable else "non_applicable") for k in KINDS):
+        return q
+    q.update(status="known", windows=windows, topology=list(applicable),
+             valid_until=min(observed + ttl, *(w["reset_at"] for w in windows)),
+             ordinary_allowed=all(states[k] == v for k, v in
+                                  (("ordinary", "allowed"), ("spend", "clear"), ("reached", "clear"))),
+             _binding=binding)
+    return q
 
 
-def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20):
+def strict_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key")
+        out[key] = value
+    return out
+
+
+def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, contract=None):
     """Only called by a trusted operator in the verified account context.
     No thread/start, turn/start, credit redemption, login or logging raw payloads.
     """
@@ -88,7 +193,7 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20):
                     while b"\n" in pending:
                         line, _, tail = pending.partition(b"\n")
                         pending[:] = tail
-                        v = json.loads(line)
+                        v = json.loads(line, object_pairs_hook=strict_object)
                         if isinstance(v, dict) and v.get("id") == request_id:
                             return v.get("result")
                     left = timeout - (time.monotonic() - started)
@@ -118,7 +223,7 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20):
     observed = int(time.time())
     if time.monotonic() - started > timeout:
         result = None
-    return limits(result, expected_account, bucket, observed, ttl)
+    return limits(result, expected_account, bucket, observed, ttl, contract=contract)
 
 
 def policy_valid(p):
@@ -139,6 +244,8 @@ class Budget:
         if not policy_valid(policy) or policy["epoch_start"] > clock():
             raise ValueError("budget_policy")
         self.directory, self.journal_factory, self.policy, self.clock = directory, journal_factory, policy, clock
+        self.binding = contract_binding(policy.get("quota_contract"))
+        self.topology = tuple(policy["quota_contract"]["windows"]) if self.binding else ()
 
     def transaction(self, fn):
         deadline = time.monotonic() + 1
@@ -160,42 +267,63 @@ class Budget:
         # The watermark shares the journal lock but is not a reservation.
         return [r for key, r in j.data.items() if key != WATERMARK]
 
-    def observe(self, j, snapshot, now):
-        """Serialize known observations and local acquisition failures.
-        An invalid acquisition uses the local transaction clock, not a
-        claimed provider timestamp. Equal-second evidence cannot reopen it.
-        """
+    def checked_quota(self, snapshot, now):
         q = public_quota(snapshot, now)
+        if (q["status"] == "known" and (not self.binding
+                or snapshot.get("_binding") != self.binding
+                or tuple(q["topology"]) != self.topology)):
+            return public_quota(None, now)
+        return q
+
+    def observe(self, j, snapshot, now):
+        """Serialize observations; topology/account drift requires audit reconciliation."""
+        q = self.checked_quota(snapshot, now)
         prior = j.data.get(WATERMARK, {})
         previous = prior.get("snapshot")
-        floor = max([prior.get("observed_at", 0)] +
-                    [r["observed_at"] for r in self.attempts(j)])
+        attempts = self.attempts(j)
+        floor = max([prior.get("observed_at", 0)] + [r["observed_at"] for r in attempts])
+        anchor = prior.get("binding")
+        shape = prior.get("shape")
+        current_shape = {w["kind"]: w["duration_minutes"] for w in q["windows"]}
+        # Never adopt a different contract or silently upgrade a pre-contract ledger.
+        if (prior.get("conflict") or (anchor and anchor != self.binding)
+                or (shape and q["status"] == "known" and current_shape != shape
+                    and q["observed_at"] >= floor)
+                or (anchor and isinstance(snapshot, dict) and snapshot.get("status") == "known"
+                    and snapshot.get("_binding") != anchor)
+                or (not anchor and (attempts or (previous and previous.get("status") == "known")))):
+            j.save(WATERMARK, phase="observation", observed_at=max(now, floor),
+                   snapshot=public_quota(None, now), binding=anchor, shape=shape, conflict=True)
+            return "quota_unknown_or_blocked", public_quota(None, now)
         if q["status"] != "known":
-            # Do not publish a fabricated provider timestamp. Keep the local
-            # barrier private and never move it backwards on clock rollback.
             stamp = max(now, floor)
             if prior.get("observed_at") != stamp or previous != q:
-                j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q)
+                j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q, binding=anchor, shape=shape)
             return "quota_unknown_or_blocked", q
         stamp = q["observed_at"]
         if stamp < floor:
             return "quota_observation_regressed", q
         if stamp == prior.get("observed_at") and previous is not None:
-            if q["status"] == previous["status"] == "known":
+            if previous.get("status") == "known":
                 old = {w["kind"]: w for w in previous["windows"]}
-                if any((w["reset_at"], w["duration_minutes"]) !=
-                       (old[w["kind"]]["reset_at"], old[w["kind"]]["duration_minutes"])
-                       for w in q["windows"]):
+                if (set(old) != {w["kind"] for w in q["windows"]}
+                        or any((w["reset_at"], w["duration_minutes"]) !=
+                               (old[w["kind"]]["reset_at"], old[w["kind"]]["duration_minutes"])
+                               for w in q["windows"])):
                     q = public_quota(None, now)
                 else:
                     q["windows"] = [{**w, "used_percent": max(w["used_percent"],
                                       old[w["kind"]]["used_percent"])} for w in q["windows"]]
                     q["valid_until"] = min(q["valid_until"], previous["valid_until"])
+                    for key in ("ordinary", "spend", "reached"):
+                        if q["classification"][key] != previous["classification"][key]:
+                            q["classification"][key] = UNKNOWN
                     q["ordinary_allowed"] = q["ordinary_allowed"] and previous["ordinary_allowed"]
             else:
                 q = public_quota(None, now)
         if prior.get("observed_at") != stamp or previous != q:
-            j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q)
+            j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q,
+                   binding=anchor or self.binding, shape=shape or current_shape)
         q = public_quota(q, now)
         return ("admitted" if q["status"] == "known" and q["ordinary_allowed"]
                 else "quota_unknown_or_blocked"), q
@@ -340,9 +468,13 @@ class Budget:
     def projection(self, snapshot):
         def view(j):
             rows = self.attempts(j)
-            q = public_quota(snapshot, self.clock())
+            q = self.checked_quota(snapshot, self.clock())
             prior = j.data.get(WATERMARK)
-            if prior and q["status"] == "known" and q["observed_at"] <= prior["observed_at"]:
+            if prior and (prior.get("conflict") or (prior.get("binding") and prior["binding"] != self.binding)
+                          or (prior.get("shape") and q["status"] == "known"
+                              and prior["shape"] != {w["kind"]: w["duration_minutes"] for w in q["windows"]})):
+                q = public_quota(None, self.clock())
+            elif prior and q["status"] == "known" and q["observed_at"] <= prior["observed_at"]:
                 q = public_quota(prior["snapshot"], self.clock())
             return {"version": 1, "quota": q, "active_reservations":
                     sum(r["phase"] != "settled" for r in rows),
@@ -364,25 +496,38 @@ def app_server_total(event):
 
 
 def public_quota(snapshot, now):
-    unknown = {"source": SOURCE, "status": "unknown", "windows": []}
-    if not isinstance(snapshot, dict) or snapshot.get("status") != "known" or snapshot.get("source") != SOURCE:
+    """Strict display projection; never an admission credential or private binding."""
+    unknown = {"source": SOURCE, "status": UNKNOWN, "windows": []}
+    if not isinstance(snapshot, dict) or snapshot.get("source") != SOURCE:
+        return unknown
+    raw_states = snapshot.get("classification")
+    states = {k: raw_states.get(k) if isinstance(raw_states, dict)
+              and raw_states.get(k) in values else UNKNOWN for k, values in CLASSIFICATIONS.items()}
+    unknown["classification"] = states
+    if snapshot.get("status") != "known":
         return unknown
     if not integer(snapshot.get("observed_at")) or not integer(snapshot.get("valid_until")) or not snapshot["observed_at"] <= now < snapshot["valid_until"] <= snapshot["observed_at"] + 300:
         return unknown
-    if type(snapshot.get("ordinary_allowed")) is not bool:
-        return unknown
+    topology = snapshot.get("topology")
     windows = snapshot.get("windows")
-    if not isinstance(windows, list) or len(windows) != 2:
+    if (topology not in (["primary"], list(KINDS)) or not isinstance(windows, list)
+            or len(windows) != len(topology) or states["identity"] != "verified"
+            or states["bucket"] != "coherent"
+            or any(states[k] != ("valid" if k in topology else "non_applicable") for k in KINDS)
+            or type(snapshot.get("ordinary_allowed")) is not bool):
         return unknown
     clean = []
     for w in windows:
-        if (not isinstance(w, dict) or w.get("kind") not in ("primary", "secondary")
-                or not integer(w.get("used_percent"), 0, 100) or not integer(w.get("reset_at"), now+1)
+        if (not isinstance(w, dict) or w.get("kind") not in topology
+                or not integer(w.get("used_percent"), 0, 100)
+                or not integer(w.get("reset_at"), snapshot["valid_until"])
                 or not integer(w.get("duration_minutes"), 1, 525600)):
             return unknown
         clean.append({k: w[k] for k in ("kind", "used_percent", "reset_at", "duration_minutes")})
-    if len({w["kind"] for w in clean}) != 2:
+    if [w["kind"] for w in clean] != topology:
         return unknown
-    return {"source": SOURCE, "status": "known", "windows": clean,
-            "observed_at": snapshot["observed_at"], "valid_until": snapshot["valid_until"],
-            "ordinary_allowed": snapshot.get("ordinary_allowed") is True}
+    allowed = snapshot["ordinary_allowed"] and all(states[k] == v for k, v in
+                     (("ordinary", "allowed"), ("spend", "clear"), ("reached", "clear")))
+    return {"source": SOURCE, "status": "known", "windows": clean, "topology": list(topology),
+            "classification": states, "observed_at": snapshot["observed_at"],
+            "valid_until": snapshot["valid_until"], "ordinary_allowed": allowed}
