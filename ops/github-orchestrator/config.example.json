@@ -4,6 +4,7 @@
   "project": 1,
   "authority": "escossio",
   "poll_seconds": 60,
+  "manual_presence": false,
   "pilots": {},
   "worker": {
     "credential_boundary": "blocked_pending_review"

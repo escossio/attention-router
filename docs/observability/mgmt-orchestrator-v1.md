@@ -331,3 +331,80 @@ até uma fonte correlacionada ser disponibilizada. A coleta queue_only pode
 enumerar números dos chamados Em execução com run/attempt nulos e saúde
 unknown, sem afirmar runtime, sem Project item IDs. A UI apresenta progresso
 separado da saúde e o expira em 30s; não altera timeout operacional.
+
+## #559 — evidência de atividade manual (candidato offline, não ativado)
+
+Extensão opcional v1 `manual_presence` (status ok, overflow ou unavailable;
+rows saneadas). Não reutiliza estados de saúde #552. A origem é comentário
+GitHub, não processo ou sessão ChatGPT. O Project fornece exclusivamente
+estado administrativo e, quando disponível, estado observado da dependência
+declarada; não comprova causalidade. A saúde do chat permanece desconhecida.
+Tentativa opaca é correlação procedimental, não identidade, autenticação,
+lock ou autorização; a mesma conta pode registrar vários executores.
+
+A integração usa exclusivamente o observador existente `--observe-queue-once`
+com configuração opt-in `manual_presence: true`, desabilitada por padrão no
+exemplo. Nenhum novo daemon, credencial, endpoint ou controle. Não executar
+essa opção operacionalmente sem decisão posterior. O controlador de despacho,
+journal, gates nativos, capacidade, orçamento, TTLs de saúde 8/12/30 s e
+publicação MGMT permanecem inalterados. Se uma projeção antiga não publicar
+essa extensão, a aba continua funcionando. Admissão da extensão inválida
+retorna unavailable sem invalidar a projeção v1 restante.
+
+Registro mínimo: o comentário de assunção/retomada deve preservar o texto
+canônico GitHub-first (e prefixo EXECUÇÃO), seguido de um bloco de código
+com linguagem `andy-manual-presence-v1` e uma única linha JSON. O comentário
+de decisão precedente precisa ter prefixo AUDITORIA, autoria da conta
+configurada e timestamps de fonte imutáveis. Exemplo **sintético**:
+
+```andy-manual-presence-v1
+{"repo":"escossio/attention-router","issue":900001,"attempt":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","decision":123,"kind":"claim","previous":null,"phase":"progress","dependency":null,"pr":null,"sha":null,"observed_at":"2030-01-01T12:00:00Z","evidence_ref":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+```
+
+Campos exatos. kind claim/checkpoint/resume, phase progress/waiting_ci/
+waiting_dependency. Checkpoint mantém tentativa e decisão; resume identifica
+previous da tentativa anterior e gera tentativa nova. Uma nova decisão de
+auditoria invalida a vinculação; nova claim após decisão inicia novo contexto.
+Um registro de execução legado não vinculável mantém unknown; conflito
+não pode ser resolvido por novo checkpoint. evidence_ref é nonce opaco único
+por evento (32 hex, sem conteúdo privado), não prova criptográfica de trabalho.
+Horário observado UTC não posterior à criação GitHub, atraso máximo 60 s;
+não recicle identificador nem horário. Criar registro na assunção, retomada,
+mudança significativa de fase/progresso, nunca por polling. Edições,
+duplicatas, timestamps futuros, autoria divergente, evento fora da tentativa,
+histórico incompleto e conflitos ficam unknown. Não editar históricos. O
+modelo é conservador: qualquer evento estruturado inválido na janela lida
+pode tornar a tentativa inteira desconhecida; exigirá reconciliação posterior.
+Não interpreta prosa livre como evidência, nem usa identidade GitHub como
+autenticação independente de chat.
+
+O único vínculo de CI nesta etapa é PR+SHA explicitamente declarados;
+confere head/repo pela API e checks do SHA exato. "Checks encerrados" não
+é êxito nem certificação. Sem vínculo ou resposta completa fica unknown.
+Não inferir atividade de commits/PRs não vinculados, nem coletar logs,
+prompts, conversas, comandos, tokens, identificadores privados ou detalhes
+brutos. Uma dependência ausente do inventário é declarada, não verificada.
+
+Limites: intervalo operacional futuro 30–60 s, no máximo 8 issues/observação
+(overflow explicito sem fanout, até 256 linhas administrativas). Usa a
+leitura existente issue + páginas por total + revalidação, teto de 100
+comentários (3–4 chamadas/issue); CI opcional mais 2 chamadas/issue, apenas
+em checkpoint recente. Teto adicional teórico 48 chamadas, janela global
+12 s para as consultas adicionais, sem retry e sem fallback pesado;
+timeout/overflow retornam unknown. Não há paginação ilimitada dos checks:
+mais de 100 ou discrepância no total retornam unknown; não altera
+`native_checks` nem os gates do #557. Contagem e latência reais deverão ser
+medidas numa janela autorizada, não implicitamente certificadas por fixtures.
+Latência ideal de detecção: intervalo 30–60 s mais tempo de coleta (até 12 s
+adicionais) e polling UI até 5 s; não é SLA. TTL da evidência checkpoint
+120 s desde horário declarado, nunca desde polling; CI 60 s desde consulta.
+Snapshot geral conserva sua validade de fila; navegador invalida separadamente
+a cada segundo, mostra fase e checkpoint expirados como históricos. Uma
+ausência de checkpoint não autoriza reiniciar, despachar, alertar ou executar.
+Nenhuma nova integração Zabbix, AGT/workspace ou acesso a sessões privadas.
+
+Validação offline: `python3 -B -m unittest discover -s tests -p test_manual_presence_559.py -v`,
+`test_orchestrator_mgmt.py`, `test_execution_health_552.py`,
+`test_orchestrator_token_budget.py`, `test_github_orchestrator.py` e
+`node --test tests/test_orchestrator_mgmt_ui.cjs`. Não constitui homologação
+do runtime, da latência de API ou do layout real em desktop/mobile.

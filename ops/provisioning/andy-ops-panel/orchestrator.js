@@ -116,6 +116,27 @@
         }));
     else execution.append(node("p","Heartbeat individual: desconhecido; nenhuma evidência por tentativa disponível."));
     execution.append(node("p","Heartbeat não prova progresso, conclusão nem autorização de reexecução."));
+    if (d.manual_presence) {
+      const manual = section("Atividade manual — evidência GitHub");
+      const m = d.manual_presence;
+      const why = {unbound:"Sem vínculo",incomplete:"Coleta incompleta",invalid_event:"Evento inválido/editado",
+        conflict:"Vínculo em conflito",expired:"Checkpoint expirado",checkpoint:"Checkpoint GitHub"};
+      const phases = {progress:"Progresso declarado",waiting_ci:"Espera por CI declarada",waiting_dependency:"Espera por dependência declarada"};
+      const ci = {pending:"CI pendente/em curso",completed:"Checks encerrados (não certificação)",unknown};
+      if (m.status !== "ok") manual.append(node("p",m.status === "overflow" ? "Limite de coleta excedido; atividade não confirmada." : "Fonte manual indisponível."));
+      if (m.rows.length) table(manual,["Chamado","Estado administrativo","Tentativa","Atividade observada","Fase / dependência","Último checkpoint","Saúde do chat","CI"],m.rows.map(r => {
+        const fresh = r.activity === "recent" && Date.parse(r.valid_until) > Date.now();
+        const ciFresh = Date.parse(r.ci_valid_until) > Date.now();
+        const age = r.checkpoint_at ? Math.max(0,Math.floor((Date.now()-Date.parse(r.checkpoint_at))/1000)) : null;
+        const checkpoint = r.checkpoint_at ? r.checkpoint_at + " · " + age + " s · #" + r.comment_id : unknown;
+        const dep = r.dependency ? " · #" + r.dependency + " (" + (r.dependency_state || "estado não confirmado") + ")" : "";
+        return [issue(r.issue),"Em execução",r.attempt,fresh ? "Evidência recente" : "Não confirmado · " + (why[r.reason] || unknown),
+          r.phase ? (fresh ? "" : "Histórico: ") + (phases[r.phase] || unknown) + dep : unknown,
+          (fresh ? "" : "Histórico: ") + checkpoint,unknown,ciFresh ? ci[r.ci] || unknown : unknown];
+      }));
+      else manual.append(node("p",m.status === "ok" ? "Nenhum chamado em execução observado." : "Inventário indisponível."));
+      manual.append(node("p","Checkpoint não é heartbeat, prova de identidade ou autorização de intervenção. CI separado da saúde do chat."));
+    }
     const events = section("Coleta, bloqueios e últimas devolutivas");
     events.append(node("p","Última coleta: " + text(d.last_poll?.at) + " · " + text(d.last_poll?.outcome)));
     events.append(node("p","Motivo detalhado de espera/bloqueio: desconhecido (não publicado pelo produtor)."));
@@ -180,6 +201,15 @@
       budget = {...budget,quota:{status:"unknown",source:budget.quota.source,windows:[]}};
       changed = true;
     }
-    if (changed) render({...current,execution_health:rows,budget});
+    let manual = current.manual_presence;
+    if (manual?.rows.some(r => (r.activity === "recent" && Date.parse(r.valid_until) <= now) ||
+                                (r.ci !== "unknown" && Date.parse(r.ci_valid_until) <= now))) {
+      manual = {...manual,rows:manual.rows.map(r => ({
+        ...r,...(r.activity === "recent" && Date.parse(r.valid_until) <= now ? {activity:"unknown",reason:"expired"} : {}),
+        ...(r.ci !== "unknown" && Date.parse(r.ci_valid_until) <= now ? {ci:"unknown",ci_valid_until:null} : {})
+      }))};
+      changed = true;
+    }
+    if (changed) render({...current,execution_health:rows,budget,...(manual ? {manual_presence:manual} : {})});
   },1000);
 })();
