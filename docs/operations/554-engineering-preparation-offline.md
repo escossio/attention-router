@@ -151,3 +151,60 @@ candidato, identidade/topologia/reached/spend, contrato privado, checks
 exatos, adapter de confinamento e autorização específica. Não ampliar
 concorrência real. Live continuity da execução governada tem prioridade;
 aceleração histórica de conversas não é escopo e não deve alterar cursores.
+
+## Terceira rodada (decisão 8049625271; parecer 8048498825)
+
+Candidato #563, pai ad6ec29f66d26f53d1108c96fbcb041de6040fd8; base
+experimental #562 7026e45b99745b08dbc2954aecdd089e5fcc2a28. Sem
+alteração em arquivos próprios do #553.
+
+- A seleção de checks recebe inventário completo #557, formato REST;
+  GitHub.engineering_inventory reutiliza _native_check_inventory.
+  Comparação casefold dos nomes reconhecidos, SHA/App/id exatos, rejeita
+  duplicatas mesmo por case, ausência dos oito gates e impact, falhas de
+  contextos reconhecidos e inconsistência do total. Auxiliares desconhecidos
+  não conferem autorização. Teste com duas páginas e varredura repetida.
+  Ainda é necessário vincular a política de proteção/rules efetivamente
+  vigente e certificação PR/main à futura via operacional; não há chamada
+  do GitHub real pelo supervisor offline.
+- Tick supervisiona todos os slots apesar de falha individual ou ledger
+  órfão, acumula falhas e fecha novas admissões; cada slot só renova se
+  sua guarda, identidade e orçamento continuam válidos. WAL anterior ao
+  launch permite recuperar move confirmado sem lançar; reserva anterior
+  à claim fica explicitamente unclaimed_hold com prova de fronteira,
+  preservada para reconciliação auditada. Um launch incerto só pode
+  devolver se adapter apresentar cleanup com identidade persistida e fence,
+  nunca por mera ausência. Nenhum contador zero inferido; hold permanece.
+  Estado Fila de execução sem claim não é devolvido por autoridade inventada.
+- engineering_containment.EngineeringFixtureRunner usa o confinamento
+  existente em namespace andy-eng distinto; limitado a job FIXO sintético,
+  checkout SHA limpo verificado, nenhuma execução de ferramenta de
+  engenharia, auth, shell de chamado ou Codex. CPU/mem/PIDs configurados
+  e comparados com cpu.max/memory.max/pids.max; systemd RuntimeMax e
+  loop de lease no worker independente do supervisor; fence/boot/unit/
+  invocation/kernel e cleanup via recibo nativo. Sem CLI operacional:
+  opt-in de fixture segregada root/systemd exclusivamente, jamais AGT
+  produtivo. As flags de isolamento são intenção do envelope, não prova de
+  que credenciais e rede estariam protegidas para uma ferramenta arbitrária.
+  A rota de checkout e ferramentas de engenharia REAL (namespace estéril,
+  credencial confinada, montagem de workspace e prova de utilização)
+  ainda não está implementada. Não utilizar o fixture como agent runner.
+- Testes locais: 23 supervisor (6 novos), 6 adapter (novos), 15 preparação,
+  65 documental = 109 PASS. 9 testes systemd históricos skip; novo teste
+  físico opt-in skip, ambiente UID não root, PID 1 não systemd e cgroup
+  não gravável. Nenhuma evidência de contenção física produzida. Sem
+  novo ensaio de inferência. A prova física é impedimento material.
+
+### Recuperação do observador após boot (plano, não execução)
+
+Auditoria constatou boot em agt-operational.target, timer
+andy-orchestrator-queue.timer enabled mas inactive/dead; serviço configurado
+com --observe-queue-once. Em decisão separada verificar dependência de
+target/ordering, timer NextElapse e unit status, confirmar versão/árvore
+certificada e preservar serviço MGMT. Se autorizado, restaurar SOMENTE
+observação de fila e reler journal/Status (não lançar agente). Não ativar
+daemon de engenharia nem rearmar piloto; rollback para estado anterior se
+observação falhar, sem modificar serviços de CI ou outros monitores.
+O observador de fila não prova despacho. Sentinela real requer decisão
+distinta, certificar oito checks por SHA/App, conta/topologia/reached/spend,
+envelope, identidade/cleanup físico e adapter de engenharia completo.

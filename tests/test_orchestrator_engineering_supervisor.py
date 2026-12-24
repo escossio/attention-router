@@ -51,10 +51,15 @@ class TestSupervisor(unittest.TestCase):
         self.p=policy()
         self.specs={}
         self.wire=result()
-        self.checks=lambda sha:[dict(name=n,id=i+1,sha=sha,app=app,status="completed",conclusion="success")
-                               for i,(n,app) in enumerate(m.NATIVE_CHECKS.items())]
+        self.checks=lambda sha:self.inventory(sha)
         self.restart()
         self.addCleanup(lambda:self.j.close())
+
+    @staticmethod
+    def inventory(sha):
+        runs=[dict(name=n.lower(),id=i+1,head_sha=sha,app={"id":app},status="completed",conclusion="success")
+              for i,(n,app) in enumerate(m.NATIVE_CHECKS.items())]
+        return {"total_count":len(runs),"check_runs":runs}
 
     def restart(self):
         if hasattr(self,"j"): self.j.close()
@@ -214,4 +219,79 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(rec["lease"],self.now+6)
         self.runner.inspect=lambda identity,fence:{**identity,"boot":"different"}
         with self.assertRaises(m.Blocked): self.sup.tick()
+        self.assertEqual(len(self.runner.launches),1)
+
+    def test_one_slot_failure_does_not_skip_other_renewal(self):
+        self.add(600); self.add(601); self.restart(); self.sup.tick()
+        victim=self.runner.launches[0]
+        inspect=self.runner.inspect
+        self.runner.inspect=lambda identity,fence:None if fence==victim else inspect(identity,fence)
+        self.now+=1
+        with self.assertRaises(m.Blocked): self.sup.tick()
+        self.assertEqual(self.runner.renewals[-1][0],self.runner.launches[1])
+        self.assertEqual(len(self.runner.launches),2)
+
+    def test_orphan_does_not_skip_existing_slot(self):
+        self.add(600); self.restart(); self.sup.tick()
+        self.assertEqual(self.budget.admit(999,"a","1","documentary",self.ctl.read_quota()),"admitted")
+        with self.assertRaises(m.Blocked): self.sup.tick()
+        self.assertEqual(self.runner.renewals[-1][0],self.runner.launches[0])
+
+    def test_move_crash_exact_claim_readback_returns_without_launch(self):
+        self.add(600); self.restart(); self.gh.failure="move"
+        with self.assertRaises(RuntimeError): self.sup.tick()
+        self.assertFalse(self.runner.launches)
+        self.gh.failure=None; self.restart()
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1],m.AUDIT)
+        self.assertEqual(len(self.gh.comments[600]),3)
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"],1)
+        self.assertFalse(self.runner.launches)
+
+    def test_reserve_wal_crash_retains_positive_no_claim_boundary(self):
+        self.add(600); self.restart()
+        admit=self.budget.admit
+        def crash(*a,**kw):
+            self.assertEqual(admit(*a,**kw),"admitted")
+            raise RuntimeError("lost commit acknowledgement")
+        self.budget.admit=crash
+        with self.assertRaises(RuntimeError): self.sup.tick()
+        self.restart()
+        with self.assertRaises(m.Blocked): self.sup.tick()
+        rec=next(iter(self.j.data.values()))
+        self.assertEqual(rec["phase"],"unclaimed_hold")
+        self.assertEqual(rec["boundary_proof"],"no_claim_or_launch_intent")
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"],1)
+        self.assertFalse(self.gh.writes)
+
+    def test_complete_paginated_inventory_and_case_ambiguity(self):
+        data=self.inventory(SHA)
+        data["check_runs"].extend(dict(name="aux",id=i,head_sha=SHA,app={"id":999},
+             status="completed",conclusion="skipped") for i in range(100,205))
+        data["total_count"]=len(data["check_runs"])
+        calls=[]
+        def get(path):
+            calls.append(path)
+            if "check-suites" in path:
+                return {"total_count":2,"check_suites":[{"id":1}]}
+            page=int(path.rsplit("=",1)[-1])
+            return {"total_count":data["total_count"],"check_runs":data["check_runs"][(page-1)*100:page*100]}
+        inv=m.GitHub._native_check_inventory(None,SHA,get)
+        selected=m.engineering_check_receipts(SHA,inv)
+        self.assertIn("analyze (python)",selected)
+        self.assertEqual(sum("check-runs" in p for p in calls),4)
+        inv["check_runs"].append(dict(name="Analyze (Python)",id=999,head_sha=SHA,
+                     app={"id":15368},status="completed",conclusion="success"))
+        inv["total_count"]+=1
+        with self.assertRaises(m.Blocked): m.engineering_check_receipts(SHA,inv)
+
+    def test_uncertain_start_positive_cleanup_proof_returns_held(self):
+        self.add(600); self.runner.fail_start=True; self.restart()
+        with self.assertRaises(RuntimeError): self.sup.tick()
+        self.restart()
+        self.runner.recover=lambda fence:dict(fence=fence,cleanup_confirmed=True,
+                   unit="fixture",boot="fake",invocation="fake",kernel=[1,2])
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1],m.AUDIT)
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"],1)
         self.assertEqual(len(self.runner.launches),1)

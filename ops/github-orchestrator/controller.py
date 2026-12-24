@@ -260,6 +260,14 @@ class GitHub:
                     raise Blocked("native_check_inventory_drift")
             return first
 
+    def engineering_inventory(self, sha):
+        """#557 bounded complete REST inventory (read-only, not an authorization)."""
+        if not SHA.fullmatch(sha):
+            raise Blocked("engineering_checks_sha")
+        return self._native_check_inventory(sha, lambda path: json.loads(
+            cmd(["gh", "api", f"repos/{self.repo}/{path}"])))
+
+
     def native_checks(self, sha, pilot=None):
         if pilot:
             with command_window(time.monotonic() + 30):
@@ -1455,6 +1463,44 @@ class Controller:
         return "idle"
 
 
+def engineering_check_receipts(sha, payload):
+    """Select strict eight gates from the complete #557 inventory.
+
+    Known aliases differ only in ASCII case. Nonpolicy auxiliary runs do not
+    grant authority; recognized optional contexts must pass if present.
+    """
+    expected = {name.casefold():app for name,app in NATIVE_CHECKS.items()}
+    required = {"python-tests","transport-tests","docker-build","secret-scan",
+                "analyze (python)","analyze (javascript-typescript)",
+                "distributed-postgres","distributed-python","impact"}
+    if (not isinstance(payload,dict) or not isinstance(payload.get("check_runs"),list)
+            or type(payload.get("total_count")) is not int
+            or payload["total_count"] != len(payload["check_runs"])
+            or not 0 <= payload["total_count"] <= 500):
+        raise Blocked("engineering_checks_incomplete")
+    seen, ids = {}, set()
+    for row in payload["check_runs"]:
+        if not isinstance(row,dict):
+            raise Blocked("engineering_checks_invalid")
+        name, cid = row.get("name"), row.get("id")
+        app = row.get("app")
+        if (not isinstance(name,str) or not name or type(cid) is not int or cid < 1
+                or cid in ids or row.get("head_sha") != sha or not isinstance(app,dict)
+                or type(app.get("id")) is not int or app["id"] < 1):
+            raise Blocked("engineering_checks_identity")
+        ids.add(cid)
+        key = name.casefold()
+        if key not in expected:
+            continue
+        if (key in seen or app["id"] != expected[key]
+                or row.get("status") != "completed" or row.get("conclusion") != "success"):
+            raise Blocked("engineering_checks_invalid")
+        seen[key] = cid
+    if not required <= set(seen):
+        raise Blocked("engineering_checks_incomplete")
+    return seen
+
+
 class EngineeringSupervisor:
     """Inactive multi-slot candidate using the controller's exclusive Journal.
 
@@ -1502,26 +1548,7 @@ class EngineeringSupervisor:
             raise Blocked("engineering_ineligible")
         # A complete exact-SHA/App inventory is required from the candidate
         # verifier; offline only. The real #557 adapter remains unconnected.
-        required = {"python-tests","transport-tests","docker-build","secret-scan",
-                    "Analyze (python)","Analyze (javascript-typescript)",
-                    "distributed-postgres","distributed-python"}
-        receipts = self.checks(spec["sha"])
-        if not isinstance(receipts,list):
-            raise Blocked("engineering_checks_unknown")
-        seen = set()
-        ids = set()
-        for check in receipts:
-            name = check.get("name")
-            cid = check.get("id")
-            if (name not in NATIVE_CHECKS or name in seen or type(cid) is not int
-                    or cid < 1 or cid in ids or check.get("sha") != spec["sha"]
-                    or check.get("app") != NATIVE_CHECKS[name]
-                    or check.get("status") != "completed" or check.get("conclusion") != "success"):
-                raise Blocked("engineering_checks_invalid")
-            seen.add(name)
-            ids.add(cid)
-        if not required.issubset(seen):
-            raise Blocked("engineering_checks_incomplete")
+        engineering_check_receipts(spec["sha"], self.checks(spec["sha"]))
         owner = self.ctl.c["authority"]
         approval_id = spec["approval_id"]
         exact = [c for c in comments if c["id"] == approval_id
@@ -1741,11 +1768,45 @@ class EngineeringSupervisor:
                 if self.j.data[key]["phase"] == "running":
                     self.save(key,"recovery")
                 raise
+        elif phase == "unclaimed_hold":
+            raise Blocked("engineering_unclaimed_budget_hold")
         elif phase not in ("done","denied"):
             # Restart/uncertain launch: never start again. Only bound identity
             # may be cleaned; unknown usage retains Budget indefinitely.
-            self.save(key,"recovery")
+            self.save(key,"recovery",recovery_from=r.get("recovery_from",phase))
             if not r.get("identity"):
+                # WAL phase positively proves no launch at these boundaries.
+                # Preserve Budget hold; never mark usage zero or release it.
+                origin = r.get("recovery_from",phase)
+                if origin == "launch_attempted" and callable(getattr(self.runner,"recover",None)):
+                    proof = self.runner.recover(r["attempt"])
+                    if (not isinstance(proof,dict) or proof.get("fence") != r["attempt"]
+                            or proof.get("cleanup_confirmed") is not True
+                            or any(not isinstance(proof.get(k),str) or not proof[k]
+                                   for k in ("unit","boot","invocation"))
+                            or not isinstance(proof.get("kernel"),list) or len(proof["kernel"]) != 2):
+                        raise Blocked("engineering_recovery_cleanup_unconfirmed")
+                    self.save(key,"terminal",outcome="blocked_or_failed",usage={},
+                              cleanup_confirmed=True,thread=None,turn=None,recovery_proof=proof)
+                    return self.settle(key,self.j.data[key])
+                if origin in ("reserve_intent","reserved","claim_attempted","move_attempted"):
+                    item,status = self.ctl.read_items().get(r["number"],(None,None))
+                    issue,comments = self.gh.issue(r["number"])
+                    owner = self.ctl.c["authority"]
+                    marked = [c for c in comments if c.get("body") == r["marker"]
+                              and c["user"]["login"] == owner]
+                    if item != r["item"] or issue.get("state") != "open" or issue.get("assignees"):
+                        raise Blocked("engineering_reconciliation_required")
+                    if any(c["id"] > r["approval_id"] and c not in marked for c in comments):
+                        raise Blocked("engineering_reconciliation_conflict")
+                    if status == RUN and len(marked) == 1 and origin == "move_attempted":
+                        self.save(key,"terminal",outcome="blocked_or_failed",usage={},
+                                  cleanup_confirmed=True,thread=None,turn=None,
+                                  boundary_proof="no_launch_intent_confirmed_claim")
+                        return self.settle(key,self.j.data[key])
+                    if status == QUEUE and not marked and origin in ("reserve_intent","reserved"):
+                        self.save(key,"unclaimed_hold",boundary_proof="no_claim_or_launch_intent")
+                        raise Blocked("engineering_unclaimed_budget_hold")
                 raise Blocked("engineering_reconciliation_required")
             if self.runner.cleanup(r["identity"],r["attempt"]) is not True:
                 raise Blocked("engineering_cleanup_uncertain")
@@ -1756,14 +1817,25 @@ class EngineeringSupervisor:
     def tick(self):
         # Detect reserve without WAL (foreign/legacy or orphan), without
         # deleting evidence. A WAL with an unconfirmed reservation is held.
-        rows = self.budget_rows()
-        known = {f"{r['number']}/{r['run_id']}/{r['attempt']}" for r in self.j.data.values()
-                 if r.get("kind") == "engineering"}
-        if any(k not in known and r["phase"] != "settled" for k,r in rows.items()):
-            raise Blocked("engineering_orphan_reservation")
+        errors = []
+        try:
+            rows = self.budget_rows()
+            known = {f"{r['number']}/{r['run_id']}/{r['attempt']}" for r in self.j.data.values()
+                     if r.get("kind") == "engineering"}
+            if any(k not in known and r["phase"] != "settled" for k,r in rows.items()):
+                errors.append(Blocked("engineering_orphan_reservation"))
+        except Exception as exc:
+            errors.append(exc)
+        # Do not let failure of one slot suppress supervision of the others.
+        # Never renew a slot whose own authority/lease cannot be verified.
         for key,r in list(self.j.data.items()):
             if r.get("kind") == "engineering":
-                self.advance(key,r)
+                try:
+                    self.advance(key,r)
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise errors[0]
         if any(r.get("phase") not in ("running","done","denied")
                or (r.get("phase") == "done" and r.get("budget_status") != "settled")
                for r in self.j.data.values() if r.get("kind") == "engineering"):

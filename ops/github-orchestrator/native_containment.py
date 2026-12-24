@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-NAME = re.compile(r"andy-doc-[0-9a-f]{32}")
+NAME = re.compile(r"andy-(?:doc|eng)-[0-9a-f]{32}")
 HEX = re.compile(r"[0-9a-f]{32}")
 CGROOT = Path("/sys/fs/cgroup")
 BOOT = Path("/proc/sys/kernel/random/boot_id")
@@ -57,6 +57,32 @@ def private_attempt(root):
 
 def unit_for(root):
     return root.name + ".service"
+
+
+def description(root):
+    return ("Andy engineering fixture " if root.name.startswith("andy-eng-")
+            else "Andy documentary ") + root.name
+
+
+def engineering_limits(job):
+    """Only fixed, no-provider engineering fixture; no arbitrary executable."""
+    if set(job) != {"mode","cpu","memory_bytes","pids"} or job["mode"] != "engineering_fixture":
+        raise ContainmentError("engineering_fixture_job_invalid")
+    if (type(job["cpu"]) is not int or not 1 <= job["cpu"] <= 1
+            or type(job["memory_bytes"]) is not int or not 16*1024**2 <= job["memory_bytes"] <= 2*1024**3
+            or type(job["pids"]) is not int or not 4 <= job["pids"] <= 96):
+        raise ContainmentError("engineering_fixture_limits")
+    return {"cpu":job["cpu"],"memory_bytes":job["memory_bytes"],"pids":job["pids"]}
+
+
+def verify_effective_limits(root, limits):
+    cg = CGROOT / cg_for(root).lstrip("/")
+    cpu = (cg / "cpu.max").read_text().split()
+    if (len(cpu) != 2 or not all(x.isdecimal() for x in cpu)
+            or int(cpu[1]) <= 0 or int(cpu[0]) != limits["cpu"] * int(cpu[1])
+            or (cg / "memory.max").read_text().strip() != str(limits["memory_bytes"])
+            or (cg / "pids.max").read_text().strip() != str(limits["pids"])):
+        raise ContainmentError("engineering_effective_limits_mismatch")
 
 
 def cg_for(root):
@@ -112,7 +138,7 @@ def verify_bound(root, bound, info):
             or info is None or info["Id"] != rec["unit"]
             or info["InvocationID"] != bound["invocation"]
             or info["ControlGroup"] != rec["cgroup"]
-            or info["Description"] != "Andy documentary " + root.name
+            or info["Description"] != description(root)
             or info["KillMode"] != "control-group" or info["SendSIGKILL"] != "yes"
             or info["Restart"] != "no" or info["Delegate"] != "no"
             or info["RuntimeMaxUSec"] != rec["runtime_property"]
@@ -127,6 +153,8 @@ def observe_binding(root, bound, info):
     try:
         from linux_processes import process_identity
         verify_bound(root, bound, info)
+        if root.name.startswith("andy-eng-"):
+            verify_effective_limits(root, engineering_limits(load(root / "unit-job.json")))
         identity = process_identity(int(info["MainPID"]))
         if identity["boot"] != bound["intent"]["boot"]:
             return None
@@ -218,6 +246,20 @@ def start(root, seconds, job, guard=None):
         raise ContainmentError("invalid_containment_window")
     if (root / "unit-intent.json").exists() or show(root) is not None or kernel_identity(cg_for(root)):
         raise ContainmentError("attempt_reuse")
+    is_engineering = root.name.startswith("andy-eng-")
+    if is_engineering:
+        limits = engineering_limits(job)
+        resource_properties = ["--property=CPUQuota="+str(limits["cpu"]*100)+"%",
+                               "--property=MemoryMax="+str(limits["memory_bytes"]),
+                               "--property=TasksMax="+str(limits["pids"]),
+                               "--property=PrivateNetwork=yes","--property=PrivateTmp=yes",
+                               "--property=ProtectSystem=strict","--property=ProtectHome=yes",
+                               "--property=ReadWritePaths="+str(root),
+                               "--property=NoNewPrivileges=yes"]
+    else:
+        if job.get("mode") == "engineering_fixture":
+            raise ContainmentError("engineering_fixture_wrong_namespace")
+        resource_properties = ["--property=MemoryMax=5G","--property=TasksMax=256"]
     runtime = seconds - STOP_SECONDS
     # systemctl renders whole minutes using min notation, so preserve the exact
     # expected representation independently of the configured number of seconds.
@@ -232,13 +274,13 @@ def start(root, seconds, job, guard=None):
     log = root / "unit-private.log"
     log.touch(mode=0o600, exist_ok=False)
     result = command(["/usr/bin/systemd-run", "--quiet", "--no-block", "--collect",
-                      "--unit="+record["unit"], "--description=Andy documentary "+root.name,
+                      "--unit="+record["unit"], "--description="+description(root),
                       "--property=Type=exec", "--property=ExitType=main",
                       "--property=RuntimeMaxSec="+str(runtime),
                       "--property=TimeoutStartSec=2s", "--property=TimeoutStopSec=2s",
                       "--property=KillMode=control-group", "--property=SendSIGKILL=yes",
                       "--property=Restart=no", "--property=Delegate=no",
-                      "--property=MemoryMax=5G", "--property=TasksMax=256",
+                      *resource_properties,
                       "--property=LimitCORE=0", "--property=StandardOutput=append:"+str(log),
                       "--property=StandardError=append:"+str(log),
                       "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C",
@@ -255,6 +297,8 @@ def start(root, seconds, job, guard=None):
             bound = {"intent": record, "invocation": info["InvocationID"], "kernel": identity}
             verify_bound(root, bound, info)
             atomic(root / "unit-bound.json", bound)
+            if is_engineering:
+                verify_effective_limits(root, limits)
             if guard is not None:
                 identity = observe_binding(root, bound, info)
                 notify_observation(guard, identity, "present" if identity else "unknown")
@@ -263,10 +307,14 @@ def start(root, seconds, job, guard=None):
     raise ContainmentError("transient_identity_not_bound")
 
 
-def renew(root, bound, guard=None):
+def renew(root, bound, guard=None, *, max_seconds=LEASE_SECONDS):
     info = show(root)
     verify_bound(root, bound, info)
-    expiry = min(bound["intent"]["deadline"]-STOP_SECONDS, time.monotonic()+LEASE_SECONDS)
+    if root.name.startswith("andy-eng-"):
+        verify_effective_limits(root, engineering_limits(load(root / "unit-job.json")))
+    if type(max_seconds) not in (int,float) or not 0 < max_seconds <= LEASE_SECONDS:
+        raise ContainmentError("invalid_lease_interval")
+    expiry = min(bound["intent"]["deadline"]-STOP_SECONDS, time.monotonic()+max_seconds)
     if expiry <= time.monotonic():
         raise ContainmentError("lease_expired")
     atomic(root / "unit-lease.json", {"invocation": bound["invocation"], "expires": expiry})
@@ -378,11 +426,21 @@ def worker(root):
     bound = load(root / "unit-bound.json")
     lease_check(root, bound)
     job = load(root / "unit-job.json")
+    if root.name.startswith("andy-eng-") and job.get("mode") != "engineering_fixture":
+        raise ContainmentError("engineering_fixture_job_invalid")
     if job["mode"] == "native":
         from native_harness import run_candidate
         remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
         result = run_candidate(root, job["dedicated"], job["context"], remaining,
                                lambda: lease_check(root, bound))
+    elif job["mode"] == "engineering_fixture" and root.name.startswith("andy-eng-"):
+        # No agent, auth, provider, user commands or checkout access.
+        # Independent process checks lease even if controller disappears.
+        engineering_limits(job)
+        atomic(root / "fixture-ready.json", {"attempt":root.name,"fixture_only":True})
+        while True:
+            lease_check(root, bound)
+            time.sleep(.05)
     elif job["mode"] == "synthetic":
         # Fixed test payload, no provider and no service outside this unit.
         import signal
