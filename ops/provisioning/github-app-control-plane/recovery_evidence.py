@@ -14,6 +14,62 @@ from merged_main_evidence import validate, EvidenceError
 from terminal_recovery import canonical, digest, require
 
 
+def bounded_check_inventory(read, sha):
+    def suite_count():
+        block = read(f"commits/{sha}/check-suites?per_page=1&page=1", "recovery_suite_count")
+        count, batch = block["total_count"], block["check_suites"]
+        require(type(count) is int and 0 <= count <= 1000
+                and isinstance(batch,list) and len(batch) == min(1,count), "RECOVERY_SUITE_LIMIT")
+        return count
+
+    def sweep():
+        rows, seen, total = [], set(), None
+        for page in range(1,7):
+            data = read(f"commits/{sha}/check-runs?filter=all&per_page=100&page={page}",
+                        "recovery_inventory")
+            count, batch = data["total_count"], data["check_runs"]
+            require(type(count) is int and 0 <= count <= 500
+                    and (total is None or total == count), "RECOVERY_INVENTORY_LIMIT_OR_DRIFT")
+            total = count
+            require(isinstance(batch,list) and len(batch) == min(100,total-len(rows)),
+                    "RECOVERY_INVENTORY_TRUNCATED")
+            for row in batch:
+                ident = row["id"]
+                require(type(ident) is int and ident > 0 and ident not in seen
+                        and row["head_sha"] == sha and type(row["app"]["id"]) is int
+                        and row["app"]["id"] > 0 and isinstance(row["name"],str)
+                        and bool(row["name"]) and isinstance(row["status"],str)
+                        and "conclusion" in row, "RECOVERY_INVENTORY_DUPLICATE_OR_DRIFT")
+                seen.add(ident)
+                rows.append(row)
+            if len(batch) < 100:
+                return rows
+        raise Uncertain("RECOVERY_INVENTORY_LIMIT")
+
+    suites = suite_count()
+    rows = sweep()
+    require(not rows or suites > 0, "RECOVERY_SUITE_COUNT_CONTRADICTION")
+    require(suite_count() == suites, "RECOVERY_SUITE_COUNT_DRIFT")
+    if len(rows) >= 100:
+        require(sweep() == rows and suite_count() == suites, "RECOVERY_INVENTORY_DRIFT")
+    return rows
+
+
+def prospective_inventory_empty(session, repo, sha, suite):
+    from terminal_recovery import REPO, SUITES
+    require(repo == REPO and suite in SUITES, "RECEIPT_IDENTITY")
+    deadline = time.monotonic() + 30
+
+    def read(path, source):
+        require(time.monotonic() < deadline, "RECOVERY_EVIDENCE_DEADLINE")
+        result = session.read(path, source)
+        require(time.monotonic() < deadline, "RECOVERY_EVIDENCE_DEADLINE")
+        return result
+
+    rows = bounded_check_inventory(read, sha)
+    return not any(row["name"].casefold() == SUITES[suite].casefold() for row in rows)
+
+
 class GithubRecovery:
     def __init__(self, session, pr_number):
         self.session = session
@@ -64,44 +120,7 @@ class GithubRecovery:
         read = budget_session.read
 
         def inventory(sha):
-            def suite_count():
-                block = read(f"commits/{sha}/check-suites?per_page=1&page=1", "recovery_suite_count")
-                count, batch = block["total_count"], block["check_suites"]
-                require(type(count) is int and 0 <= count <= 1000
-                        and isinstance(batch,list) and len(batch) == min(1,count), "RECOVERY_SUITE_LIMIT")
-                return count
-
-            def sweep():
-                rows, seen, total = [], set(), None
-                for page in range(1,7):
-                    data = read(f"commits/{sha}/check-runs?filter=all&per_page=100&page={page}",
-                                "recovery_inventory")
-                    count, batch = data["total_count"], data["check_runs"]
-                    require(type(count) is int and 0 <= count <= 500
-                            and (total is None or total == count), "RECOVERY_INVENTORY_LIMIT_OR_DRIFT")
-                    total = count
-                    require(isinstance(batch,list) and len(batch) == min(100,total-len(rows)),
-                            "RECOVERY_INVENTORY_TRUNCATED")
-                    for row in batch:
-                        ident = row["id"]
-                        require(type(ident) is int and ident > 0 and ident not in seen
-                                and row["head_sha"] == sha and type(row["app"]["id"]) is int
-                                and row["app"]["id"] > 0 and isinstance(row["name"],str)
-                                and bool(row["name"]) and isinstance(row["status"],str)
-                                and "conclusion" in row, "RECOVERY_INVENTORY_DUPLICATE_OR_DRIFT")
-                        seen.add(ident)
-                        rows.append(row)
-                    if len(batch) < 100:
-                        return rows
-                raise Uncertain("RECOVERY_INVENTORY_LIMIT")
-
-            suites = suite_count()
-            rows = sweep()
-            require(not rows or suites > 0, "RECOVERY_SUITE_COUNT_CONTRADICTION")
-            require(suite_count() == suites, "RECOVERY_SUITE_COUNT_DRIFT")
-            if len(rows) >= 100:
-                require(sweep() == rows and suite_count() == suites, "RECOVERY_INVENTORY_DRIFT")
-            return rows
+            return bounded_check_inventory(read, sha)
 
         def pairs(rules):
             values = set()

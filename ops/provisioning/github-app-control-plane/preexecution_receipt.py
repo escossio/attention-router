@@ -28,10 +28,12 @@ class PreexecutionJournal:
             require(acquired, "RECEIPT_BUSY")
             token = self._begin(repo,sha,suite,verified_empty_inventory)
             self._active = token
+            self.manager._receipt_occurrence = token
             try:
                 yield token
             finally:
                 self._active = None
+                self.manager._receipt_occurrence = None
 
     def _held(self, occurrence):
         require(self._active == occurrence, "RECEIPT_LOCK_REQUIRED")
@@ -159,3 +161,34 @@ class PreexecutionJournal:
             db.execute("UPDATE ci_preexecution_occurrences SET state='REFUSED' WHERE occurrence=?",
                        (occurrence,))
         return digest(proof)
+
+
+def prospective_attempt(manager, session, repo, sha, suite, create, dispatch):
+    """Inactive integrated entry: a future authorized manual occurrence.
+
+    session is the existing authenticated App session. No entry point nor
+    automatic authorization. create must return the server-assigned check ID;
+    dispatch is invoked only under the real main intent and continuous lock.
+    A verified refusal returns a receipt, not an invented terminal conclusion.
+    """
+    from ci_configuration import effective_preflight
+    from recovery_evidence import prospective_inventory_empty
+
+    journal = PreexecutionJournal(manager)
+    # Refuse invalid configuration before any new occurrence/claim/check.
+    effective_preflight(manager, repo, suite)
+    with journal.occurrence(repo, sha, suite,
+                            lambda r, h, s: prospective_inventory_empty(session,r,h,s)) as occurrence:
+        manager.manual_claim(repo, sha, suite)
+        check_id = create()
+        check = session.read(f"check-runs/{check_id}", "prospective_readback")
+        require(check.get("id") == check_id, "RECEIPT_CHECK_MISMATCH")
+        journal.bind(occurrence, check)
+        try:
+            effective_preflight(manager, repo, suite)
+        except Uncertain:
+            return "REFUSED", journal.refuse(occurrence)
+        journal.fence_dispatch(occurrence)
+        with manager.main_intent(repo, sha, suite):
+            manager.prospective_guard(repo, sha, suite)
+            return "DISPATCHED", dispatch(check_id)

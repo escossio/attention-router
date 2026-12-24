@@ -11,11 +11,11 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/provisioning/github-app-control-plane"))
-from ci_configuration import effective_preflight, bind_provisioned_config
+from ci_configuration import effective_preflight, bind_provisioned_config, profile_identity
 from ci_job_lifecycle import Lifecycle, Uncertain
 from recovery_evidence import GithubRecovery, LedgerProof
 from recovery_native import NativeRecovery
-from preexecution_receipt import PreexecutionJournal
+from preexecution_receipt import PreexecutionJournal, prospective_attempt
 from terminal_recovery import Authorization, APP, REPO, digest, verified_output
 import distributed_shadow_checks as shadow
 import distributed_postgres_check as pg
@@ -50,11 +50,11 @@ class Adapters(TestCase):
                 CREATE TABLE host_capabilities(host_id,capability);
                 INSERT INTO host_capabilities VALUES('ci01','ci-attention-router-python');
                 CREATE TABLE ci_group_admissions(repository,sha,suite);
-                CREATE TABLE ci_main_intents(repository,sha,suite);""")
+                CREATE TABLE ci_main_intents(repository,suite,sha,owner_pid,owner_start,owner_boot);""")
         with sqlite3.connect(self.queue) as db:
             db.executescript("""CREATE TABLE distributed_shadow_jobs (
                 id INTEGER PRIMARY KEY, repository, pr_number, head_sha, suite, state,
-                not_before INTEGER DEFAULT 0, phase, check_run_id, publication, lease_until,
+                not_before INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, phase, check_run_id, publication, lease_until,
                 created_at, updated_at, detail);
                 CREATE TABLE distributed_postgres_jobs (repository,head_sha);""")
         (self.path / "config").write_text(json.dumps({"workers":{"ci01":{"runner_sha256":"b"*64}}}))
@@ -67,10 +67,11 @@ class Adapters(TestCase):
     def test_shared_context_and_contention_remain_distinct(self):
         profile = self.path / "config"
         with patch.dict(os.environ, {"ANDY_CI_SUITE_CONFIG": ""}):
-            bind_provisioned_config(str(profile))
+            bind_provisioned_config(str(profile), source=lambda: profile_identity(profile))
             effective_preflight(self.manager, REPO, "python")
+            (self.path / "other").write_bytes(profile.read_bytes())
             with self.assertRaisesRegex(Uncertain, "CI_CONFIG_CONTEXT_MISMATCH"):
-                bind_provisioned_config(str(self.path / "other"))
+                bind_provisioned_config(str(self.path / "other"), source=lambda: profile_identity(profile))
         with sqlite3.connect(self.registry) as db:
             db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?)",
                        ("attention-router",self.sha,"python"))
@@ -232,6 +233,120 @@ class Adapters(TestCase):
             db.execute("INSERT INTO ci_group_admissions VALUES(?,?,?)",("attention-router",self.sha,"python"))
         with self.assertRaises(Uncertain):
             LedgerProof(self.manager)(bound)
+
+    def test_bounded_queue_makes_progress_past_invalid_front(self):
+        from datetime import datetime, timezone
+        clock = [1000000]
+        self.manager.clock = lambda: clock[0]
+        stamp = datetime.fromtimestamp(clock[0]-1000, timezone.utc).isoformat()
+        with sqlite3.connect(self.queue) as db:
+            db.executemany("INSERT INTO distributed_shadow_jobs(repository,pr_number,head_sha,suite,state,created_at) "
+                           "VALUES(?,?,?,?,?,?)",[(REPO,i,f"{i:040x}","python","PENDING",stamp)
+                                                 for i in range(130)])
+        good = f"{129:040x}"
+        calls=[]
+        def gate(repo,sha,suite):
+            calls.append(sha)
+            if sha != good:
+                raise Uncertain("CI_CONFIG_INVALID_OR_UNAVAILABLE")
+        self.assertEqual(self.manager.claim(1,preflight=gate),[])
+        clock[0] += 31
+        self.assertEqual(self.manager.claim(1,preflight=gate),[])
+        clock[0] += 31
+        job, = self.manager.claim(1,preflight=gate)
+        self.assertEqual(job["head_sha"],good)
+        self.assertLessEqual(len(calls),192)
+
+    def test_daemon_profile_identity_and_drift(self):
+        profile = self.path / "config"
+        official = profile_identity(profile)
+        other = self.path / "other"
+        other.write_bytes(profile.read_bytes())
+        with patch.dict(os.environ, {"ANDY_CI_SUITE_CONFIG": ""}):
+            with self.assertRaisesRegex(Uncertain, "CI_CONFIG_CONTEXT_MISMATCH"):
+                bind_provisioned_config(str(other), source=lambda: official)
+            bind_provisioned_config(None, source=lambda: official)
+            effective_preflight(self.manager, REPO, "python")
+            profile.write_text(json.dumps({"workers":{"ci01":{"runner_sha256":"c"*64}}}))
+            with self.assertRaisesRegex(Uncertain, "CI_CONFIG_CONTEXT_MISMATCH"):
+                effective_preflight(self.manager, REPO, "python")
+
+    def test_publication_reconciliation_when_registry_missing(self):
+        from datetime import datetime, timezone
+        stamp = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(dict(state="PASS", conclusion="success", title="fixture",
+                                  detail="receipt", deadline=int(self.manager.clock())+300))
+        with sqlite3.connect(self.queue) as db:
+            db.execute("INSERT INTO distributed_shadow_jobs(repository,pr_number,head_sha,suite,state,created_at,phase,check_run_id,publication) "
+                       "VALUES(?,?,?,?,?,?,?,?,?)",(REPO,1,self.sha,"python","FINALIZING",stamp,"publication",42,payload))
+            db.execute("INSERT INTO distributed_shadow_jobs(repository,pr_number,head_sha,suite,state,created_at) "
+                       "VALUES(?,?,?,?,?,?)",(REPO,2,"c"*40,"python","PENDING",stamp))
+        self.registry.unlink()
+        job, = self.manager.claim(2, preflight=Mock(side_effect=AssertionError("new admission")))
+        remote = dict(self.check,status="completed",conclusion="success",
+                      external_id=self.manager.external_id(job))
+        self.manager.request.return_value = (200,remote)
+        create, complete, execute = Mock(), Mock(), Mock()
+        with self.manager.exact_lock(REPO,self.sha,"python") as acquired:
+            self.assertTrue(acquired)
+            self.manager.run(job,name="distributed-python",authenticate=lambda:"fixture",current=lambda _:True,
+                             create=create,complete=complete,execute=execute)
+            self.manager.request.assert_not_called()
+        self.manager.clock = lambda: 10**10
+        job, = self.manager.claim(2)
+        self.manager.run(job,name="distributed-python",authenticate=lambda:"fixture",current=lambda _:True,
+                         create=create,complete=complete,execute=execute)
+        for effect in (create,complete,execute):
+            effect.assert_not_called()
+        with sqlite3.connect(self.queue) as db:
+            rows = db.execute("SELECT state,publication FROM distributed_shadow_jobs ORDER BY id").fetchall()
+        self.assertEqual(rows,[("PASS",None),("PENDING",None)])
+
+    def test_prospective_integrated_refusal_and_no_alternate_dispatch(self):
+        def read(path, source):
+            if "/check-suites?" in path:
+                return {"total_count":0,"check_suites":[]}
+            if "/check-runs?" in path:
+                return {"total_count":0,"check_runs":[]}
+            return dict(self.check,status="queued",conclusion=None)
+        session=Mock(read=Mock(side_effect=read))
+        outside=Lifecycle(self.queue,"distributed_shadow_jobs",Mock(),priority_prs=[])
+        def create():
+            with self.assertRaisesRegex(Uncertain, "PROSPECTIVE_OCCURRENCE_GUARD"):
+                outside.manual_claim(REPO,self.sha,"python")
+            with self.assertRaisesRegex(Uncertain, "PROSPECTIVE_OCCURRENCE_GUARD"):
+                with outside.main_intent(REPO,self.sha,"python"):
+                    self.fail("alternate intent")
+            (self.path / "config").unlink()
+            return 42
+        dispatch=Mock()
+        result=prospective_attempt(self.manager,session,REPO,self.sha,"python",create,dispatch)
+        self.assertEqual(result[0],"REFUSED")
+        dispatch.assert_not_called()
+        with self.assertRaisesRegex(Uncertain, "PROSPECTIVE_OCCURRENCE_GUARD"):
+            with self.manager.main_intent(REPO,self.sha,"python"):
+                self.fail("restart intent")
+
+    def test_prospective_integrated_fence_precedes_admission(self):
+        def read(path, source):
+            if "/check-suites?" in path:
+                return {"total_count":0,"check_suites":[]}
+            if "/check-runs?" in path:
+                return {"total_count":0,"check_runs":[]}
+            return dict(self.check,status="queued",conclusion=None)
+        session=Mock(read=Mock(side_effect=read))
+        def dispatch(check_id):
+            with sqlite3.connect(self.queue) as db:
+                self.assertEqual(db.execute("SELECT state FROM ci_preexecution_occurrences").fetchone(),
+                                 ("DISPATCH_FENCED",))
+            with sqlite3.connect(self.registry) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM ci_main_intents").fetchone(),(1,))
+            self.assertEqual(check_id,42)
+            return "fixture"
+        self.assertEqual(prospective_attempt(self.manager,session,REPO,self.sha,"python",lambda:42,dispatch),
+                         ("DISPATCHED","fixture"))
+        with self.assertRaisesRegex(Uncertain,"PROSPECTIVE_OCCURRENCE_GUARD"):
+            self.manager.prospective_guard(REPO,self.sha,"python")
 
     def test_api_owned_output_fields(self):
         result={"output":{"title":"pass","summary":"receipt"}}

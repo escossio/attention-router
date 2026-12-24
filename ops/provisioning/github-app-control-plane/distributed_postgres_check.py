@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
 from ci_job_lifecycle import Lifecycle, Uncertain, serve
-from ci_configuration import effective_preflight, bind_provisioned_config
+from ci_configuration import effective_preflight, manual_context
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -287,6 +287,7 @@ def execute_exact_sha(repo, pr_number, sha, *, merged_main=False, queued=None):
         if not acquired:
             return "REFUSED", "EXACT_SHA_SUITE_PUBLISHER_BUSY", None
         try:
+            manual_context(manager)
             return _execute_exact_sha(repo, pr_number, sha, merged_main=merged_main, queued=queued)
         except Uncertain as error:
             return "UNRECONCILED", str(error), None
@@ -341,6 +342,7 @@ def _execute_exact_sha(repo: str, pr_number: int, sha: str, *, merged_main: bool
     reprofiled = False
 
     def schedule(command):
+        lifecycle().prospective_guard(repo, sha, "postgres")
         return run_command(command) if queued is None else run_command(command, persistent=True)
 
     def deferred(result):
@@ -449,7 +451,7 @@ def main() -> None:
         daemon()
         return
     try:
-        bind_provisioned_config(args.suite_config)
+        manual_context(lifecycle(), args.suite_config)
     except Uncertain as error:
         print(f"PREFLIGHT=REFUSED {error}")
         raise SystemExit(1) from None

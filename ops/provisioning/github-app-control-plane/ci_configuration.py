@@ -1,9 +1,11 @@
 """Read-only configuration gate for explicit distributed CI."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 
 from ci_job_lifecycle import Uncertain
 
@@ -21,12 +23,69 @@ def require(condition, code):
         raise Uncertain(code)
 
 
+MAX_CONFIG = 1024 * 1024
+DAEMONS = ("andy-github-distributed-postgres", "andy-github-distributed-shadow-ci")
+
+
+def read_profile(path):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_CONFIG + 1)
+    require(len(raw) <= MAX_CONFIG, "CI_CONFIG_SIZE")
+    return raw
+
+
+def profile_identity(path):
+    try:
+        resolved = Path(path).resolve(strict=True)
+        require(resolved.is_absolute() and resolved.is_file(), "CI_CONFIG_PATH_NOT_ABSOLUTE")
+        return str(resolved), hashlib.sha256(read_profile(resolved)).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        raise Uncertain("CI_CONFIG_IDENTITY_UNAVAILABLE") from None
+
+
+def daemon_profile_identity():
+    """Read only the single required key; never emit private path or environment."""
+    def pid(unit):
+        result = subprocess.run(
+            ["systemctl", "show", "--property=MainPID", "--value", unit],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        value = int(result.stdout.strip())
+        require(value > 1, "CI_CONFIG_DAEMON_UNAVAILABLE")
+        return value
+
+    try:
+        observed = []
+        for unit in DAEMONS:
+            first = pid(unit)
+            stat = Path(f"/proc/{first}/stat").read_bytes()
+            with Path(f"/proc/{first}/environ").open("rb") as stream:
+                raw = stream.read(MAX_CONFIG + 1)
+            require(len(raw) <= MAX_CONFIG, "CI_CONFIG_DAEMON_UNAVAILABLE")
+            key = b"ANDY_CI_SUITE_CONFIG="
+            values = [item[len(key):] for item in raw.split(b"\0") if item.startswith(key)]
+            require(len(values) == 1 and values[0].startswith(b"/"), "CI_CONFIG_DAEMON_UNAVAILABLE")
+            identity = profile_identity(os.fsdecode(values[0]))
+            # Start time is stable even if mutable process accounting changes.
+            start = stat.rsplit(b")", 1)[1].split()[19]
+            require(pid(unit) == first and
+                    Path(f"/proc/{first}/stat").read_bytes().rsplit(b")", 1)[1].split()[19] == start,
+                    "CI_CONFIG_DAEMON_DRIFT")
+            observed.append(identity)
+        require(observed[0] == observed[1], "CI_CONFIG_DAEMON_DRIFT")
+        require(profile_identity(observed[0][0]) == observed[0], "CI_CONFIG_DAEMON_DRIFT")
+        return observed[0]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        raise Uncertain("CI_CONFIG_DAEMON_UNAVAILABLE") from None
+
+
 def check_config(path, project, suite, workers):
     """Pure configuration preflight; no SSH, registry mutations or claims."""
     try:
-        with Path(path).open("rb") as stream:
-            raw = stream.read(1024 * 1024 + 1)
-        require(len(raw) <= 1024 * 1024, "CI_CONFIG_SIZE")
+        raw = read_profile(path)
+        expected = os.getenv("ANDY_CI_VERIFIED_PROFILE_SHA256")
+        if expected:
+            require(hashlib.sha256(raw).hexdigest() == expected, "CI_CONFIG_CONTEXT_MISMATCH")
         config = json.loads(raw)
         require(bool(workers) and len(set(workers)) == len(workers), "CI_CONFIG_WORKERS")
         for host in workers:
@@ -80,17 +139,31 @@ def effective_preflight(manager, repository, suite):
     check_config(os.getenv("ANDY_CI_SUITE_CONFIG", ""), project, suite, workers)
 
 
-def bind_provisioned_config(path):
-    """Manual CLI may name the same provisioned profile used by the daemon.
+def bind_provisioned_config(path, *, source=daemon_profile_identity):
+    """Bind the manual context to both active, independently observed daemons.
 
-    Never override a configured context, infer a path, or synthesize a profile.
-    Deployment must provide this path through its approved configuration.
+    Caller-selected valid JSON is not an authority. No configured path is
+    guessed or silently replaced. The digest is checked again during preflight.
     """
-    if path is None:
-        return
     configured = os.getenv("ANDY_CI_SUITE_CONFIG")
-    candidate = Path(path)
-    require(candidate.is_absolute(), "CI_CONFIG_PATH_NOT_ABSOLUTE")
+    observed = source()
+    candidate = path or configured or observed[0]
+    require(candidate and Path(candidate).is_absolute(), "CI_CONFIG_PATH_NOT_ABSOLUTE")
+    supplied = profile_identity(candidate)
     if configured:
-        require(Path(configured).resolve() == candidate.resolve(), "CI_CONFIG_CONTEXT_MISMATCH")
-    os.environ["ANDY_CI_SUITE_CONFIG"] = str(candidate)
+        require(profile_identity(configured) == supplied, "CI_CONFIG_CONTEXT_MISMATCH")
+    require(supplied == observed, "CI_CONFIG_CONTEXT_MISMATCH")
+    os.environ["ANDY_CI_SUITE_CONFIG"] = supplied[0]
+    os.environ["ANDY_CI_VERIFIED_PROFILE_SHA256"] = supplied[1]
+
+
+def manual_context(manager, path=None):
+    """Preserve genuinely legacy deployments; fail closed on explicit mode."""
+    try:
+        explicit = manager.explicit_policy()
+    except (OSError, sqlite3.Error):
+        raise Uncertain("CI_CONFIG_REGISTRY_UNAVAILABLE") from None
+    if explicit:
+        bind_provisioned_config(path)
+    elif path is not None:
+        raise Uncertain("CI_CONFIG_UNEXPECTED_LEGACY_OVERRIDE")
