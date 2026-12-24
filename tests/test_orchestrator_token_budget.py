@@ -27,7 +27,7 @@ def contract(windows=None, account="synthetic"):
 def policy(slots=6, quota_contract=None):
     return dict(slots=slots, global_tokens=1000, task_tokens=200, epoch_start=NOW-1,
                 audit_margin_percent=10, classes={"documentary": {"tokens":100, "percent":5}},
-                quota_contract=quota_contract or contract())
+                quota_contract=quota_contract or contract(), envelope_version=1, envelope_evidence_sha256="b"*64)
 
 
 def result(used=10, now=NOW):
@@ -347,7 +347,7 @@ class TestBudget(unittest.TestCase):
         fake.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"
             "for line in sys.stdin:\n"
             " q=json.loads(line)\n"
-            " if q.get('method')=='initialize': print(json.dumps({'id':1,'result':{}}),flush=True)\n"
+            " if q.get('method')=='initialize': print(json.dumps({'id':1,'result':{'codexHome':'/fixture','platformFamily':'unix','platformOs':'linux','userAgent':'fixture'}}),flush=True)\n"
             " elif q.get('method')=='initialized': pass\n"
             " elif q.get('method')=='account/rateLimits/read':\n"
             "  assert q['params']['supportsLunaReserve'] is False\n"
@@ -545,3 +545,168 @@ class TestOptionalWindows(unittest.TestCase):
         conflict["windows"][0]["reset_at"]+=1
         self.assertEqual(ledger.projection(conflict)["quota"]["status"],"unknown")
         self.assertEqual(ledger.projection(blocked)["active_reservations"],1)
+
+
+class TestAuditContinuity(unittest.TestCase):
+    setUp = TestBudget.setUp
+    ledger = TestBudget.ledger
+
+    def test_rpc_envelopes_local_fixture(self):
+        start = {"codexHome":"/fixture","platformFamily":"unix","platformOs":"linux","userAgent":"fixture"}
+        fake=Path(self.tmp.name)/"rpc"
+        cases = [
+            ("valid", {"id":1,"result":start}, {"id":2}, True),
+            ("init_bool", {"id":True,"result":start}, {"id":2}, False),
+            ("init_float", {"id":1.0,"result":start}, {"id":2}, False),
+            ("init_string", {"id":"1","result":start}, {"id":2}, False),
+            ("init_missing_fields", {"id":1,"result":{}}, {"id":2}, False),
+            ("init_relative_home", {"id":1,"result":{**start,"codexHome":"relative"}}, {"id":2}, False),
+            ("init_error_result", {"id":1,"result":start,"error":{"code":-1,"message":"private"}}, {"id":2}, False),
+            ("quota_float", {"id":1,"result":start}, {"id":2.0}, False),
+            ("quota_bool", {"id":1,"result":start}, {"id":True}, False),
+            ("quota_wrong_id", {"id":1,"result":start}, {"id":3}, False),
+            ("quota_error_result", {"id":1,"result":start}, {"id":2,"error":{"code":-1,"message":"private"}}, False),
+            ("quota_bad_result", {"id":1,"result":start}, {"id":2,"result":[]}, False),
+            ("quota_missing_result", {"id":1,"result":start}, {"id":2,"omit":True}, False),
+            ("quota_mixed_method", {"id":1,"result":start}, {"id":2,"method":"notice"}, False),
+            ("notification", {"id":1,"result":start}, {"id":2,"notify":True}, True),
+        ]
+        for name, init, quota, expected in cases:
+            with self.subTest(name=name):
+                fake.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"
+                    f"init={init!r}; quota={quota!r}\n"
+                    "for line in sys.stdin:\n"
+                    " q=json.loads(line); method=q['method']\n"
+                    " if method=='initialize': print(json.dumps(init),flush=True)\n"
+                    " elif method=='initialized': pass\n"
+                    " elif method=='account/rateLimits/read':\n"
+                    "  w={'usedPercent':12,'resetsAt':int(time.time())+60,'windowDurationMins':60}\n"
+                    "  row={'primary':w,'secondary':w,'limitId':'codex','spendControlReached':False,'rateLimitReachedType':None}\n"
+                    "  if quota.pop('notify',False): print(json.dumps({'method':'account/rateLimits/updated','params':{}}),flush=True)\n"
+                    "  if not quota.pop('omit',False): quota.setdefault('result',{'accountId':'synthetic','ordinaryUsageAllowed':True,'rateLimits':row,'rateLimitsByLimitId':{'codex':row}})\n"
+                    "  print(json.dumps(quota),flush=True)\n"
+                    " else: raise AssertionError('unexpected method')\n")
+                fake.chmod(0o700)
+                q=b.read_limits(str(fake),"synthetic",timeout=2,contract=contract())
+                self.assertEqual(q["status"]=="known",expected)
+                self.assertNotIn("private",json.dumps(b.public_quota(q,int(time.time()))))
+
+    def one(self, c, secondary=None, used=10):
+        r=result(used,self.now)
+        if secondary is not True:
+            r["rateLimits"]["secondary"]=secondary
+        return b.limits(r,"synthetic","codex",self.now,20,contract=c)
+
+    def test_positive_topology_conflict_survives_reset_and_settlement(self):
+        c=contract(["primary"])
+        ledger=b.Budget(self.path,m.Journal,policy(quota_contract=c),lambda:self.now)
+        self.assertEqual(ledger.admit(553,"r","a","documentary",self.one(c)),"admitted")
+        self.now+=1
+        extra=self.one(c,True)
+        self.assertEqual(extra["classification"]["secondary"],"valid")
+        self.assertEqual(ledger.revalidate(553,"r","a",extra),"quota_unknown_or_blocked")
+        self.assertNotIn("_topology_conflict",json.dumps(ledger.projection(extra)))
+        self.now+=301
+        self.assertEqual(ledger.revalidate(553,"r","a",self.one(c)),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.projection(self.one(c))["active_reservations"],1)
+        j=m.Journal(self.path)
+        try:
+            self.assertTrue(j.data[b.WATERMARK]["conflict"])
+            self.assertEqual(j.data["553/r/a"]["phase"],"held")
+        finally:
+            j.close()
+        # Even an exact terminal receipt does not clear the topology conflict.
+        self.assertEqual(ledger.record(553,"r","a",FULL,outcome="ok",cleanup=True),"settled")
+        self.assertEqual(ledger.admit(553,"r","b","documentary",self.one(c)),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.projection(self.one(c))["measured_tokens"],40)
+
+    def test_incomplete_or_unverified_is_not_positive_topology_conflict(self):
+        c=contract(["primary"])
+        ledger=b.Budget(self.path,m.Journal,policy(quota_contract=c),lambda:self.now)
+        self.assertEqual(ledger.admit(553,"r","a","documentary",self.one(c)),"admitted")
+        for partial in ({}, {"usedPercent":10}, []):
+            self.now+=1
+            self.assertEqual(ledger.revalidate(553,"r","a",self.one(c,partial)),"quota_unknown_or_blocked")
+            self.now+=1
+            self.assertEqual(ledger.revalidate(553,"r","a",self.one(c)),"admitted")
+        self.now+=1
+        r=result(now=self.now)
+        r["accountId"]="other"
+        unverified=b.limits(r,"synthetic","codex",self.now,20,contract=c)
+        self.assertEqual(ledger.revalidate(553,"r","a",unverified),"quota_unknown_or_blocked")
+        self.now+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",self.one(c)),"admitted")
+
+    def test_envelope_mutation_and_restart_require_reconciliation(self):
+        p=policy()
+        ledger=b.Budget(self.path,m.Journal,p,lambda:self.now)
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        p["classes"]["documentary"]["percent"]=1
+        self.now+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.projection(snapshot(now=self.now))["active_reservations"],1)
+        # Restoring config or using a new instance cannot clear persisted conflict.
+        p["classes"]["documentary"]["percent"]=5
+        self.now+=1
+        self.assertEqual(self.ledger().revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        self.assertNotIn("envelope",json.dumps(ledger.projection(snapshot(now=self.now))))
+
+    def test_envelope_restart_drift_and_legacy_anchor(self):
+        old=self.ledger()
+        self.assertEqual(old.admit(553,"r","a","documentary",snapshot()),"admitted")
+        p=policy()
+        p["audit_margin_percent"]=1
+        new=b.Budget(self.path,m.Journal,p,lambda:self.now)
+        self.now+=1
+        self.assertEqual(new.revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        self.assertEqual(new.projection(snapshot(now=self.now))["active_reservations"],1)
+        # A separate synthetic ledger without any historical holds cannot admit
+        # without the explicit independent envelope attestation either.
+        p.pop("envelope_evidence_sha256")
+        empty=b.Budget(Path(self.tmp.name)/"empty",m.Journal,p,lambda:self.now)
+        self.assertEqual(empty.admit(553,"fresh","a","documentary",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        approved=b.Budget(Path(self.tmp.name)/"empty",m.Journal,policy(),lambda:self.now)
+        self.now+=1
+        self.assertEqual(approved.admit(553,"fresh","a","documentary",snapshot(now=self.now)),"admitted")
+
+    def test_two_window_absence_is_temporary_and_keeps_hold(self):
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        self.now+=1
+        r=result(now=self.now)
+        r["rateLimits"]["secondary"]=None
+        q=b.limits(r,"synthetic","codex",self.now,20,contract=contract())
+        self.assertEqual(ledger.revalidate(553,"r","a",q),"quota_unknown_or_blocked")
+        self.now+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"admitted")
+        self.assertEqual(ledger.projection(snapshot(now=self.now))["active_reservations"],1)
+
+    def test_legacy_anchor_cannot_be_upgraded_or_released_by_reset(self):
+        j=m.Journal(self.path)
+        try:
+            j.save(b.WATERMARK,phase="observation",observed_at=NOW,
+                   binding=b.contract_binding(contract()),shape={"primary":60,"secondary":60},
+                   snapshot=b.public_quota(snapshot(),NOW))
+            j.save("553/r/a",phase="held",issue=553,run="r",attempt="a",task_class="documentary",
+                   model=b.MODEL,effort=b.EFFORT,started_at=NOW,observed_at=NOW,reserved_tokens=100,
+                   reserved_percent=5,usage={},uncertainty=True,outcome="unknown")
+        finally:
+            j.close()
+        self.now+=301
+        ledger=self.ledger()
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        self.assertEqual(ledger.projection(snapshot(now=self.now))["active_reservations"],1)
+        j=m.Journal(self.path)
+        try:
+            self.assertEqual(j.data[b.WATERMARK]["conflict_reason"],"legacy_ledger")
+            receipt=copy.deepcopy(j.data[b.WATERMARK]["conflict_receipt"])
+        finally:
+            j.close()
+        self.now+=1
+        self.assertEqual(ledger.revalidate(553,"r","a",snapshot(now=self.now)),"quota_unknown_or_blocked")
+        j=m.Journal(self.path)
+        try:
+            self.assertEqual(j.data[b.WATERMARK]["conflict_receipt"],receipt)
+            self.assertEqual(j.data["553/r/a"]["reserved_tokens"],100)
+        finally:
+            j.close()

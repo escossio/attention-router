@@ -783,3 +783,61 @@ enforcement. One slot and the previously approved <=120s external limit are
 not a calibration of these values. The documentary pilot is not an engineering
 calibration. No paid fallback, issue dispatch, provider call, deployment or
 merge is authorized by this candidate.
+
+#### #553 continuity — reader, envelope and audited reconciliation
+
+Pinned InitializeResponse v1 requires nonempty string codexHome (absolute),
+platformFamily, platformOs and userAgent. The reader accepts only a matching
+integer request ID (not bool, float or string), an exclusive object result,
+no error/method/params on the response, and ignores legitimate notifications
+without IDs. Invalid/ambiguous messages, including mixed result/error, are
+failed acquisitions. Only initialize/initialized/account/rateLimits/read
+are sent; no raw result/error, credentials or home path are projected.
+
+An independently bound coherent response with a valid extra window outside
+the approved applicable topology produces private, time-bounded positive
+conflict evidence. Under the existing journal lock it stores a sticky veto
+and a sanitized first-conflict receipt (reason, detection/observation
+timestamps, and classification only); later null, ordinary allowed, time,
+reset or even settlement cannot clear it. Partial/malformed/expired/absent
+applicable windows, or unverified identity/row, deny but do not by themselves
+prove a change of topology. No automatic clearance/recovery is implemented.
+
+The local policy now also requires exact integer envelope_version=1 and
+envelope_evidence_sha256 (64 lowercase hex), an independent audited
+engineering-envelope attestation. The private canonical digest covers version,
+slot limit, global/task token caps, epoch, margin, each class token/percent
+estimate, model/effort, quota contract binding and the evidence digest.
+Budget copies the policy, computes the digest and tests the source plus
+frozen copy on admission/revalidation; it stores the digest on the watermark
+and attempt. No projection publishes either digest. A missing attestation
+denies admission. A changed source/restarted instance with different digest,
+legacy anchor lacking envelope, or existing active attempt lacking/mismatching
+envelope requires reconciliation. Restoring old config does not clear a
+recorded conflict. #554 must pin the private owner-approved material and use
+the same exact version/digest through prepare/reserve/revalidate/launch;
+no hot reload, no implicit migration and no dispatch on changed policy.
+Reader and Budget must continue to match quota_contract independently.
+The attestation itself cannot be manufactured from the quota response.
+
+**Future audited recovery procedure (not authorized or implemented here).**
+The operator must freeze admissions for the affected ledger under the
+existing lock, preserve the exact journal, watermark/first conflict receipt,
+all attempt/terminal receipts and process/thread identity evidence in
+private durable storage, and record an integrity digest and reason. Audit
+must reconcile each held attempt against authenticated launch/terminal
+receipts, known measured usage, cleanup proof and any uncertain effects;
+unverified outcomes retain their full holds. A reset/time/config rollback
+or deletion of watermark/attempt is not evidence. Audit then needs positive
+independent account, topology/reached/spend proof and a versioned, approved
+engineering envelope, prior ledger digest + proposed successor mapping
+preserving every reservation and consumed receipt/counter, and tests proving
+exclusive locking, idempotence and no duplicate launch. Audit/owner must
+explicitly approve a separately reviewed migration/reconciliation procedure
+before an operator can apply it; preserve old ledger read-only and verify
+the successor atomically. No command/API to erase conflict, create a
+replacement production ledger, release holds or activate the candidate is
+provided. Exact terminal settlement of an individual attempt remains
+available under existing receipt rules and does not clear the conflict.
+The tests demonstrate sticky protection and independent synthetic first
+admission with valid authority, not a live migration or authorization.

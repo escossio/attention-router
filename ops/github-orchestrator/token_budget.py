@@ -1,4 +1,5 @@
 """Offline-first budget contract; no authorization, inference or paid fallback."""
+import copy
 import hashlib
 import json
 import os
@@ -151,6 +152,12 @@ def limits(result, expected_account, bucket, observed, ttl, *, contract=None):
     if not bound or states["bucket"] != "coherent":
         return q
     applicable = contract["windows"]
+    if any(states[k] == "valid" for k in KINDS if k not in applicable):
+        # Positive conflicting evidence is private and time-bounded. Unlike a
+        # missing/incomplete window, it requires audited reconciliation.
+        q.update(_binding=binding, _topology_conflict=True,
+                 valid_until=min(observed + ttl, *(w["reset_at"] for w in windows)))
+        return q
     if any(states[k] != ("valid" if k in applicable else "non_applicable") for k in KINDS):
         return q
     q.update(status="known", windows=windows, topology=list(applicable),
@@ -168,6 +175,39 @@ def strict_object(pairs):
             raise ValueError("duplicate JSON key")
         out[key] = value
     return out
+
+
+def reject_constant(_value):
+    raise ValueError("non-JSON numeric constant")
+
+
+def initialize_valid(result):
+    # InitializeResponse v1 in PROTOCOL; no path is retained or projected.
+    return (isinstance(result, dict)
+            and all(isinstance(result.get(k), str) and result[k]
+                    for k in ("codexHome", "platformFamily", "platformOs", "userAgent"))
+            and os.path.isabs(result["codexHome"])
+            and os.path.normpath(result["codexHome"]) == result["codexHome"])
+
+
+def rpc_response(value, request_id):
+    """Return (notification, result); fail closed on ambiguous or unrelated messages.
+    The pinned app-server wire omits the jsonrpc marker. A 2.0 marker is
+    tolerated, never a different version. No server requests are serviced.
+    """
+    if not isinstance(value, dict) or value.get("jsonrpc", "2.0") != "2.0":
+        raise ValueError("rpc envelope")
+    if "id" not in value:
+        if (isinstance(value.get("method"), str) and value["method"]
+                and "result" not in value and "error" not in value):
+            return True, None
+        raise ValueError("rpc notification")
+    if (type(value["id"]) is not int or value["id"] != request_id
+            or "method" in value or "params" in value
+            or "error" in value or "result" not in value
+            or not isinstance(value["result"], dict)):
+        raise ValueError("rpc response")
+    return False, value["result"]
 
 
 def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, contract=None):
@@ -193,9 +233,10 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, c
                     while b"\n" in pending:
                         line, _, tail = pending.partition(b"\n")
                         pending[:] = tail
-                        v = json.loads(line, object_pairs_hook=strict_object)
-                        if isinstance(v, dict) and v.get("id") == request_id:
-                            return v.get("result")
+                        v = json.loads(line, object_pairs_hook=strict_object, parse_constant=reject_constant)
+                        notification, payload = rpc_response(v, request_id)
+                        if not notification:
+                            return payload
                     left = timeout - (time.monotonic() - started)
                     if left <= 0 or not selector.select(left):
                         break
@@ -206,7 +247,7 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, c
                 return None
             send({"id": 1, "method": "initialize", "params": {"clientInfo":
                   {"name": "andy-budget-reader", "version": "1"}}})
-            if receive(1) is not None:
+            if initialize_valid(receive(1)):
                 send({"method": "initialized"})
                 send({"id": 2, "method": "account/rateLimits/read",
                       "params": {"excludeResetCreditDetails": True, "supportsLunaReserve": False}})
@@ -224,6 +265,28 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, c
     if time.monotonic() - started > timeout:
         result = None
     return limits(result, expected_account, bucket, observed, ttl, contract=contract)
+
+
+def envelope_binding(policy):
+    """Private canonical envelope, independently approved for this version.
+    Evidence digest is an attestation input, not generated from provider quota.
+    """
+    if not policy_valid(policy) or type(policy.get("envelope_version")) is not int or policy["envelope_version"] != 1:
+        return None
+    evidence = policy.get("envelope_evidence_sha256")
+    binding = contract_binding(policy.get("quota_contract"))
+    if not binding or not isinstance(evidence, str) or not re.fullmatch("[0-9a-f]{64}", evidence):
+        return None
+    classes = policy["classes"]
+    if any(not isinstance(k, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,80}", k)
+           or not isinstance(v, dict) or set(v) != {"tokens", "percent"}
+           or not integer(v.get("tokens"), 1, policy["task_tokens"])
+           or not integer(v.get("percent"), 1, 100) for k, v in classes.items()):
+        return None
+    fields = {k: policy[k] for k in ("slots", "global_tokens", "task_tokens", "epoch_start",
+                                     "audit_margin_percent", "classes", "envelope_version")}
+    fields.update(evidence=evidence, quota_binding=binding, model=MODEL, effort=EFFORT)
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def policy_valid(p):
@@ -244,8 +307,25 @@ class Budget:
         if not policy_valid(policy) or policy["epoch_start"] > clock():
             raise ValueError("budget_policy")
         self.directory, self.journal_factory, self.policy, self.clock = directory, journal_factory, policy, clock
-        self.binding = contract_binding(policy.get("quota_contract"))
-        self.topology = tuple(policy["quota_contract"]["windows"]) if self.binding else ()
+        self._policy = copy.deepcopy(policy)
+        self.binding = contract_binding(self._policy.get("quota_contract"))
+        self.envelope = envelope_binding(self._policy)
+        self.topology = tuple(self._policy["quota_contract"]["windows"]) if self.binding else ()
+
+    def policy_current(self):
+        return bool(self.envelope and envelope_binding(self.policy) == self.envelope
+                    and envelope_binding(self._policy) == self.envelope)
+
+    def topology_conflict(self, snapshot, now, floor):
+        return (isinstance(snapshot, dict) and snapshot.get("_topology_conflict") is True
+                and snapshot.get("source") == SOURCE and snapshot.get("_binding") == self.binding
+                and self.binding is not None and snapshot.get("status") == UNKNOWN
+                and integer(snapshot.get("observed_at")) and integer(snapshot.get("valid_until"))
+                and floor <= snapshot["observed_at"] <= now < snapshot["valid_until"] <= snapshot["observed_at"] + 300
+                and isinstance(snapshot.get("classification"), dict)
+                and snapshot["classification"].get("identity") == "verified"
+                and snapshot["classification"].get("bucket") == "coherent"
+                and any(snapshot["classification"].get(k) == "valid" for k in KINDS if k not in self.topology))
 
     def transaction(self, fn):
         deadline = time.monotonic() + 1
@@ -269,36 +349,61 @@ class Budget:
 
     def checked_quota(self, snapshot, now):
         q = public_quota(snapshot, now)
-        if (q["status"] == "known" and (not self.binding
+        if (q["status"] == "known" and (not self.policy_current() or not self.binding
                 or snapshot.get("_binding") != self.binding
                 or tuple(q["topology"]) != self.topology)):
             return public_quota(None, now)
         return q
 
+    def ledger_conflict(self, prior, attempts, snapshot, q, now, floor):
+        anchor, shape, envelope = prior.get("binding"), prior.get("shape"), prior.get("envelope")
+        previous = prior.get("snapshot")
+        if prior.get("conflict"):
+            return prior.get("conflict_reason", "historical_conflict")
+        if self.topology_conflict(snapshot, now, floor):
+            return "unexpected_valid_window"
+        if self.envelope and not self.policy_current():
+            return "envelope_mutation"
+        if envelope and envelope != self.envelope:
+            return "envelope_drift"
+        if (anchor and not envelope) or (not anchor and (attempts or (previous and previous.get("status") == "known"))):
+            return "legacy_ledger"
+        if any(r.get("envelope") != self.envelope for r in attempts if r["phase"] != "settled"):
+            return "attempt_envelope_drift"
+        if (anchor and anchor != self.binding) or (anchor and isinstance(snapshot, dict)
+                and snapshot.get("status") == "known" and snapshot.get("_binding") != anchor):
+            return "binding_drift"
+        if (shape and q["status"] == "known" and q["observed_at"] >= floor
+                and {w["kind"]: w["duration_minutes"] for w in q["windows"]} != shape):
+            return "duration_drift"
+        return None
+
     def observe(self, j, snapshot, now):
-        """Serialize observations; topology/account drift requires audit reconciliation."""
+        """Serialize observations; topology/account/envelope drift requires audit."""
         q = self.checked_quota(snapshot, now)
         prior = j.data.get(WATERMARK, {})
         previous = prior.get("snapshot")
         attempts = self.attempts(j)
         floor = max([prior.get("observed_at", 0)] + [r["observed_at"] for r in attempts])
-        anchor = prior.get("binding")
-        shape = prior.get("shape")
+        anchor, shape, envelope = prior.get("binding"), prior.get("shape"), prior.get("envelope")
         current_shape = {w["kind"]: w["duration_minutes"] for w in q["windows"]}
-        # Never adopt a different contract or silently upgrade a pre-contract ledger.
-        if (prior.get("conflict") or (anchor and anchor != self.binding)
-                or (shape and q["status"] == "known" and current_shape != shape
-                    and q["observed_at"] >= floor)
-                or (anchor and isinstance(snapshot, dict) and snapshot.get("status") == "known"
-                    and snapshot.get("_binding") != anchor)
-                or (not anchor and (attempts or (previous and previous.get("status") == "known")))):
-            j.save(WATERMARK, phase="observation", observed_at=max(now, floor),
-                   snapshot=public_quota(None, now), binding=anchor, shape=shape, conflict=True)
+        conflict = self.ledger_conflict(prior, attempts, snapshot, q, now, floor)
+        if conflict:
+            # Preserve the first durable conflict receipt and all attempt rows.
+            if not prior.get("conflict"):
+                evidence = {"reason": conflict, "detected_at": now}
+                if conflict == "unexpected_valid_window":
+                    evidence.update(observed_at=snapshot["observed_at"],
+                                    classification=q.get("classification", {}))
+                j.save(WATERMARK, phase="observation", observed_at=max(now, floor),
+                       snapshot=public_quota(None, now), binding=anchor, shape=shape,
+                       envelope=envelope, conflict=True, conflict_reason=conflict,
+                       conflict_receipt=evidence)
             return "quota_unknown_or_blocked", public_quota(None, now)
         if q["status"] != "known":
             stamp = max(now, floor)
             if prior.get("observed_at") != stamp or previous != q:
-                j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q, binding=anchor, shape=shape)
+                j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q, binding=anchor, shape=shape, envelope=envelope)
             return "quota_unknown_or_blocked", q
         stamp = q["observed_at"]
         if stamp < floor:
@@ -307,7 +412,8 @@ class Budget:
             q = merge_equal(q, previous, now)
         if prior.get("observed_at") != stamp or previous != q:
             j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q,
-                   binding=anchor or self.binding, shape=shape or current_shape)
+                   binding=anchor or self.binding, shape=shape or current_shape,
+                   envelope=envelope or self.envelope)
         q = public_quota(q, now)
         return ("admitted" if q["status"] == "known" and q["ordinary_allowed"]
                 else "quota_unknown_or_blocked"), q
@@ -318,7 +424,7 @@ class Budget:
             return "budget_identity_or_model"
         key = f"{issue}/{run}/{attempt}"
         def reserve(j):
-            p, now = self.policy, self.clock()
+            p, now = self._policy, self.clock()
             reason, sanitized = self.observe(j, snapshot, now)
             if key in j.data:
                 return "duplicate_attempt"
@@ -352,7 +458,7 @@ class Budget:
                     return "quota_margin"
             j.save(key, phase="held", issue=issue, run=run, attempt=attempt, task_class=task_class,
                    model=model, effort=effort, started_at=now, observed_at=sanitized["observed_at"],
-                   reserved_tokens=tokens, reserved_percent=estimate["percent"],
+                   reserved_tokens=tokens, reserved_percent=estimate["percent"], envelope=self.envelope,
                    usage={}, uncertainty=True, outcome="unknown")
             return "admitted"
         return self.transaction(reserve)
@@ -368,9 +474,11 @@ class Budget:
                 return "reservation_missing"
             if reason != "admitted":
                 return reason
+            if not self.policy_current() or current.get("envelope") != self.envelope:
+                return "quota_unknown_or_blocked"
             pending = sum(r["reserved_percent"] for r in self.attempts(j)
                           if r["phase"] != "settled" or r["ended_at"] >= q["observed_at"])
-            if any(w["used_percent"] + pending + self.policy["audit_margin_percent"] > 100
+            if any(w["used_percent"] + pending + self._policy["audit_margin_percent"] > 100
                    for w in q["windows"]):
                 return "quota_margin"
             return "admitted"
@@ -452,17 +560,17 @@ class Budget:
     def projection(self, snapshot):
         def view(j):
             rows = self.attempts(j)
-            q = self.checked_quota(snapshot, self.clock())
-            prior = j.data.get(WATERMARK)
-            if prior and (prior.get("conflict") or (prior.get("binding") and prior["binding"] != self.binding)
-                          or (prior.get("shape") and q["status"] == "known"
-                              and prior["shape"] != {w["kind"]: w["duration_minutes"] for w in q["windows"]})):
-                q = public_quota(None, self.clock())
+            now = self.clock()
+            q = self.checked_quota(snapshot, now)
+            prior = j.data.get(WATERMARK, {})
+            floor = max([prior.get("observed_at", 0)] + [r["observed_at"] for r in rows])
+            if self.ledger_conflict(prior, rows, snapshot, q, now, floor):
+                q = public_quota(None, now)
             elif prior and q["status"] == "known":
                 if q["observed_at"] < prior["observed_at"]:
-                    q = public_quota(prior["snapshot"], self.clock())
+                    q = public_quota(prior["snapshot"], now)
                 elif q["observed_at"] == prior["observed_at"]:
-                    q = merge_equal(q, prior["snapshot"], self.clock())
+                    q = merge_equal(q, prior["snapshot"], now)
             return {"version": 1, "quota": q, "active_reservations":
                     sum(r["phase"] != "settled" for r in rows),
                     "reserved_tokens": sum(r["reserved_tokens"] for r in rows if r["phase"] != "settled"),
