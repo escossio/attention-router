@@ -530,3 +530,18 @@ class TestOptionalWindows(unittest.TestCase):
         with self.assertRaises(ValueError):
             json.loads('{"ordinaryUsageAllowed":false,"ordinaryUsageAllowed":true}',
                        object_pairs_hook=b.strict_object)
+
+
+    def test_same_second_projection_cannot_mask_new_denial(self):
+        ledger=self.ledger()
+        self.assertEqual(ledger.admit(553,"r","a","documentary",snapshot()),"admitted")
+        r=result(95)
+        r["rateLimits"]["spendControlReached"]=None
+        blocked=b.limits(r,"synthetic","codex",NOW,20,contract=contract())
+        q=ledger.projection(blocked)["quota"]
+        self.assertEqual(q["windows"][0]["used_percent"],95)
+        self.assertFalse(q["ordinary_allowed"])
+        conflict=snapshot()
+        conflict["windows"][0]["reset_at"]+=1
+        self.assertEqual(ledger.projection(conflict)["quota"]["status"],"unknown")
+        self.assertEqual(ledger.projection(blocked)["active_reservations"],1)

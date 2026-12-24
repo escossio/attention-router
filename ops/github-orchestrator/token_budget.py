@@ -304,23 +304,7 @@ class Budget:
         if stamp < floor:
             return "quota_observation_regressed", q
         if stamp == prior.get("observed_at") and previous is not None:
-            if previous.get("status") == "known":
-                old = {w["kind"]: w for w in previous["windows"]}
-                if (set(old) != {w["kind"] for w in q["windows"]}
-                        or any((w["reset_at"], w["duration_minutes"]) !=
-                               (old[w["kind"]]["reset_at"], old[w["kind"]]["duration_minutes"])
-                               for w in q["windows"])):
-                    q = public_quota(None, now)
-                else:
-                    q["windows"] = [{**w, "used_percent": max(w["used_percent"],
-                                      old[w["kind"]]["used_percent"])} for w in q["windows"]]
-                    q["valid_until"] = min(q["valid_until"], previous["valid_until"])
-                    for key in ("ordinary", "spend", "reached"):
-                        if q["classification"][key] != previous["classification"][key]:
-                            q["classification"][key] = UNKNOWN
-                    q["ordinary_allowed"] = q["ordinary_allowed"] and previous["ordinary_allowed"]
-            else:
-                q = public_quota(None, now)
+            q = merge_equal(q, previous, now)
         if prior.get("observed_at") != stamp or previous != q:
             j.save(WATERMARK, phase="observation", observed_at=stamp, snapshot=q,
                    binding=anchor or self.binding, shape=shape or current_shape)
@@ -474,8 +458,11 @@ class Budget:
                           or (prior.get("shape") and q["status"] == "known"
                               and prior["shape"] != {w["kind"]: w["duration_minutes"] for w in q["windows"]})):
                 q = public_quota(None, self.clock())
-            elif prior and q["status"] == "known" and q["observed_at"] <= prior["observed_at"]:
-                q = public_quota(prior["snapshot"], self.clock())
+            elif prior and q["status"] == "known":
+                if q["observed_at"] < prior["observed_at"]:
+                    q = public_quota(prior["snapshot"], self.clock())
+                elif q["observed_at"] == prior["observed_at"]:
+                    q = merge_equal(q, prior["snapshot"], self.clock())
             return {"version": 1, "quota": q, "active_reservations":
                     sum(r["phase"] != "settled" for r in rows),
                     "reserved_tokens": sum(r["reserved_tokens"] for r in rows if r["phase"] != "settled"),
@@ -531,3 +518,25 @@ def public_quota(snapshot, now):
     return {"source": SOURCE, "status": "known", "windows": clean, "topology": list(topology),
             "classification": states, "observed_at": snapshot["observed_at"],
             "valid_until": snapshot["valid_until"], "ordinary_allowed": allowed}
+
+
+
+def merge_equal(q, previous, now):
+    """Conservative same-second merge, shared by admission and read-only display."""
+    q, previous = public_quota(q, now), public_quota(previous, now)
+    if q["status"] != "known" or previous["status"] != "known":
+        return public_quota(None, now)
+    old = {w["kind"]: w for w in previous["windows"]}
+    if (set(old) != {w["kind"] for w in q["windows"]}
+            or any((w["reset_at"], w["duration_minutes"]) !=
+                   (old[w["kind"]]["reset_at"], old[w["kind"]]["duration_minutes"])
+                   for w in q["windows"])):
+        return public_quota(None, now)
+    q["windows"] = [{**w, "used_percent": max(w["used_percent"], old[w["kind"]]["used_percent"])}
+                    for w in q["windows"]]
+    q["valid_until"] = min(q["valid_until"], previous["valid_until"])
+    for key in ("ordinary", "spend", "reached"):
+        if q["classification"][key] != previous["classification"][key]:
+            q["classification"][key] = UNKNOWN
+    q["ordinary_allowed"] = q["ordinary_allowed"] and previous["ordinary_allowed"]
+    return public_quota(q, now)
