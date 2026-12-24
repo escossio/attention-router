@@ -890,6 +890,8 @@ class TestNativeRelease(unittest.TestCase):
             if "rules/" in path:
                 return json.dumps([{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":True,
                     "required_status_checks":[{"context":n,"integration_id":a} for n,a in m.NATIVE_CHECKS.items()]}}])
+            if "/check-suites?" in path:
+                return json.dumps({"total_count": 1, "check_suites": [{"id": 1}]})
             rows = head_rows if head in path else main_rows
             return json.dumps({"total_count":len(rows),"check_runs":rows})
         try:
@@ -944,6 +946,8 @@ class TestNativeRelease(unittest.TestCase):
                     "strict_required_status_checks_policy": True,
                     "required_status_checks": [{"context": n, "integration_id": a}
                                                for n, a in required.items()]}}])
+            if "/check-suites?" in path:
+                return json.dumps({"total_count": 1, "check_suites": [{"id": 1}]})
             rows = head_rows if head in path else main_rows
             return json.dumps({"total_count": len(rows), "check_runs": rows})
 
