@@ -812,3 +812,14 @@ baseline e passaram após a correção. 136 testes dirigidos passaram, Ruff e
 diff-check passaram. O limite de 12 horas de crédito, a idade absoluta de
 24 horas e os terminais históricos permanecem preservados. Código ainda não
 instalado; revisão e gates oficiais do SHA final seguem pendentes.
+
+## Recuperação CI R5 · 2026-12-25 · revisão de cleanup e lock (#324)
+
+O candidato do PR #564 distingue falha de `docker inspect` de ausência
+comprovada por listagem exata; valida o label da tentativa e remove por ID.
+O reconciliador adquire os locks de todas as filas antes de instalar schema,
+com retomada idempotente de lote parcial. Contraprovas reproduziram os defeitos
+anteriores; 133 testes dirigidos passaram, Ruff, bash -n e diff-check passaram.
+Código candidato ainda não instalado; seis holds, recibos e checks históricos
+não foram alterados. Revisão independente e gates oficiais por SHA continuam
+necessários antes de integração ou promoção.

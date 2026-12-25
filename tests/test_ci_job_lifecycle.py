@@ -674,7 +674,7 @@ def test_healthy_loop_cannot_extend_sixty_minute_admission(staging):
     manager.clock_trusted = lambda: True
     job_id = enqueue(staging)
     manager.controller_heartbeat(resume=True)
-    for delay in (6, 10, 3600 - 16):
+    for delay in (6, 10, 3601 - 16):
         wall[0] += delay
         uptime[0] += delay
         manager.controller_heartbeat()

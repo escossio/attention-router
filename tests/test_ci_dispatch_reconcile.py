@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops/provisioning/github-app-control-plane"))
 from ci_dispatch_reconcile import fingerprint, reconcile  # noqa: E402
+from ci_job_lifecycle import Lifecycle  # noqa: E402
 
 
 @pytest.fixture
@@ -73,3 +74,45 @@ def test_isolated_manifest_cannot_apply(interrupted):
     assert reconcile(database, manifest, apply=False)[0][2] == "READY"
     with pytest.raises(ValueError, match="does not authorize"):
         reconcile(database, manifest, apply=True)
+
+
+def test_busy_publisher_blocks_schema_before_any_write(interrupted):
+    database, manifest, _ = interrupted
+    owner = Lifecycle(database, "distributed_shadow_jobs", None)
+    with owner.lock("daemon") as acquired:
+        assert acquired
+        with pytest.raises(RuntimeError, match="DISPOSITION_PUBLISHER_ACTIVE"):
+            reconcile(database, manifest, apply=True)
+    with sqlite3.connect(database) as db:
+        assert db.execute(
+            "SELECT name FROM sqlite_master WHERE name='ci_dispatch_dispositions'"
+        ).fetchone() is None
+
+
+def test_partial_batch_is_explicit_and_idempotently_resumable(interrupted, monkeypatch):
+    database, manifest, record = interrupted
+    second = {**record, "job_id": 8}
+    second["evidence_sha256"] = fingerprint(second)
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO distributed_shadow_jobs SELECT 8,repository,pr_number,"
+                   "head_sha,suite,state,check_run_id,created_at,updated_at,detail,"
+                   "phase,lease_until,publication FROM distributed_shadow_jobs WHERE id=7")
+    manifest.write_text(json.dumps({"schema": 1, "mode": "authorized-live",
+                                    "jobs": [record, second]}))
+    original = Lifecycle._hold_unreconciled_locked
+
+    def interrupt_second(self, job_id, **kwargs):
+        if job_id == 8:
+            raise RuntimeError("SIMULATED_INTERRUPTION")
+        return original(self, job_id, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Lifecycle, "_hold_unreconciled_locked", interrupt_second)
+        with pytest.raises(RuntimeError, match="SIMULATED_INTERRUPTION"):
+            reconcile(database, manifest, apply=True)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT job_id FROM ci_dispatch_dispositions").fetchall() == [(7,)]
+    assert reconcile(database, manifest, apply=True) == [
+        ("distributed_shadow_jobs", 7, "ALREADY_HELD"),
+        ("distributed_shadow_jobs", 8, "HELD"),
+    ]
