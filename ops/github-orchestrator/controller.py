@@ -1791,17 +1791,33 @@ class EngineeringSupervisor:
                 if self.budget.revalidate(r["number"],r["run_id"],r["attempt"],
                                           self.ctl.read_quota()) != "admitted":
                     raise Blocked("engineering_budget_revalidation")
-                observed = self.runner.inspect(r["identity"],r["attempt"])
-                if observed != r["identity"]:
-                    raise Blocked("engineering_identity_lost")
                 receipt = self.runner.poll(r["identity"],r["attempt"])
                 if receipt is not None:
                     self.terminal(key,r,receipt)
                 else:
+                    observed = self.runner.inspect(r["identity"],r["attempt"])
+                    if observed != r["identity"]:
+                        raise Blocked("engineering_identity_lost")
+                    progress_fn = getattr(self.runner,"progress",None)
+                    progress = progress_fn(r["identity"],r["attempt"]) if callable(progress_fn) else None
+                    fields = {}
+                    if progress is not None:
+                        if (any(r.get(k) not in (None,progress[k]) for k in ("session","thread","turn"))
+                                or progress["progress_count"] < r.get("progress_count",0)):
+                            raise Blocked("engineering_progress_identity")
+                        if self.budget.bind_thread(r["number"],r["run_id"],r["attempt"],
+                                                   progress["thread"]) != "bound":
+                            raise Blocked("engineering_progress_budget_binding")
+                        if progress["usage"] is not None:
+                            verdict=self.budget.record(r["number"],r["run_id"],r["attempt"],
+                                    progress["usage"],cumulative=True,thread_id=progress["thread"])
+                            if verdict not in ("held","duplicate_or_old_event"):
+                                raise Blocked("engineering_progress_budget_conflict")
+                        fields={k:progress[k] for k in ("session","thread","turn","progress_count")}
                     deadline = min(self.clock()+self.lease_seconds,r["hard_deadline"])
                     if self.runner.renew(r["identity"],r["attempt"],deadline) is not True:
                         raise Blocked("engineering_lease_renewal_unconfirmed")
-                    self.save(key,"running",lease=deadline,heartbeat=self.clock())
+                    self.save(key,"running",lease=deadline,heartbeat=self.clock(),**fields)
             except Exception:
                 # A terminal/result/return boundary already persisted must never
                 # be overwritten by an error from its following external write.

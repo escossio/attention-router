@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/github-orchestrator"))
 import native_containment as n
-from engineering_containment import EngineeringFixtureRunner
+from engineering_containment import EngineeringCodexRunner, EngineeringFixtureRunner
 
 
 class Adapter(unittest.TestCase):
@@ -128,6 +128,60 @@ class Adapter(unittest.TestCase):
         with self.assertRaises(n.ContainmentError):
             self.runner.recover(self.fence)
 
+    def test_codex_runner_requires_approved_prompt_and_terminal_receipt(self):
+        import hashlib
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("bounded engineering task")
+        prompt.chmod(0o600)
+        self.spec.update(model="model", effort="low")
+        self.spec["envelope"].update(
+            tools=["codex-app-server"],
+            prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest(),
+        )
+        runner = EngineeringCodexRunner(self.root, self.root, self.root, prompt,
+                                        clock=lambda:100, backend=self.backend)
+        self.assertEqual(runner.job(self.spec)["mode"], "native_engineering")
+        self.spec["envelope"]["prompt_sha256"] = "0" * 64
+        with self.assertRaises(n.ContainmentError):
+            runner.prepare(self.spec,self.fence)
+        self.spec["envelope"]["prompt_sha256"] = hashlib.sha256(prompt.read_bytes()).hexdigest()
+        identity = runner.start(self.spec,self.fence,106,lambda:None)
+        self.backend.clean = lambda root: True
+        self.backend.load = lambda path: (
+            {"cleanup_confirmed":True,"outcome":"ok","session":"s","thread":"t",
+             "turn":"u","usage":{"input_tokens":1,"cached_input_tokens":0,
+             "output_tokens":1,"reasoning_output_tokens":0},"thread_started":True,
+             "turn_started":True,"turn_completed":True}
+            if path.name == "unit-result.json" else self.bound)
+        n.atomic(runner.directory(self.fence)/"unit-result.json", self.backend.load(Path("unit-result.json")))
+        receipt = runner.poll(identity,self.fence)
+        self.assertEqual(receipt["thread"],"t")
+        self.assertEqual(receipt["identity"],identity)
+
+    def test_codex_progress_rejects_identity_drift(self):
+        import hashlib
+        import json
+        prompt=self.root/"prompt.txt"
+        prompt.write_text("bounded engineering task")
+        prompt.chmod(0o600)
+        self.spec.update(model="model",effort="low")
+        self.spec["envelope"].update(tools=["codex-app-server"],
+            prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest())
+        runner=EngineeringCodexRunner(self.root,self.root,self.root,prompt,
+                                      clock=lambda:100,backend=self.backend)
+        identity=runner.start(self.spec,self.fence,106,lambda:None)
+        path=runner.directory(self.fence)/"engineering-events.jsonl"
+        rows=[{"kind":"thread_started","session":"s","thread":"t"},
+              {"kind":"turn_bound","session":"s","thread":"t","turn":"u"},
+              {"kind":"progress","session":"s","thread":"t","turn":"u","count":1}]
+        path.write_text("".join(json.dumps(row)+"\n" for row in rows))
+        path.chmod(0o600)
+        self.assertEqual(runner.progress(identity,self.fence)["progress_count"],1)
+        rows[-1]["turn"]="different"
+        path.write_text("".join(json.dumps(row)+"\n" for row in rows))
+        with self.assertRaises(n.ContainmentError):
+            runner.progress(identity,self.fence)
+
 
 @unittest.skipUnless(
     __import__("os").environ.get("ANDY554_SEGREGATED_FIXTURE") == "1"
@@ -180,11 +234,20 @@ class PhysicalFixture(unittest.TestCase):
             attempt = runner.directory(fence)
             try:
                 identity = runner.start(spec, fence, time.time() + 6, lambda: None)
+                ready = attempt / "fixture-ready.json"
+                until_ready = time.monotonic() + 3
+                while time.monotonic() < until_ready and not ready.exists():
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "worker must execute inside the unit")
+                self.assertEqual(n.inspect_observation(attempt, identity)[1], "present")
                 until = time.monotonic() + 12
                 while time.monotonic() < until and not n.clean(attempt):
                     time.sleep(0.1)
                 self.assertTrue(n.clean(attempt))
                 self.assertTrue(runner.cleanup(identity, fence))
+                proof = runner.recover(fence)
+                self.assertTrue(proof["cleanup_confirmed"])
+                self.assertEqual(proof["invocation"], identity["invocation"])
             finally:
                 if (attempt / "unit-intent.json").exists():
                     n.reconcile(attempt)

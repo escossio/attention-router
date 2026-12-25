@@ -65,8 +65,14 @@ def description(root):
 
 
 def engineering_limits(job):
-    """Only fixed, no-provider engineering fixture; no arbitrary executable."""
-    if set(job) != {"mode","cpu","memory_bytes","pids"} or job["mode"] != "engineering_fixture":
+    """Validate resource limits before creating an engineering cgroup."""
+    if not isinstance(job, dict) or job.get("mode") not in ("engineering_fixture", "native_engineering", "engineering_account_probe"):
+        raise ContainmentError("engineering_fixture_job_invalid")
+    required = ({"mode","cpu","memory_bytes","pids"} if job["mode"] == "engineering_fixture"
+                else {"mode","cpu","memory_bytes","pids","dedicated","context","engineering"}
+                if job["mode"] == "native_engineering"
+                else {"mode","cpu","memory_bytes","pids","dedicated","context"})
+    if set(job) != required:
         raise ContainmentError("engineering_fixture_job_invalid")
     if (type(job["cpu"]) is not int or not 1 <= job["cpu"] <= 1
             or type(job["memory_bytes"]) is not int or not 16*1024**2 <= job["memory_bytes"] <= 2*1024**3
@@ -252,10 +258,16 @@ def start(root, seconds, job, guard=None):
         resource_properties = ["--property=CPUQuota="+str(limits["cpu"]*100)+"%",
                                "--property=MemoryMax="+str(limits["memory_bytes"]),
                                "--property=TasksMax="+str(limits["pids"]),
-                               "--property=PrivateNetwork=yes","--property=PrivateTmp=yes",
+                               # PrivateTmp hides attempt roots under /var/tmp
+                               # before ReadWritePaths is applied on this host.
+                               "--property=PrivateTmp=no",
                                "--property=ProtectSystem=strict","--property=ProtectHome=yes",
                                "--property=ReadWritePaths="+str(root),
                                "--property=NoNewPrivileges=yes"]
+        if job["mode"] == "engineering_fixture":
+            resource_properties.append("--property=PrivateNetwork=yes")
+        # Native engineering creates and verifies its own allowlisted network
+        # namespace before any Codex RPC. The trusted setup needs host DNS.
     else:
         if job.get("mode") == "engineering_fixture":
             raise ContainmentError("engineering_fixture_wrong_namespace")
@@ -379,12 +391,13 @@ def lease_check(root, bound):
         raise ContainmentError("controller_lease_missing_or_expired")
 
 
-def run_unit(root, dedicated, context, seconds, guard):
+def run_unit(root, dedicated, context, seconds, guard, *, account_probe=False):
     root = private_attempt(root)
     guard()
     result = None
     try:
-        job = {"mode": "native", "dedicated": str(dedicated), "context": context}
+        job = {"mode": "native_account_probe" if account_probe else "native",
+               "dedicated": str(dedicated), "context": context}
         observer = hasattr(guard, "observe_execution")
         bound = start(root, seconds, job, guard) if observer else start(root, seconds, job)
         while time.monotonic() < bound["intent"]["deadline"]-STOP_SECONDS:
@@ -426,13 +439,30 @@ def worker(root):
     bound = load(root / "unit-bound.json")
     lease_check(root, bound)
     job = load(root / "unit-job.json")
-    if root.name.startswith("andy-eng-") and job.get("mode") != "engineering_fixture":
+    if root.name.startswith("andy-eng-") and job.get("mode") not in ("engineering_fixture", "native_engineering", "engineering_account_probe"):
         raise ContainmentError("engineering_fixture_job_invalid")
     if job["mode"] == "native":
         from native_harness import run_candidate
         remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
         result = run_candidate(root, job["dedicated"], job["context"], remaining,
                                lambda: lease_check(root, bound))
+    elif job["mode"] == "native_account_probe" and root.name.startswith("andy-doc-"):
+        from native_harness import run_candidate
+        remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
+        result = run_candidate(root, job["dedicated"], job["context"], remaining,
+                               lambda: lease_check(root, bound), metadata_only=True)
+    elif job["mode"] == "native_engineering" and root.name.startswith("andy-eng-"):
+        from native_harness import run_candidate
+        engineering_limits(job)
+        remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
+        result = run_candidate(root, job["dedicated"], job["context"], remaining,
+                               lambda: lease_check(root, bound), engineering=job["engineering"])
+    elif job["mode"] == "engineering_account_probe" and root.name.startswith("andy-eng-"):
+        from native_harness import run_candidate
+        engineering_limits(job)
+        remaining = int(rec["deadline"]-STOP_SECONDS-time.monotonic())
+        result = run_candidate(root, job["dedicated"], job["context"], remaining,
+                               lambda: lease_check(root, bound), metadata_only=True)
     elif job["mode"] == "engineering_fixture" and root.name.startswith("andy-eng-"):
         # No agent, auth, provider, user commands or checkout access.
         # Independent process checks lease even if controller disappears.

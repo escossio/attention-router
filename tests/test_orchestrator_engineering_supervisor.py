@@ -16,6 +16,7 @@ class FakeRunner:
         self.fail_start = False
         self.drift = False
         self.renewals = []
+        self.progress_receipt = None
 
     def prepare(self, spec, fence):
         return {**spec["envelope"], "cpu": 99} if self.drift else dict(spec["envelope"])
@@ -54,6 +55,9 @@ class FakeRunner:
     def renew(self, identity, fence, deadline):
         self.renewals.append((fence, deadline))
         return True
+
+    def progress(self, identity, fence):
+        return self.progress_receipt
 
     def cleanup(self, identity, fence):
         return self.cleanup_ok and identity["fence"] == fence
@@ -252,6 +256,31 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(len(self.runner.launches), 1)
         self.assertEqual(len(self.gh.comments[600]), 3)
         self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"], 0)
+
+    def test_completed_unit_can_be_polled_after_process_exits(self):
+        self.add(600)
+        self.restart()
+        self.sup.tick()
+        self.runner.complete = True
+        self.runner.inspect = lambda identity, fence: None
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1], m.AUDIT)
+        self.assertEqual(len(self.runner.launches), 1)
+
+    def test_progress_binds_thread_and_cumulative_usage_before_terminal(self):
+        self.add(600)
+        self.restart()
+        self.sup.tick()
+        fence=self.runner.launches[0]
+        self.runner.progress_receipt={"session":"s-"+fence,"thread":"t-"+fence,
+                                      "turn":"u-"+fence,"progress_count":1,"usage":FULL}
+        self.sup.tick()
+        row=self.j.data["engineering/600/600"]
+        self.assertEqual(row["progress_count"],1)
+        self.assertEqual(row["thread"],"t-"+fence)
+        self.runner.complete=True
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1],m.AUDIT)
 
     def test_return_post_crash_no_replay(self):
         self.add(600)

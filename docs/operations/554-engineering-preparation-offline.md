@@ -234,3 +234,25 @@ observações. Testes isolados cobrem dependência ausente, reinício, demanda
 independente e aquisição posterior sem repetição do lançamento. A detecção
 produtiva de ausência de progresso após o lançamento continua condicionada
 ao adapter real e à prova de sessão/turno, ainda não implementados.
+
+### R6 — adaptador Codex candidato e prova parcial de confinamento
+
+O módulo `engineering_codex.py` implementa RPC real do app-server:
+`initialize`, `thread/start`, `turn/start`, notificações de progresso e
+consumo, IDs de sessão/thread/turno e rejeição de resposta ambígua ou
+contadores ausentes. `EngineeringCodexRunner` acopla o supervisor ao modo
+`native_engineering` da unidade transitória; o harness prepara checkout
+limpo em tmpfs privado, aplica UID 53535, pins e controles de rede/sandbox,
+e preserva artefato e eventos privados. O Journal vincula progresso e o
+Budget recebe contadores cumulativos antes do terminal. Nenhuma CLI, timer
+ou serviço produtivo passou a construir esse runner automaticamente.
+
+Uma regressão física nova exigiu `fixture-ready.json` e detectou que
+`PrivateTmp=yes` ocultava o caminho da tentativa em `/var/tmp`, fazendo a
+unidade terminar sem executar o worker. `PrivateTmp=no` no modo de engenharia
+e `ReadWritePaths` restrito à tentativa permitiram a fixture física, com
+limites do cgroup, lease expirado, ausência e cleanup exatos. No modo de
+sondagem sem inferência, o mesmo UID/jail observou workspace ChatGPT estável,
+quota padrão e negação de auth/rede lateral às ferramentas. Isso não prova
+que a janela padrão se aplica ao futuro turno de projeto, nem que o
+adaptador completará um turno real: ver [gate do primeiro piloto](554-codex-first-pilot-gate.md).

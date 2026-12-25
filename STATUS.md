@@ -806,3 +806,19 @@ check aprovados. A execução segue restrita a fakes/fixture local. Adaptador
 Codex real, isolamento físico por tentativa, IDs reais de sessão/thread/turno,
 progresso, leases em execução real e conta do worker continuam sem prova.
 Supervisor automático e pilotos reais não foram iniciados.
+
+## Supervisor #554 · candidato R6 · 2026-12-25
+
+O candidato adiciona o adaptador RPC real do Codex app-server e o runner
+inativo `native_engineering`: checkout aprovado copiado para tmpfs privado,
+UID 53535, limites de cgroup, rede allowlist, sandbox de ferramentas,
+lease, IDs de sessão/thread/turno, progresso e consumo cumulativo no Budget.
+A regressão física da fixture passou a exigir prontidão do worker; revelou
+conflito de `PrivateTmp` com o caminho da tentativa em `/var/tmp`, corrigido
+no candidato. Sondagens reais somente de metadados, sem thread ou inferência,
+comprovaram execução do UID no jail, bloqueio de leitura de auth e rede
+lateral para ferramentas, limites e limpeza. A janela secundária observada
+foi nula e `reached` nulo; nenhuma delas concede cota. A referência
+independente da conta, a aplicabilidade ao futuro turno, o envelope privado,
+a certificação do SHA e o piloto real seguem pendentes. Nenhum serviço,
+timer, piloto ou política operacional foi ativado.
