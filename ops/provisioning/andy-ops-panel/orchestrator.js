@@ -134,8 +134,12 @@
       card(totals,"Reservas ativas",b.active_reservations,"Tentativas incertas: " + text(b.uncertain_attempts));
       if (b.quota.status === "known" && b.quota.valid_until * 1000 > Date.now()) {
         table(totals,["Janela","Percentual usado","Reset"],b.quota.windows.map(w => [w.kind,w.used_percent+"%",new Date(w.reset_at*1000).toISOString()]));
-        totals.append(node("p", b.quota.ordinary_allowed ? "Uso ordinário permitido na observação." : "Uso ordinário não confirmado."));
-      } else totals.append(node("p","Cota da conta desconhecida ou vencida."));
+        totals.append(node("p", b.quota.ordinary_allowed ? "Condições de cota confirmadas na observação (não autorizam despacho)." : "Admissão pela cota não confirmada."));
+      } else {
+        totals.append(node("p","Cota da conta desconhecida ou vencida."));
+        const c = b.quota.classification;
+        if (c?.secondary === "null" || c?.secondary === "absent") totals.append(node("p","Janela secundária não informada; aplicabilidade não comprovada."));
+      }
       totals.append(node("p","Percentuais não equivalem a tokens nem garantem capacidade futura."));
     } else {
     totals.append(node("p","Agregado histórico, custo, saldo e limite de assinatura: desconhecidos. O contrato não publica totais; cache e raciocínio não são somados novamente."));

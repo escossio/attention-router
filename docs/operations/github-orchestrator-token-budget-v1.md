@@ -13,12 +13,22 @@ controller.py (Journal, parse_events, sanitize_usage, Projection), native_harnes
 inalterado quando não se injeta o novo contrato. A autorização de um piloto
 histórico não habilita novos agentes.
 
-Na CLI do AGT, `codex --version` = 0.172.0; `codex app-server generate-json-schema`
-gerou GetAccountRateLimitsResponse, NullableGetAccountRateLimitsParams e
+Na R4, a CLI do AGT era 0.172.0; na R5, a versão observada é 0.180.0.
+`codex app-server generate-json-schema` gerou GetAccountResponse,
+GetAccountRateLimitsResponse, NullableGetAccountRateLimitsParams e
 ThreadTokenUsageUpdatedNotification. Referência oficial:
 https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md
 (account usage reads); usar schema da versão instalada como limite de compatibilidade.
-Campos oficiais: rateLimitsByLimitId, primary/secondary, usedPercent,
+Campos oficiais: `account/read` com `workspaceRouting.chatgptAccountId`
+experimental e `account/rateLimits/read` com `accountId`. O reader consulta
+a conta antes e depois da quota na mesma sessão e exige identidade ChatGPT,
+workspace estável e igualdade com a conta esperada aprovada pelo operador.
+`userId` pertence a outro espaço de identidade e não substitui o workspace.
+Ausência do roteamento experimental, troca de conta ou identidade divergente
+gera unknown. A consulta de quota sem `threadId` usa a configuração padrão
+não vinculada a projeto; aplicabilidade a um futuro turno de projeto ainda
+precisa de prova específica. Nenhuma identidade ou payload bruto é publicado.
+Demais campos oficiais: rateLimitsByLimitId, primary/secondary, usedPercent,
 resetsAt (epoch), windowDurationMins, ordinaryUsageAllowed, accountId.
 Se faltar identidade esperada, bucket, janela, reset, permissão ordinária,
 validade ou o método não estiver disponível, admission fail-closed. Não
@@ -41,7 +51,11 @@ ou alterar login/configuração não é prova segura autorizada. Mantido unknown
 sem nova sondagem, sem envelope inventado e sem ativação do reader.
 O mock JSON-RPC verifica
 método, resposta, timeout e ausência de outros RPCs; não representa saldo
-real. Os pilotos #538/#551 (20.577/22.149 tokens brutos) não calibram consumo
+real. Os testes sintéticos de identidade também não comprovam que o worker
+dedicado usa a conta aprovada. Janelas ausentes ou nulas, inclusive
+`spendControlReached` sem valor, continuam unknown salvo contrato positivo e
+independente de aplicabilidade; nunca indicam capacidade ilimitada. Os pilotos
+#538/#551 (20.577/22.149 tokens brutos) não calibram consumo
 de programação nem percentuais. Não atribuir as amostras a custo.
 
 Reuso de escossio/andy-codex-supervisor: inspeção de lab_policy.py

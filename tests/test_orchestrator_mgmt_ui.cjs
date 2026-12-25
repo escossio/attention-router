@@ -137,3 +137,24 @@ test("budget expires without fetch independently of health and progress", async 
   assert.doesNotMatch(flatten(root),/Turno iniciado/);
   assert.equal(fetches,1);
 });
+
+test("unknown secondary is not shown as zero or an admitted quota", async () => {
+  const observed=Date.parse(fixture.observed_at);
+  const data={...fixture,status:"fresh",budget:{version:1,active_reservations:1,reserved_tokens:100,
+    measured_tokens:0,uncertain_attempts:1,quota:{status:"unknown",
+      source:"codex-app-server/account/rateLimits/read",windows:[],
+      classification:{secondary:"null",identity:"unknown"}}}};
+  class Clock extends Date {static now() {return observed;}}
+  const root=new Element(),tab=new Element();
+  vm.runInContext(source,vm.createContext({
+    document:{getElementById:()=>root,querySelector:()=>tab,createElement:()=>new Element()},
+    Node:Element,Date:Clock,AbortController,setTimeout:()=>0,clearTimeout:()=>{},
+    window:{setInterval:()=>{}},fetch:async()=>({ok:true,json:async()=>data}),
+  }));
+  await tab.listeners.click();
+  const rendered=flatten(root);
+  assert.match(rendered,/Janela secundária não informada/);
+  assert.match(rendered,/Cota da conta desconhecida ou vencida/);
+  assert.match(rendered,/Tokens reservados/);
+  assert.doesNotMatch(rendered,/0%|Condições de cota confirmadas/);
+});

@@ -53,6 +53,32 @@ class OrchestratorTests(unittest.TestCase):
         self.assertNotIn("not exposed",json.dumps(view))
         self.assertEqual(self.sanitize(self.data,NOW+dt.timedelta(seconds=6))["budget"]["quota"]["status"],"unknown")
 
+    def test_typed_one_window_and_unknown_projection(self):
+        now=int(NOW.timestamp())
+        q={"source":"codex-app-server/account/rateLimits/read","status":"known",
+           "observed_at":now-1,"valid_until":now+5,"ordinary_allowed":True,
+           "topology":["primary"],"classification":{"identity":"verified","bucket":"coherent",
+           "ordinary":"allowed","spend":"clear","reached":"clear","primary":"valid",
+           "secondary":"non_applicable","private":"not exposed"},
+           "windows":[{"kind":"primary","used_percent":15,"reset_at":now+10,"duration_minutes":60}],
+           "_binding":"not exposed"}
+        self.data["budget"]={"version":1,"active_reservations":1,"reserved_tokens":100,
+                             "measured_tokens":40,"uncertain_attempts":1,"quota":q}
+        view=self.sanitize(self.data,NOW)["budget"]
+        self.assertEqual(view["quota"]["topology"],["primary"])
+        self.assertTrue(view["quota"]["ordinary_allowed"])
+        self.assertNotIn("not exposed",json.dumps(view))
+        expired=self.sanitize(self.data,NOW+dt.timedelta(seconds=6))["budget"]
+        self.assertEqual(expired["quota"]["status"],"unknown")
+        self.assertEqual(expired["active_reservations"],1)
+        q["classification"]["secondary"]="null"
+        with self.assertRaises(ValueError):
+            self.sanitize(self.data,NOW)
+        q.update(status="unknown",windows=[])
+        view=self.sanitize(self.data,NOW)["budget"]
+        self.assertEqual(view["quota"]["classification"]["secondary"],"null")
+        self.assertEqual(view["quota"]["windows"],[])
+
     def test_composed_health_and_budget_expire_independently(self):
         observed = dt.datetime.fromisoformat(self.data["observed_at"])
         stamp = int(observed.timestamp())
