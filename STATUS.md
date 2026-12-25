@@ -782,3 +782,27 @@ próxima ação e janela de reavaliação de 5 minutos em Journal privado. Elas
 não ocupam slots nem geram claim. Teste sintético cobre reinício, espera por
 dependência, demanda independente e aquisição posterior. Continua pendente
 adapter real e homologação física antes de qualquer piloto Codex.
+
+# R5 — cotas #553 / PR #562 (2026-12-25)
+
+O leitor candidato verifica `account/read` antes e depois de
+`account/rateLimits/read` na mesma sessão Codex e exige workspace ChatGPT
+estável igual ao `accountId` da quota e à identidade aprovada. Falta do campo
+experimental, troca de conta e divergência ficam unknown. Teste de regressão
+reproduziu antes da correção a aceitação de quota sem prova independente.
+116 testes dirigidos PASS, 100 subtestes; Ruff PASS. A conta do worker dedicado,
+a aplicabilidade das janelas a turnos de projeto e o envelope privado seguem
+sem prova; nenhum leitor ou supervisor foi ativado. Certificação distribuída
+do novo SHA e auditoria independente ainda pendentes. Histórico e job 950
+foram preservados.
+
+## Supervisor #554 · integração R5 · 2026-12-25
+
+O candidato empilhado incorporou o novo leitor de cotas #553 e atualizou
+o fixture RPC de integração para verificar a identidade antes e depois da
+leitura. O fixture antigo falhou de forma segura após o novo contrato; 80
+testes dirigidos e 57 subtestes passaram após a adaptação, com Ruff e diff
+check aprovados. A execução segue restrita a fakes/fixture local. Adaptador
+Codex real, isolamento físico por tentativa, IDs reais de sessão/thread/turno,
+progresso, leases em execução real e conta do worker continuam sem prova.
+Supervisor automático e pilotos reais não foram iniciados.

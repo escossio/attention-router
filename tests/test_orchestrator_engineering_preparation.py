@@ -174,8 +174,13 @@ class Integration(unittest.TestCase):
             "a=json.loads(sys.stdin.readline()); assert a['method']=='initialize'\n"
             "print(json.dumps({'id':a['id'],'result':{'codexHome':'/fixture','platformFamily':'unix','platformOs':'linux','userAgent':'fixture'}}),flush=True)\n"
             "a=json.loads(sys.stdin.readline()); assert a['method']=='initialized'\n"
+            "a=json.loads(sys.stdin.readline()); assert a['method']=='account/read'\n"
+            "account={'account':{'type':'chatgpt'},'requiresOpenaiAuth':True,'workspaceRouting':{'chatgptAccountId':'synthetic'}}\n"
+            "print(json.dumps({'id':a['id'],'result':account}),flush=True)\n"
             "a=json.loads(sys.stdin.readline()); assert a['method']=='account/rateLimits/read'\n"
             "print(json.dumps({'id':a['id'],'result':" + repr(wire) + "}),flush=True)\n"
+            "a=json.loads(sys.stdin.readline()); assert a['method']=='account/read'\n"
+            "print(json.dumps({'id':a['id'],'result':account}),flush=True)\n"
             "sys.stdin.read()\n"
         )
         stub.chmod(0o700)
