@@ -42,6 +42,7 @@ WORK="$BASE/work/$RUN_ID"
 LOG="$BASE/logs/$RUN_ID.log"
 RESULT="$BASE/results/$RUN_ID.json"
 PG_NAME="andy-ci-pg-$SHORT-$$"
+PG_ATTEMPT=0
 mkdir -p "$BASE"/{repos,work,logs,results,envs,shards,cache/pip,cache/npm,cache/gradle}
 exec 9>"$BASE/worker.lock"
 if ! flock -n 9; then
@@ -64,7 +65,10 @@ finish() {
     docker logs --tail 100 "$PG_NAME" 2>&1 || true
     echo "CI_POSTGRES_CONTAINER_LOG_END"
   fi
-  if docker inspect "$PG_NAME" >/dev/null 2>&1; then
+  if [[ $PG_ATTEMPT -eq 1 ]] && ! docker info >/dev/null 2>&1; then
+    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+    rc=70
+  elif docker inspect "$PG_NAME" >/dev/null 2>&1; then
     if ! docker rm -fv "$PG_NAME" >/dev/null; then
       echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
       rc=70
@@ -207,6 +211,7 @@ run_postgres() {
     docker pull "$POSTGRES_CI_IMAGE" >/dev/null
   fi
   echo "CI_POSTGRES_STAGE=docker_start"
+  PG_ATTEMPT=1
   docker run -d --name "$PG_NAME" \
     --label "com.escossio.ci.run-id=$RUN_ID" \
     --label "com.escossio.ci.sha=$SHA" \

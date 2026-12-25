@@ -25,8 +25,31 @@ PG_IMAGE="${POSTGRES_TEST_IMAGE:-$DEFAULT_POSTGRES_TEST_IMAGE}"
 RUNNER_IMAGE="${POSTGRES_TEST_RUNNER_IMAGE:-attention-router-test-runner:public-local}"
 PG="attention-router-pg-test-${RANDOM}-${RANDOM}"; RUNNER="attention-router-test-runner-${RANDOM}-${RANDOM}"; NETWORK="attention-router-test-net-${RANDOM}-${RANDOM}"
 USER_NAME="ar_test"; DB_NAME="attention_router_test"; PASSWORD="$(openssl rand -hex 24)"; TARGET="${POSTGRES_TEST_TARGET:-head}"
-cleanup() { docker rm -fv "$RUNNER" "$PG" >/dev/null 2>&1 || true; docker network rm "$NETWORK" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
+cleanup() {
+  local rc=$?
+  local cleanup_failed=0
+  trap - EXIT
+  if ! docker info >/dev/null 2>&1; then
+    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+    exit 70
+  fi
+  for name in "$RUNNER" "$PG"; do
+    if docker inspect "$name" >/dev/null 2>&1; then
+      docker rm -fv "$name" >/dev/null 2>&1 || cleanup_failed=1
+    fi
+  done
+  if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+    docker network rm "$NETWORK" >/dev/null 2>&1 || cleanup_failed=1
+  fi
+  if (( cleanup_failed )); then
+    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+    rc=70
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || docker pull "$PG_IMAGE" >/dev/null
 docker network create "$NETWORK" >/dev/null
 BUILD_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"

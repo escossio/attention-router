@@ -1,5 +1,14 @@
 # Project status
 
+## CI recovery R3 candidate · 2026-12-25
+
+R2 candidate `f2697d8` is extended with a bounded operator disposition helper,
+publisher singleton exclusion, and PostgreSQL cleanup failure signaling.
+The helper is dry-run by default and cannot publish or dispatch. Live rollout
+requires a drained window, consistent backups, isolated replay, exact hashes,
+and verification of the current GitHub checks. Interrupted attempts without
+complete proof remain `UNRECONCILED`; no historical PASS is inferred.
+
 ## Lote A offline #428 · 2026-11-30
 
 NO_GO para validação operacional integrada: RC-001 continua impedindo o ensaio

@@ -81,6 +81,17 @@ class Lifecycle:
         This is a disposition of uncertainty, never a terminal test result or
         authority to release a physical worker reservation.
         """
+        with self.lock("daemon") as acquired:
+            if not acquired:
+                raise Uncertain("DISPOSITION_PUBLISHER_ACTIVE")
+            return self._hold_unreconciled_locked(
+                job_id, repository=repository, pr_number=pr_number, sha=sha,
+                suite=suite, check_run_id=check_run_id, reason=reason,
+                evidence_sha256=evidence_sha256,
+            )
+
+    def _hold_unreconciled_locked(self, job_id, *, repository, pr_number, sha,
+                                  suite, check_run_id, reason, evidence_sha256):
         if (reason not in {"TERMINAL_PROOF_INCOMPLETE", "NO_TERMINAL_EVIDENCE",
                            "LEGACY_ATTEMPT_UNLINKED"}
                 or len(evidence_sha256) != 64

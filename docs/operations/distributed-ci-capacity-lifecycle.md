@@ -24,6 +24,19 @@ O lock singleton do publisher é mantido pelo processo, em inode estável no dir
 
 ### Recuperação de despacho interrompido
 
+Em uma janela excepcional com os dois publishers drenados, o operador pode
+usar `ci_dispatch_reconcile.py --database <snapshot> --manifest <manifesto>`
+para conferir todas as identidades sem escrita. O manifesto privado contém
+fila, job, repositório, PR, SHA, suíte, check-run, classificação limitada e
+digest da evidência; a forma `--apply` requer `mode=authorized-live`.
+Repetir primeiro sobre cópia transacional atualizada e verificar
+`integrity_check`, estados pendentes e idempotência. No banco vivo, confirmar
+backup e ausência de controladores, aplicar o mesmo manifesto e conferir cada
+registro em `ci_dispatch_dispositions`. O método toma o lock singleton da fila;
+um publisher ativo bloqueia a disposição. Essa operação não executa testes,
+não conclui checks e não libera reservas do Host Registry. Caso um item
+divirja, parar e investigar; itens já aplicados permanecem auditáveis.
+
 Uma queda do controlador, lease vencido, resposta SSH parcial ou exceção durante
 `dispatch` deixa a linha em `UNRECONCILED`, preservando `check_run_id`, SHA e
 suíte, sem PATCH de conclusão. Reinícios subsequentes não reencaminham o teste
