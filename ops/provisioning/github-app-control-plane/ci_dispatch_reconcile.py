@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
@@ -50,38 +51,42 @@ def reconcile(database: Path, manifest: Path, *, apply: bool) -> list[tuple]:
     if apply:
         # Reject a mismatched manifest before any schema or job mutation.
         reconcile(database, manifest, apply=False)
-        # The normal publisher installation path owns this additive schema.
-        # The operator helper may install it first in a drained recovery window.
-        with sqlite3.connect(database, timeout=15) as db:
+        # Hold every publisher lock before schema changes. A batch may still
+        # stop after earlier dispositions; rerun the exact manifest to resume.
+        with ExitStack() as locks:
             for table in sorted({row["table"] for row in rows}):
-                Lifecycle(database, table, None).install(db)
-                db.commit()
+                if not locks.enter_context(Lifecycle(database, table, None).lock("daemon")):
+                    raise Uncertain("DISPOSITION_PUBLISHER_ACTIVE")
+            with sqlite3.connect(database, timeout=15) as db:
+                for table in sorted({row["table"] for row in rows}):
+                    Lifecycle(database, table, None).install(db)
+                    db.commit()
+            for row in rows:
+                table, job_id = row["table"], row["job_id"]
+                changed = Lifecycle(database, table, None)._hold_unreconciled_locked(
+                    job_id, repository=row["repository"], pr_number=row["pr_number"],
+                    sha=row["sha"], suite=row["suite"], check_run_id=row["check_run_id"],
+                    reason=row["classification"], evidence_sha256=row["evidence_sha256"],
+                )
+                result.append((table, job_id, "HELD" if changed else "ALREADY_HELD"))
+        return result
     for row in rows:
         table, job_id = row["table"], row["job_id"]
-        lifecycle = Lifecycle(database, table, None)
         expected = (row["repository"], row["pr_number"], row["sha"],
                     row["suite"], row["check_run_id"])
-        if not apply:
-            with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
-                db.row_factory = sqlite3.Row
-                current = db.execute(f"SELECT * FROM {table} WHERE id=?", (job_id,)).fetchone()
-            if current is None:
-                raise Uncertain("DISPOSITION_JOB_MISSING")
-            actual = (current["repository"], current["pr_number"], current["head_sha"],
-                      current["suite"] if table == "distributed_shadow_jobs" else "postgres",
-                      current["check_run_id"])
-            if actual != expected or current["state"] not in {"RUNNING", "UNRECONCILED"}:
-                raise Uncertain("DISPOSITION_PREFLIGHT_MISMATCH")
-            if current["phase"] not in {None, "dispatch"} or current["publication"] is not None:
-                raise Uncertain("DISPOSITION_UNSAFE_STATE")
-            result.append((table, job_id, "READY"))
-            continue
-        changed = lifecycle.hold_unreconciled(
-            job_id, repository=row["repository"], pr_number=row["pr_number"],
-            sha=row["sha"], suite=row["suite"], check_run_id=row["check_run_id"],
-            reason=row["classification"], evidence_sha256=row["evidence_sha256"],
-        )
-        result.append((table, job_id, "HELD" if changed else "ALREADY_HELD"))
+        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            db.row_factory = sqlite3.Row
+            current = db.execute(f"SELECT * FROM {table} WHERE id=?", (job_id,)).fetchone()
+        if current is None:
+            raise Uncertain("DISPOSITION_JOB_MISSING")
+        actual = (current["repository"], current["pr_number"], current["head_sha"],
+                  current["suite"] if table == "distributed_shadow_jobs" else "postgres",
+                  current["check_run_id"])
+        if actual != expected or current["state"] not in {"RUNNING", "UNRECONCILED"}:
+            raise Uncertain("DISPOSITION_PREFLIGHT_MISMATCH")
+        if current["phase"] not in {None, "dispatch"} or current["publication"] is not None:
+            raise Uncertain("DISPOSITION_UNSAFE_STATE")
+        result.append((table, job_id, "READY"))
     return result
 
 

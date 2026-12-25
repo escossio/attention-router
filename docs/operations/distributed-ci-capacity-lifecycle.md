@@ -36,6 +36,11 @@ registro em `ci_dispatch_dispositions`. O método toma o lock singleton da fila;
 um publisher ativo bloqueia a disposição. Essa operação não executa testes,
 não conclui checks e não libera reservas do Host Registry. Caso um item
 divirja, parar e investigar; itens já aplicados permanecem auditáveis.
+O helper adquire os locks de todas as filas do manifesto antes de instalar
+qualquer schema aditivo. O manifesto inteiro passa por preflight sem escrita;
+se houver interrupção durante a aplicação, disposições anteriores continuam
+registradas e a repetição do mesmo manifesto as reconhece por identidade.
+O lote não é uma transação única: conferir cada recibo antes da retomada.
 
 Uma queda do controlador, lease vencido, resposta SSH parcial ou exceção durante
 `dispatch` deixa a linha em `UNRECONCILED`, preservando `check_run_id`, SHA e
@@ -59,6 +64,10 @@ registrar FAIL nessas interrupções, mesmo quando o último comando anterior
 retornou zero. A limpeza de seu container PostgreSQL é limitada ao nome da
 própria tentativa; indisponibilidade do Docker ou falha de remoção gera rc 70
 e não pode ser relatada como PASS.
+Falha de `docker inspect` não comprova ausência: a limpeza confere listagem
+exata e bem-sucedida antes de aceitar ausência. Objetos presentes exigem
+label da tentativa e são removidos por ID; erro de inspeção/listagem,
+identidade divergente ou remoção falha produzem cleanup não verificado.
 
 ## Saneamento com autorização própria
 

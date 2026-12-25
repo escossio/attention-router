@@ -60,18 +60,39 @@ echo "CI_STARTED_AT=$STARTED_AT"
 finish() {
   rc=$?
   trap - EXIT
-  if [[ $rc -ne 0 ]] && docker inspect "$PG_NAME" >/dev/null 2>&1; then
-    echo "CI_POSTGRES_CONTAINER_LOG_BEGIN"
-    docker logs --tail 100 "$PG_NAME" 2>&1 || true
-    echo "CI_POSTGRES_CONTAINER_LOG_END"
-  fi
-  if [[ $PG_ATTEMPT -eq 1 ]] && ! docker info >/dev/null 2>&1; then
-    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
-    rc=70
-  elif docker inspect "$PG_NAME" >/dev/null 2>&1; then
-    if ! docker rm -fv "$PG_NAME" >/dev/null; then
+  if [[ $PG_ATTEMPT -eq 1 ]]; then
+    if ! docker info >/dev/null 2>&1; then
       echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
       rc=70
+    else
+      local identity owner object_id matches
+      if identity=$(docker inspect --format '{{.Id}}|{{ index .Config.Labels "com.escossio.ci.run-id" }}' "$PG_NAME" 2>/dev/null); then
+        object_id=${identity%%|*}
+        owner=${identity#*|}
+        if [[ -z "$object_id" || "$owner" != "$RUN_ID" ]]; then
+          echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+          rc=70
+        else
+          if [[ $rc -ne 0 ]]; then
+            echo "CI_POSTGRES_CONTAINER_LOG_BEGIN"
+            docker logs --tail 100 "$PG_NAME" 2>&1 || true
+            echo "CI_POSTGRES_CONTAINER_LOG_END"
+          fi
+          if ! docker rm -fv "$object_id" >/dev/null; then
+            echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+            rc=70
+          fi
+        fi
+      elif matches=$(docker ps -a --filter "name=^/${PG_NAME}$" --format '{{.Names}}' 2>/dev/null); then
+        # A successful exact list proves absence; a failed inspect alone does not.
+        if [[ -n "$matches" ]]; then
+          echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+          rc=70
+        fi
+      else
+        echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+        rc=70
+      fi
     fi
   fi
   if [[ -d "$WORK" ]]; then

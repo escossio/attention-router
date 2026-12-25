@@ -788,3 +788,14 @@ containers residuais para reconciliação. Testes focais: 114 PASS antes da
 disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-check
 PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
 produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.
+
+## Recuperação CI R5 · 2026-12-25 · revisão de cleanup e lock (#324)
+
+O candidato do PR #564 distingue falha de `docker inspect` de ausência
+comprovada por listagem exata; valida o label da tentativa e remove por ID.
+O reconciliador adquire os locks de todas as filas antes de instalar schema,
+com retomada idempotente de lote parcial. Contraprovas reproduziram os defeitos
+anteriores; 133 testes dirigidos passaram, Ruff, bash -n e diff-check passaram.
+Código candidato ainda não instalado; seis holds, recibos e checks históricos
+não foram alterados. Revisão independente e gates oficiais por SHA continuam
+necessários antes de integração ou promoção.
