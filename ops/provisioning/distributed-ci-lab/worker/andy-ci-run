@@ -98,6 +98,8 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -d "$MIRROR" ]]; then
   git clone --mirror "$REPO_URL" "$MIRROR"

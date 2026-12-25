@@ -54,6 +54,11 @@ identifica a tentativa por label. Volumes antigos sem vínculo de propriedade
 comprovado não são coletados por esse mecanismo. A coleta de recursos de CI
 deve simular a seleção, preservar execuções ativas e emitir manifesto por
 recurso, origem e motivo; idade e anonimato isolados não autorizam remoção.
+O runner trata INT e TERM como rc 130/143 antes do trap EXIT. Seu recibo deve
+registrar FAIL nessas interrupções, mesmo quando o último comando anterior
+retornou zero. A limpeza de seu container PostgreSQL é limitada ao nome da
+própria tentativa; indisponibilidade do Docker ou falha de remoção gera rc 70
+e não pode ser relatada como PASS.
 
 ## Saneamento com autorização própria
 

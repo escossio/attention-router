@@ -4,6 +4,8 @@
 
 R2 candidate `f2697d8` is extended with a bounded operator disposition helper,
 publisher singleton exclusion, and PostgreSQL cleanup failure signaling.
+An isolated signal probe also found that TERM could produce a PASS receipt;
+the runner now exits with rc 130/143 before EXIT cleanup, preserving FAIL.
 The helper is dry-run by default and cannot publish or dispatch. Live rollout
 requires a drained window, consistent backups, isolated replay, exact hashes,
 and verification of the current GitHub checks. Interrupted attempts without
