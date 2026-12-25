@@ -765,3 +765,15 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+## Recuperação CI R2 · 2026-12-25 · candidato local sem implantação
+
+Checkout isolado da main `17d33a18c506906f17ea91b959606a5df4e07c01`:
+o lifecycle passou a manter despachos interrompidos ou com SSH incerto em
+`UNRECONCILED`, sem conclusão automática do check; a disposição manual de
+incerteza ganhou registro exato e idempotente. O harness PostgreSQL passou
+a remover volumes anônimos do container descartável, e o runner preserva
+containers residuais para reconciliação. Testes focais: 114 PASS antes da
+disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-check
+PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
+produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.

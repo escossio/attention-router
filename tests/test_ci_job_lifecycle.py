@@ -362,10 +362,57 @@ def test_recovery_resumes_safe_claim_but_quarantines_expired_dispatch(staging):
     manager.recover(active=[job_id])
     assert read(staging, job_id)["state"] == "RUNNING"
     manager.recover()
-    drive(staging, execute=lambda _: pytest.fail("ambiguous SSH dispatch must not repeat"))
+    assert manager.claim(1) == []  # ambiguous SSH dispatch must not repeat
     assert read(staging, job_id)["state"] == "UNRECONCILED"
-    assert github.checks[1]["conclusion"] == "action_required"
+    assert github.checks[1].get("conclusion") is None
+    assert github.completions == 0
+    manager.recover(restart=True)
+    manager.recover(restart=True)
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert github.completions == 0
     assert read(staging, old_id)["state"] == "RUNNING"
+
+
+@pytest.mark.parametrize("failure", [OSError("ssh lost"), RuntimeError("partial receipt")])
+def test_dispatch_loss_keeps_check_unpublished_and_never_retries(staging, failure):
+    _, github, _, manager = staging
+    job_id = enqueue(staging)
+
+    def lost(_job):
+        raise failure
+
+    drive(staging, execute=lost)
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert read(staging, job_id)["publication"] is None
+    assert manager.claim(1) == []
+    manager.recover(restart=True)
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert github.checks[1].get("conclusion") is None
+    assert github.completions == 0
+
+
+def test_operator_hold_is_exact_auditable_and_idempotent(staging):
+    _, github, _, manager = staging
+    job_id = enqueue(staging)
+    [job] = manager.claim(1)
+    manager.ensure_check(job, "distributed-python", "test-token",
+                         lambda external: github.create("test-token", external))
+    manager.begin_dispatch(job)
+    kwargs = dict(repository="escossio/attention-router", pr_number=17,
+                  sha=SHA, suite="python", check_run_id=1,
+                  reason="TERMINAL_PROOF_INCOMPLETE", evidence_sha256="b" * 64)
+    with pytest.raises(RuntimeError, match="DISPOSITION_IDENTITY_MISMATCH"):
+        manager.hold_unreconciled(job_id, **{**kwargs, "sha": "c" * 40})
+    assert manager.hold_unreconciled(job_id, **kwargs) is True
+    assert manager.hold_unreconciled(job_id, **kwargs) is False
+    with pytest.raises(RuntimeError, match="DISPOSITION_EVIDENCE_CONFLICT"):
+        manager.hold_unreconciled(job_id, **{**kwargs, "evidence_sha256": "d" * 64})
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert manager.claim(1) == []
+    with sqlite3.connect(manager.path) as db:
+        rows = db.execute("SELECT reason,evidence_sha256 FROM ci_dispatch_dispositions").fetchall()
+    assert rows == [("TERMINAL_PROOF_INCOMPLETE", "b" * 64)]
+    assert github.completions == 0
 
 
 def test_main_priority_does_not_take_worker_or_queue_lease(staging):

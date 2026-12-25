@@ -25,13 +25,13 @@ PG_IMAGE="${POSTGRES_TEST_IMAGE:-$DEFAULT_POSTGRES_TEST_IMAGE}"
 RUNNER_IMAGE="${POSTGRES_TEST_RUNNER_IMAGE:-attention-router-test-runner:public-local}"
 PG="attention-router-pg-test-${RANDOM}-${RANDOM}"; RUNNER="attention-router-test-runner-${RANDOM}-${RANDOM}"; NETWORK="attention-router-test-net-${RANDOM}-${RANDOM}"
 USER_NAME="ar_test"; DB_NAME="attention_router_test"; PASSWORD="$(openssl rand -hex 24)"; TARGET="${POSTGRES_TEST_TARGET:-head}"
-cleanup() { docker rm -f "$RUNNER" "$PG" >/dev/null 2>&1 || true; docker network rm "$NETWORK" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -fv "$RUNNER" "$PG" >/dev/null 2>&1 || true; docker network rm "$NETWORK" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || docker pull "$PG_IMAGE" >/dev/null
 docker network create "$NETWORK" >/dev/null
 BUILD_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 docker build --quiet --build-arg ATTENTION_ROUTER_BUILD_SHA="$BUILD_SHA" -t "$RUNNER_IMAGE" "$ROOT_DIR" >/dev/null
-docker run -d --name "$PG" --network "$NETWORK" --network-alias postgres -e POSTGRES_USER="$USER_NAME" -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB="$DB_NAME" --health-cmd="pg_isready -U $USER_NAME -d $DB_NAME" --health-interval=1s --health-timeout=2s --health-retries=30 "$PG_IMAGE" >/dev/null
+docker run -d --name "$PG" --label "com.escossio.ci.harness=postgres-test" --label "com.escossio.ci.sha=$BUILD_SHA" --network "$NETWORK" --network-alias postgres -e POSTGRES_USER="$USER_NAME" -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB="$DB_NAME" --health-cmd="pg_isready -U $USER_NAME -d $DB_NAME" --health-interval=1s --health-timeout=2s --health-retries=30 "$PG_IMAGE" >/dev/null
 for _ in $(seq 1 60); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$PG" 2>/dev/null || true)" = healthy ] && break; sleep 1; done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$PG")" = healthy ] || exit 1
 case "$TARGET" in 0023|rehearsal|zero|legacy) REVISION=0023_human_execution_auth ;; 0025|head|newhea) REVISION=head ;; *) echo "Unsupported POSTGRES_TEST_TARGET: $TARGET" >&2; exit 2 ;; esac

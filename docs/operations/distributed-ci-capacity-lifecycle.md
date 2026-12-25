@@ -12,7 +12,7 @@ A fila existente de cada publisher continua no mesmo SQLite. O Host Registry for
 | `PASS`, `FAIL`, `NOT_APPLICABLE` | Evidência de sucesso, falha efetiva do runner e dispensa pela política de impacto, respectivamente. A emissão da main continua exigindo execução real. |
 | `STALE` | PR fechado ou SHA alterado. Um check próprio já criado recebe `cancelled`. A evidência do job anterior continua no histórico. |
 | `INFRA_EXHAUSTED` | Infraestrutura ou prazo de admissão esgotados. O check próprio recebe `action_required`. |
-| `UNRECONCILED` | A autoridade, o recibo ou a publicação não puderam ser conciliados. A linha exige ação de operador e preserva as evidências. Quando o check é conhecido e autorizado, o publisher tenta publicar `action_required`. |
+| `UNRECONCILED` | A autoridade, o recibo ou a publicação não puderam ser conciliados. A linha exige ação de operador e preserva as evidências. Despacho interrompido não publica conclusão somente pelo vencimento de lease ou perda de SSH. |
 
 Quando o scheduler confirma que nenhum teste foi admitido por capacidade, o modo persistente usa rc 75 e `CI_DISTRIBUTED_ADMISSION=WAITING_CAPACITY`. O publisher mantém o mesmo check e retorna a linha para elegibilidade posterior. O backoff vai de 5 a 60 s e o prazo de admissão é de 60 min a partir do enfileiramento. A publicação tem orçamento separado de 5 min. O scheduler continua usando suas regras de elegibilidade, o worker continua rejeitando o segundo proprietário do lock e o recibo PostgreSQL passa pelo mesmo validador v5. A descoberta descartável pode ser repetida. Uma perda de conexão durante um despacho de testes exige conciliação de resultado e evita novo despacho automático nessa linha.
 
@@ -21,6 +21,26 @@ Cada batch atende no máximo uma suíte por PR no publisher shadow. Há até tr�
 O `external_id` combina PR, SHA e suíte no repositório. Em resposta de criação perdida, procurar pelo vínculo exato em todas as páginas e evitar outro POST enquanto faltar prova da primeira publicação. O resultado completo é durável antes de publicar. Uma resposta de PATCH perdida é reconciliada por leitura. Não reexecutar testes para repetir publicação. Tratar uma conclusão remota contraditória como pendência.
 
 O lock singleton do publisher é mantido pelo processo, em inode estável no diretório SQLite. Reinício libera claims e resultados que têm transição segura. Um despacho sem resposta permanece isolado até o vencimento do lease de 35 min, superior ao limite do subprocesso. O reconciliador reconhece claims ativos do próprio processo. Lease expirado gera investigação de resultado, sem interromper o worker. O operador pode encontrar a prova nativa depois do vencimento. Um check desconhecido, fora da App autorizada ou inacessível exige investigação humana. O auditador lista `PENDING`, `RUNNING`, `FINALIZING` e `UNRECONCILED`, inclusive o estado legado.
+
+### Recuperação de despacho interrompido
+
+Uma queda do controlador, lease vencido, resposta SSH parcial ou exceção durante
+`dispatch` deixa a linha em `UNRECONCILED`, preservando `check_run_id`, SHA e
+suíte, sem PATCH de conclusão. Reinícios subsequentes não reencaminham o teste
+nem concluem o check. `Lifecycle.hold_unreconciled` registra uma disposição
+operacional de incerteza por identidade exata e SHA-256 de evidência na tabela
+`ci_dispatch_dispositions`; a mesma decisão é idempotente e evidência
+contraditória bloqueia. Esse registro não certifica PASS/FAIL e não libera a
+admissão física. Certificação posterior exige recibo terminal, log, código de
+retorno e resumo do scheduler vinculados à tentativa, além de identidade do
+job/check/App/SHA/worker. Sem essa cadeia, o check permanece sem conclusão
+até decisão específica.
+
+O harness PostgreSQL descartável remove seu container com `docker rm -v` e
+identifica a tentativa por label. Volumes antigos sem vínculo de propriedade
+comprovado não são coletados por esse mecanismo. A coleta de recursos de CI
+deve simular a seleção, preservar execuções ativas e emitir manifesto por
+recurso, origem e motivo; idade e anonimato isolados não autorizam remoção.
 
 ## Saneamento com autorização própria
 
