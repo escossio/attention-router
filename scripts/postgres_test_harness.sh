@@ -25,18 +25,62 @@ PG_IMAGE="${POSTGRES_TEST_IMAGE:-$DEFAULT_POSTGRES_TEST_IMAGE}"
 RUNNER_IMAGE="${POSTGRES_TEST_RUNNER_IMAGE:-attention-router-test-runner:public-local}"
 PG="attention-router-pg-test-${RANDOM}-${RANDOM}"; RUNNER="attention-router-test-runner-${RANDOM}-${RANDOM}"; NETWORK="attention-router-test-net-${RANDOM}-${RANDOM}"
 USER_NAME="ar_test"; DB_NAME="attention_router_test"; PASSWORD="$(openssl rand -hex 24)"; TARGET="${POSTGRES_TEST_TARGET:-head}"
-cleanup() { docker rm -f "$RUNNER" "$PG" >/dev/null 2>&1 || true; docker network rm "$NETWORK" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
+cleanup() {
+  local rc=$?
+  local cleanup_failed=0
+  local name identity owner object_id matches
+  trap - EXIT
+  if ! docker info >/dev/null 2>&1; then
+    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+    exit 70
+  fi
+  for name in "$RUNNER" "$PG"; do
+    if identity=$(docker inspect --format '{{.Id}}|{{ index .Config.Labels "com.escossio.ci.harness-run" }}' "$name" 2>/dev/null); then
+      object_id=${identity%%|*}
+      owner=${identity#*|}
+      if [[ -n "$object_id" && "$owner" == "$PG" ]]; then
+        docker rm -fv "$object_id" >/dev/null 2>&1 || cleanup_failed=1
+      else
+        cleanup_failed=1
+      fi
+    elif matches=$(docker ps -a --filter "name=^/${name}$" --format '{{.Names}}' 2>/dev/null); then
+      [[ -z "$matches" ]] || cleanup_failed=1
+    else
+      cleanup_failed=1
+    fi
+  done
+  if identity=$(docker network inspect --format '{{.Id}}|{{ index .Labels "com.escossio.ci.harness-run" }}' "$NETWORK" 2>/dev/null); then
+    object_id=${identity%%|*}
+    owner=${identity#*|}
+    if [[ -n "$object_id" && "$owner" == "$PG" ]]; then
+      docker network rm "$object_id" >/dev/null 2>&1 || cleanup_failed=1
+    else
+      cleanup_failed=1
+    fi
+  elif matches=$(docker network ls --filter "name=^${NETWORK}$" --format '{{.Name}}' 2>/dev/null); then
+    [[ -z "$matches" ]] || cleanup_failed=1
+  else
+    cleanup_failed=1
+  fi
+  if (( cleanup_failed )); then
+    echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+    rc=70
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 docker image inspect "$PG_IMAGE" >/dev/null 2>&1 || docker pull "$PG_IMAGE" >/dev/null
-docker network create "$NETWORK" >/dev/null
+docker network create --label "com.escossio.ci.harness-run=$PG" "$NETWORK" >/dev/null
 BUILD_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 docker build --quiet --build-arg ATTENTION_ROUTER_BUILD_SHA="$BUILD_SHA" -t "$RUNNER_IMAGE" "$ROOT_DIR" >/dev/null
-docker run -d --name "$PG" --network "$NETWORK" --network-alias postgres -e POSTGRES_USER="$USER_NAME" -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB="$DB_NAME" --health-cmd="pg_isready -U $USER_NAME -d $DB_NAME" --health-interval=1s --health-timeout=2s --health-retries=30 "$PG_IMAGE" >/dev/null
+docker run -d --name "$PG" --label "com.escossio.ci.harness=postgres-test" --label "com.escossio.ci.harness-run=$PG" --label "com.escossio.ci.sha=$BUILD_SHA" --network "$NETWORK" --network-alias postgres -e POSTGRES_USER="$USER_NAME" -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_DB="$DB_NAME" --health-cmd="pg_isready -U $USER_NAME -d $DB_NAME" --health-interval=1s --health-timeout=2s --health-retries=30 "$PG_IMAGE" >/dev/null
 for _ in $(seq 1 60); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$PG" 2>/dev/null || true)" = healthy ] && break; sleep 1; done
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$PG")" = healthy ] || exit 1
 case "$TARGET" in 0023|rehearsal|zero|legacy) REVISION=0023_human_execution_auth ;; 0025|head|newhea) REVISION=head ;; *) echo "Unsupported POSTGRES_TEST_TARGET: $TARGET" >&2; exit 2 ;; esac
 DATABASE_URL="postgresql+psycopg://${USER_NAME}:${PASSWORD}@postgres:5432/${DB_NAME}"
-run_runner() { docker run --rm --name "$RUNNER" --network "$NETWORK" -e DATABASE_URL="$DATABASE_URL" -e APP_ENV=test -e PUBLIC_POSTGRES_TEST_URL="$DATABASE_URL" -e ADMIN_AUTH_ENABLED=false -e META_WEBHOOK_DISPATCH_ENABLED=false -e INTERNAL_INGRESS_HMAC_SECRET="test-only-harness-secret-012345678901234567890123" "$RUNNER_IMAGE" "$@"; }
+run_runner() { docker run --rm --name "$RUNNER" --label "com.escossio.ci.harness-run=$PG" --network "$NETWORK" -e DATABASE_URL="$DATABASE_URL" -e APP_ENV=test -e PUBLIC_POSTGRES_TEST_URL="$DATABASE_URL" -e ADMIN_AUTH_ENABLED=false -e META_WEBHOOK_DISPATCH_ENABLED=false -e INTERNAL_INGRESS_HMAC_SECRET="test-only-harness-secret-012345678901234567890123" "$RUNNER_IMAGE" "$@"; }
 run_runner python -m alembic upgrade "$REVISION"
 if [ "$TARGET" = zero ]; then
   run_runner python -m alembic upgrade 0024_execution_intent

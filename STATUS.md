@@ -1,5 +1,16 @@
 # Project status
 
+## CI recovery R3 candidate · 2026-12-25
+
+R2 candidate `f2697d8` is extended with a bounded operator disposition helper,
+publisher singleton exclusion, and PostgreSQL cleanup failure signaling.
+An isolated signal probe also found that TERM could produce a PASS receipt;
+the runner now exits with rc 130/143 before EXIT cleanup, preserving FAIL.
+The helper is dry-run by default and cannot publish or dispatch. Live rollout
+requires a drained window, consistent backups, isolated replay, exact hashes,
+and verification of the current GitHub checks. Interrupted attempts without
+complete proof remain `UNRECONCILED`; no historical PASS is inferred.
+
 ## Lote A offline #428 · 2026-11-30
 
 NO_GO para validação operacional integrada: RC-001 continua impedindo o ensaio
@@ -765,6 +776,66 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+## Recuperação CI R2 · 2026-12-25 · candidato local sem implantação
+
+Checkout isolado da main `17d33a18c506906f17ea91b959606a5df4e07c01`:
+o lifecycle passou a manter despachos interrompidos ou com SSH incerto em
+`UNRECONCILED`, sem conclusão automática do check; a disposição manual de
+incerteza ganhou registro exato e idempotente. O harness PostgreSQL passou
+a remover volumes anônimos do container descartável, e o runner preserva
+containers residuais para reconciliação. Testes focais: 114 PASS antes da
+disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-check
+PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
+produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.
+
+## Recuperação CI R4 · 2026-12-25 · contagem de indisponibilidade
+
+O candidato sobre o PR #564 registra heartbeat e janelas auditáveis de
+indisponibilidade por fila no SQLite de eventos. O prazo de admissão de
+60 minutos desconta somente lacunas verificadas do controlador, até 12 horas
+de crédito e 24 horas de idade cronológica; relógio inconclusivo coloca a
+tentativa em UNRECONCILED sem concluir o check. Leases, execução, credenciais,
+autorização, cotas e publicação mantêm seus limites. A falha observada nos
+jobs 2071/2072 da R3 é reproduzida em teste sintético; os terminais históricos
+não são reescritos. O candidato ainda exige checks oficiais no SHA próprio,
+revisão e janela de implantação segura antes de efeito operacional.
+
+## Recuperação CI R5 · 2026-12-25 · heartbeat do controlador (#324)
+
+A auditoria reproduziu crédito indevido quando um heartbeat comum atrasava
+com o daemon saudável. O candidato do PR #565 agora concede crédito apenas
+na retomada sob o lock singleton; sinais normais atrasados por capacidade,
+backoff ou carga atualizam o marcador sem contabilizar indisponibilidade.
+Contraprovas de 5,01/6/10/60 segundos e prazo de 60 minutos falharam no
+baseline e passaram após a correção. 136 testes dirigidos passaram, Ruff e
+diff-check passaram. O limite de 12 horas de crédito, a idade absoluta de
+24 horas e os terminais históricos permanecem preservados. Código ainda não
+instalado; revisão e gates oficiais do SHA final seguem pendentes.
+
+## Recuperação CI R5 · 2026-12-25 · revisão de cleanup e lock (#324)
+
+O candidato do PR #564 distingue falha de `docker inspect` de ausência
+comprovada por listagem exata; valida o label da tentativa e remove por ID.
+O reconciliador adquire os locks de todas as filas antes de instalar schema,
+com retomada idempotente de lote parcial. Contraprovas reproduziram os defeitos
+anteriores; 133 testes dirigidos passaram, Ruff, bash -n e diff-check passaram.
+Código candidato ainda não instalado; seis holds, recibos e checks históricos
+não foram alterados. Revisão independente e gates oficiais por SHA continuam
+necessários antes de integração ou promoção.
+
+## Recuperação CI R6 · 2026-12-25 · capacidade física do notebook (#324)
+
+O proprietário autorizou piso físico de 4 GiB e margem privada de 1 GiB,
+com reserva agregada de 3 GiB e concorrência CI03/CI04 preservadas. Teste
+sintético reproduziu a recusa antiga a 4,98 GiB com reservas 1+2 GiB e
+passou com piso de 4 GiB; 28 testes de admissão passaram. Duas janelas
+sustentadas de 60 amostras no notebook mostraram MemAvailable mínimo de
+5218588 e 5215392 KiB, PSI avg10 máximo zero e pswpout zero, porém sem
+PostgreSQL concorrente em carga. A configuração ativa segue com margem de
+2 GiB; um JSON privado candidato e runbook de promoção/reversão foram
+preparados. Código e configuração requerem revisão independente e janela
+com filas drenadas antes da validação física oficial de CI03+CI04.
 
 ## Supervisor #554 · recuperação R4 · 2026-12-25
 
