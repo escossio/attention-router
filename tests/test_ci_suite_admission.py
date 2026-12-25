@@ -229,7 +229,8 @@ sys.exit(1 if mode=='fail' else 0)
                 self.assertTrue(any("4194304" in line for line in physical),physical)
                 self.assertFalse(any("5242880" in line for line in physical),physical)
         finally:
-            release1.touch();release2.touch()
+            release1.touch()
+            release2.touch()
             for process in (first,second):
                 if process is not None:
                     out,err=process.communicate(timeout=10)
