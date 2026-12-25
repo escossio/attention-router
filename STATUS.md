@@ -789,6 +789,30 @@ disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-che
 PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
 produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.
 
+## Recuperação CI R4 · 2026-12-25 · contagem de indisponibilidade
+
+O candidato sobre o PR #564 registra heartbeat e janelas auditáveis de
+indisponibilidade por fila no SQLite de eventos. O prazo de admissão de
+60 minutos desconta somente lacunas verificadas do controlador, até 12 horas
+de crédito e 24 horas de idade cronológica; relógio inconclusivo coloca a
+tentativa em UNRECONCILED sem concluir o check. Leases, execução, credenciais,
+autorização, cotas e publicação mantêm seus limites. A falha observada nos
+jobs 2071/2072 da R3 é reproduzida em teste sintético; os terminais históricos
+não são reescritos. O candidato ainda exige checks oficiais no SHA próprio,
+revisão e janela de implantação segura antes de efeito operacional.
+
+## Recuperação CI R5 · 2026-12-25 · heartbeat do controlador (#324)
+
+A auditoria reproduziu crédito indevido quando um heartbeat comum atrasava
+com o daemon saudável. O candidato do PR #565 agora concede crédito apenas
+na retomada sob o lock singleton; sinais normais atrasados por capacidade,
+backoff ou carga atualizam o marcador sem contabilizar indisponibilidade.
+Contraprovas de 5,01/6/10/60 segundos e prazo de 60 minutos falharam no
+baseline e passaram após a correção. 136 testes dirigidos passaram, Ruff e
+diff-check passaram. O limite de 12 horas de crédito, a idade absoluta de
+24 horas e os terminais históricos permanecem preservados. Código ainda não
+instalado; revisão e gates oficiais do SHA final seguem pendentes.
+
 ## Recuperação CI R5 · 2026-12-25 · revisão de cleanup e lock (#324)
 
 O candidato do PR #564 distingue falha de `docker inspect` de ausência

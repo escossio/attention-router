@@ -16,6 +16,39 @@ A fila existente de cada publisher continua no mesmo SQLite. O Host Registry for
 
 Quando o scheduler confirma que nenhum teste foi admitido por capacidade, o modo persistente usa rc 75 e `CI_DISTRIBUTED_ADMISSION=WAITING_CAPACITY`. O publisher mantém o mesmo check e retorna a linha para elegibilidade posterior. O backoff vai de 5 a 60 s e o prazo de admissão é de 60 min a partir do enfileiramento. A publicação tem orçamento separado de 5 min. O scheduler continua usando suas regras de elegibilidade, o worker continua rejeitando o segundo proprietário do lock e o recibo PostgreSQL passa pelo mesmo validador v5. A descoberta descartável pode ser repetida. Uma perda de conexão durante um despacho de testes exige conciliação de resultado e evita novo despacho automático nessa linha.
 
+### Contagem do prazo de admissão após indisponibilidade do controlador
+
+O daemon singleton de cada fila persiste heartbeat a cada cinco segundos em
+`ci_controller_heartbeat`. Na retomada, uma transação registra a janela entre
+o último heartbeat mais cinco segundos de tolerância e o retorno em
+`ci_controller_outages`, junto de boot IDs, base de relógio e crédito. A
+primeira inicialização estabelece apenas a linha de base: ela não inventa
+indisponibilidade anterior. Dentro do mesmo boot, o tempo de boot deve
+concordar com o relógio UTC em até 30 segundos. Entre boots distintos, ambos
+os lados devem ter relógio sincronizado por NTP. Lacuna maior que 12 horas,
+relógio retrocedido ou evidência de relógio insuficiente recebe disposição
+`CLOCK_UNVERIFIED`/`OUTAGE_EXCEEDS_BOUND`; o job afetado vai a
+`UNRECONCILED`, com o check preservado, para decisão auditada.
+O crédito exige a chamada de retomada depois de adquirir novamente o lock
+singleton do daemon. Uma chamada normal de heartbeat durante o loop apenas
+atualiza o sinal, ainda que tenha atrasado por capacidade, backoff ou carga;
+ela não registra crédito. Lacuna com relógios contraditórios permanece
+incerta. A guarda de retomada não atesta o instante exato de uma queda;
+por isso o crédito conserva a tolerância de cinco segundos e o teto absoluto.
+
+`Lifecycle.expired` desconta apenas a interseção comprovada dessas janelas
+com a idade do job. O crédito acumulado é limitado a 12 horas e nenhum job
+ultrapassa 24 horas cronológicas sem disposição. O limite de 60 minutos
+continua correndo durante espera por worker, dependência, backoff e
+capacidade; apenas a indisponibilidade do próprio daemon é descontada. A
+janela não altera leases de despacho, timeout real do worker, credenciais,
+autorizações, cotas, prazo de publicação ou a validade do SHA/check. Um job
+já vencido antes da queda continua vencido. Cada publisher mantém seu próprio
+registro de disponibilidade, sem confundir falha de worker com queda do
+controlador. Reinícios sucessivos criam janelas distintas e não contam a
+mesma janela duas vezes. O registro é aditivo no SQLite existente e deve ser
+preservado com o banco na instalação limpa.
+
 Cada batch atende no máximo uma suíte por PR no publisher shadow. Há até três slots para PRs diferentes, preenchidos conforme ficam livres. O PostgreSQL continua serial em CI03. Linhas de publicação têm preferência. O serviço pode receber `ANDY_CI_PRIORITY_PRS` em configuração operacional aprovada. Ela ordena candidatas recentes da attention-router, com promoção dos jobs que esperaram 15 min. Aplicar a lista ao mesmo tempo nos publishers e removê-la à medida que as integrações fecharem. As execuções explícitas `run --merged-main` anunciam prioridade para as duas filas por locks do coordenador. As duas certificações da main podem ocorrer juntas. Os despachos já admitidos continuam. Os fluxos manuais preservam o modo síncrono, a validação de App/SHA, os recibos e o contrato de `--preflight`.
 
 O `external_id` combina PR, SHA e suíte no repositório. Em resposta de criação perdida, procurar pelo vínculo exato em todas as páginas e evitar outro POST enquanto faltar prova da primeira publicação. O resultado completo é durável antes de publicar. Uma resposta de PATCH perdida é reconciliada por leitura. Não reexecutar testes para repetir publicação. Tratar uma conclusão remota contraditória como pendência.

@@ -627,3 +627,168 @@ def test_publishers_run_nonblocking_capacity_contract_for_queued_jobs(monkeypatc
         *args, queued=("synthetic", 42, lambda *_: pytest.fail("must stay pending"))
     )
     assert (state, check) == ("WAITING_CAPACITY", 42) and len(seen) == 1 and seen[0][1]
+
+
+def test_controller_outage_does_not_exhaust_pending_admission(staging):
+    _, github, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging, created=wall[0] - 120)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 4 * 3600
+    uptime[0] += 4 * 3600
+    manager.controller_heartbeat(resume=True)
+    manager.controller_heartbeat(resume=True)  # successive restart is a no-op
+    with sqlite3.connect(manager.path) as db:
+        rows = db.execute("SELECT credit_seconds,basis FROM ci_controller_outages").fetchall()
+    assert rows == [(4 * 3600 - 5, "SAME_BOOT")]
+    assert manager.expired(read(staging, job_id)) is False
+    assert drive(staging)["state"] == "PASS"
+    assert github.checks[1]["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("delay", [5.01, 6, 10, 60])
+def test_healthy_daemon_heartbeat_delay_never_earns_outage_credit(staging, delay):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += delay
+    uptime[0] += delay
+    manager.controller_heartbeat()  # capacity wait or slow loop, daemon still alive
+    with sqlite3.connect(manager.path) as db:
+        assert db.execute("SELECT count(*) FROM ci_controller_outages").fetchone()[0] == 0
+    assert manager.expired(read(staging, job_id)) is False
+
+
+def test_healthy_loop_cannot_extend_sixty_minute_admission(staging):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    for delay in (6, 10, 3601 - 16):
+        wall[0] += delay
+        uptime[0] += delay
+        manager.controller_heartbeat()
+    assert manager.expired(read(staging, job_id)) is True
+
+
+def test_outage_does_not_revive_already_expired_job(staging):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging, created=wall[0] - 3700)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 4 * 3600
+    uptime[0] += 4 * 3600
+    manager.controller_heartbeat(resume=True)
+    assert manager.expired(read(staging, job_id)) is True
+
+
+def test_cross_boot_requires_synchronized_clock_and_holds_uncertainty(staging):
+    _, github, wall, manager = staging
+    uptime = [1000.0]
+    boot = ["boot-a"]
+    trusted = [True]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: boot[0]
+    manager.clock_trusted = lambda: trusted[0]
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 4 * 3600
+    uptime[0] = 100.0
+    boot[0] = "boot-b"
+    trusted[0] = False
+    manager.controller_heartbeat(resume=True)
+    drive(staging)
+    row = read(staging, job_id)
+    assert row["state"] == "UNRECONCILED"
+    assert row["detail"] == "ADMISSION_OUTAGE_UNVERIFIED"
+    assert github.checks[1]["status"] == "queued"
+
+
+def test_outage_credit_is_bounded_and_never_extends_worker_lease(staging):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 13 * 3600
+    uptime[0] += 13 * 3600
+    manager.controller_heartbeat(resume=True)
+    with sqlite3.connect(manager.path) as db:
+        assert db.execute("SELECT credit_seconds,basis FROM ci_controller_outages").fetchone() == (
+            0, "OUTAGE_EXCEEDS_BOUND"
+        )
+    drive(staging)
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+
+
+def test_two_verified_outages_have_finite_cumulative_credit(staging):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    for _ in range(2):
+        wall[0] += 3 * 3600
+        uptime[0] += 3 * 3600
+        manager.controller_heartbeat(resume=True)
+        wall[0] += 10
+        uptime[0] += 10
+        manager.controller_heartbeat()
+    assert manager.expired(read(staging, job_id)) is False
+    wall[0] += 3600
+    assert manager.expired(read(staging, job_id)) is True
+
+
+def test_clock_jump_does_not_create_admission_credit(staging):
+    _, github, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 4 * 3600
+    uptime[0] += 10  # UTC jumped forward; boot clock did not.
+    manager.controller_heartbeat(resume=True)
+    drive(staging)
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert github.checks[1]["status"] == "queued"
+
+
+def test_admission_clock_uncertain_after_auth_error_is_held(staging):
+    _, github, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += 4 * 3600
+    uptime[0] += 10
+    manager.controller_heartbeat(resume=True)
+    [job] = manager.claim(1)
+    manager.run(
+        job, name="distributed-python",
+        authenticate=lambda: (_ for _ in ()).throw(OSError("offline")),
+        current=lambda _: True, create=github.create,
+        complete=github.complete, execute=lambda *_: None,
+    )
+    assert read(staging, job_id)["state"] == "UNRECONCILED"
+    assert github.creates == 0
