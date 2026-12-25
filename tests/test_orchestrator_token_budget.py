@@ -349,11 +349,12 @@ class TestBudget(unittest.TestCase):
             " q=json.loads(line)\n"
             " if q.get('method')=='initialize': print(json.dumps({'id':1,'result':{'codexHome':'/fixture','platformFamily':'unix','platformOs':'linux','userAgent':'fixture'}}),flush=True)\n"
             " elif q.get('method')=='initialized': pass\n"
+            " elif q.get('method')=='account/read': print(json.dumps({'id':q['id'],'result':{'account':{'type':'chatgpt'},'requiresOpenaiAuth':True,'workspaceRouting':{'chatgptAccountId':'synthetic'}}}),flush=True)\n"
             " elif q.get('method')=='account/rateLimits/read':\n"
             "  assert q['params']['supportsLunaReserve'] is False\n"
             "  now=int(time.time()); w={'usedPercent':12,'resetsAt':now+60,'windowDurationMins':60}\n"
             "  row={'primary':w,'secondary':w,'limitId':'codex','spendControlReached':False,'rateLimitReachedType':None}\n"
-            "  print(json.dumps({'id':2,'result':{'accountId':'synthetic','ordinaryUsageAllowed':True,'rateLimits':row,'rateLimitsByLimitId':{'codex':row},'private':'not exposed'}}),flush=True)\n"
+            "  print(json.dumps({'id':3,'result':{'accountId':'synthetic','ordinaryUsageAllowed':True,'rateLimits':row,'rateLimitsByLimitId':{'codex':row},'private':'not exposed'}}),flush=True)\n"
             " else: raise AssertionError('unexpected RPC')\n")
         fake.chmod(0o700)
         q=b.read_limits(str(fake),"synthetic",timeout=2,contract=contract())
@@ -363,6 +364,45 @@ class TestBudget(unittest.TestCase):
         start=time.monotonic()
         self.assertEqual(b.read_limits(str(fake),"synthetic",timeout=.15)["status"],"unknown")
         self.assertLess(time.monotonic()-start,2)
+
+    def test_rpc_without_independent_workspace_identity_stays_unknown(self):
+        fake=Path(self.tmp.name)/"quota-only"
+        fake.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"
+            "for line in sys.stdin:\n"
+            " q=json.loads(line)\n"
+            " if q.get('method')=='initialize': print(json.dumps({'id':1,'result':{'codexHome':'/fixture','platformFamily':'unix','platformOs':'linux','userAgent':'fixture'}}),flush=True)\n"
+            " elif q.get('method')=='initialized': pass\n"
+            " elif q.get('method')=='account/rateLimits/read':\n"
+            "  w={'usedPercent':12,'resetsAt':int(time.time())+60,'windowDurationMins':60}\n"
+            "  row={'primary':w,'secondary':w,'limitId':'codex','spendControlReached':False,'rateLimitReachedType':None}\n"
+            "  print(json.dumps({'id':2,'result':{'accountId':'synthetic','ordinaryUsageAllowed':True,'rateLimits':row,'rateLimitsByLimitId':{'codex':row}}}),flush=True)\n"
+            " else: break\n")
+        fake.chmod(0o700)
+        self.assertEqual(b.read_limits(str(fake),"synthetic",timeout=1,contract=contract())["status"],"unknown")
+
+    def test_workspace_identity_and_account_switch_are_fail_closed(self):
+        fake=Path(self.tmp.name)/"identity"
+        for mode, known in (("matching",True),("different_user_id",True),
+                            ("missing_workspace",False),("api_account",False),
+                            ("switched_workspace",False),("quota_mismatch",False)):
+            with self.subTest(mode=mode):
+                fake.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"
+                    f"mode={mode!r}\n"
+                    "for line in sys.stdin:\n"
+                    " q=json.loads(line); method=q['method']; ident=q.get('id')\n"
+                    " if method=='initialize': print(json.dumps({'id':ident,'result':{'codexHome':'/fixture','platformFamily':'unix','platformOs':'linux','userAgent':'fixture'}}),flush=True)\n"
+                    " elif method=='initialized': pass\n"
+                    " elif method=='account/read':\n"
+                    "  routing={} if mode=='missing_workspace' else {'chatgptAccountId':'other' if mode=='switched_workspace' and ident==4 else 'synthetic'}\n"
+                    "  account={'type':'apiKey'} if mode=='api_account' else {'type':'chatgpt','userId':'other-user' if mode=='different_user_id' else 'user'}\n"
+                    "  print(json.dumps({'id':ident,'result':{'account':account,'requiresOpenaiAuth':True,'workspaceRouting':routing}}),flush=True)\n"
+                    " elif method=='account/rateLimits/read':\n"
+                    "  w={'usedPercent':12,'resetsAt':int(time.time())+60,'windowDurationMins':60}\n"
+                    "  row={'primary':w,'secondary':w,'limitId':'codex','spendControlReached':False,'rateLimitReachedType':None}\n"
+                    "  print(json.dumps({'id':ident,'result':{'accountId':'other' if mode=='quota_mismatch' else 'synthetic','ordinaryUsageAllowed':True,'rateLimits':row,'rateLimitsByLimitId':{'codex':row}}}),flush=True)\n")
+                fake.chmod(0o700)
+                q=b.read_limits(str(fake),"synthetic",timeout=2,contract=contract())
+                self.assertEqual(q["status"]=="known",known)
 
 
 class TestOptionalWindows(unittest.TestCase):
@@ -555,21 +595,21 @@ class TestAuditContinuity(unittest.TestCase):
         start = {"codexHome":"/fixture","platformFamily":"unix","platformOs":"linux","userAgent":"fixture"}
         fake=Path(self.tmp.name)/"rpc"
         cases = [
-            ("valid", {"id":1,"result":start}, {"id":2}, True),
-            ("init_bool", {"id":True,"result":start}, {"id":2}, False),
-            ("init_float", {"id":1.0,"result":start}, {"id":2}, False),
-            ("init_string", {"id":"1","result":start}, {"id":2}, False),
-            ("init_missing_fields", {"id":1,"result":{}}, {"id":2}, False),
-            ("init_relative_home", {"id":1,"result":{**start,"codexHome":"relative"}}, {"id":2}, False),
-            ("init_error_result", {"id":1,"result":start,"error":{"code":-1,"message":"private"}}, {"id":2}, False),
-            ("quota_float", {"id":1,"result":start}, {"id":2.0}, False),
+            ("valid", {"id":1,"result":start}, {"id":3}, True),
+            ("init_bool", {"id":True,"result":start}, {"id":3}, False),
+            ("init_float", {"id":1.0,"result":start}, {"id":3}, False),
+            ("init_string", {"id":"1","result":start}, {"id":3}, False),
+            ("init_missing_fields", {"id":1,"result":{}}, {"id":3}, False),
+            ("init_relative_home", {"id":1,"result":{**start,"codexHome":"relative"}}, {"id":3}, False),
+            ("init_error_result", {"id":1,"result":start,"error":{"code":-1,"message":"private"}}, {"id":3}, False),
+            ("quota_float", {"id":1,"result":start}, {"id":3.0}, False),
             ("quota_bool", {"id":1,"result":start}, {"id":True}, False),
-            ("quota_wrong_id", {"id":1,"result":start}, {"id":3}, False),
-            ("quota_error_result", {"id":1,"result":start}, {"id":2,"error":{"code":-1,"message":"private"}}, False),
-            ("quota_bad_result", {"id":1,"result":start}, {"id":2,"result":[]}, False),
-            ("quota_missing_result", {"id":1,"result":start}, {"id":2,"omit":True}, False),
-            ("quota_mixed_method", {"id":1,"result":start}, {"id":2,"method":"notice"}, False),
-            ("notification", {"id":1,"result":start}, {"id":2,"notify":True}, True),
+            ("quota_wrong_id", {"id":1,"result":start}, {"id":5}, False),
+            ("quota_error_result", {"id":1,"result":start}, {"id":3,"error":{"code":-1,"message":"private"}}, False),
+            ("quota_bad_result", {"id":1,"result":start}, {"id":3,"result":[]}, False),
+            ("quota_missing_result", {"id":1,"result":start}, {"id":3,"omit":True}, False),
+            ("quota_mixed_method", {"id":1,"result":start}, {"id":3,"method":"notice"}, False),
+            ("notification", {"id":1,"result":start}, {"id":3,"notify":True}, True),
         ]
         for name, init, quota, expected in cases:
             with self.subTest(name=name):
@@ -579,6 +619,7 @@ class TestAuditContinuity(unittest.TestCase):
                     " q=json.loads(line); method=q['method']\n"
                     " if method=='initialize': print(json.dumps(init),flush=True)\n"
                     " elif method=='initialized': pass\n"
+                    " elif method=='account/read': print(json.dumps({'id':q['id'],'result':{'account':{'type':'chatgpt'},'requiresOpenaiAuth':True,'workspaceRouting':{'chatgptAccountId':'synthetic'}}}),flush=True)\n"
                     " elif method=='account/rateLimits/read':\n"
                     "  w={'usedPercent':12,'resetsAt':int(time.time())+60,'windowDurationMins':60}\n"
                     "  row={'primary':w,'secondary':w,'limitId':'codex','spendControlReached':False,'rateLimitReachedType':None}\n"

@@ -190,6 +190,18 @@ def initialize_valid(result):
             and os.path.normpath(result["codexHome"]) == result["codexHome"])
 
 
+def workspace_identity(result):
+    """Return only the selected ChatGPT workspace ID, never user/email/auth."""
+    if not isinstance(result, dict) or result.get("requiresOpenaiAuth") is not True:
+        return None
+    account = result.get("account")
+    routing = result.get("workspaceRouting")
+    if not isinstance(account, dict) or account.get("type") != "chatgpt" or not isinstance(routing, dict):
+        return None
+    identity = routing.get("chatgptAccountId")
+    return identity if isinstance(identity, str) and identity else None
+
+
 def rpc_response(value, request_id):
     """Return (notification, result); fail closed on ambiguous or unrelated messages.
     The pinned app-server wire omits the jsonrpc marker. A 2.0 marker is
@@ -246,12 +258,20 @@ def read_limits(codex, expected_account, bucket="codex", *, timeout=5, ttl=20, c
                     pending.extend(chunk)
                 return None
             send({"id": 1, "method": "initialize", "params": {"clientInfo":
-                  {"name": "andy-budget-reader", "version": "1"}}})
+                  {"name": "andy-budget-reader", "version": "1"},
+                  "capabilities": {"experimentalApi": True}}})
             if initialize_valid(receive(1)):
                 send({"method": "initialized"})
-                send({"id": 2, "method": "account/rateLimits/read",
-                      "params": {"excludeResetCreditDetails": True, "supportsLunaReserve": False}})
-                result = receive(2)
+                send({"id": 2, "method": "account/read", "params": {}})
+                before = workspace_identity(receive(2))
+                if before is not None:
+                    send({"id": 3, "method": "account/rateLimits/read",
+                          "params": {"excludeResetCreditDetails": True, "supportsLunaReserve": False}})
+                    result = receive(3)
+                    send({"id": 4, "method": "account/read", "params": {}})
+                    after = workspace_identity(receive(4))
+                    if after != before or not isinstance(result, dict) or result.get("accountId") != before:
+                        result = None
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         result = None
     finally:

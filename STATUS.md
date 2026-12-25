@@ -765,3 +765,16 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+# R5 — cotas #553 / PR #562 (2026-12-25)
+
+O leitor candidato verifica `account/read` antes e depois de
+`account/rateLimits/read` na mesma sessão Codex e exige workspace ChatGPT
+estável igual ao `accountId` da quota e à identidade aprovada. Falta do campo
+experimental, troca de conta e divergência ficam unknown. Teste de regressão
+reproduziu antes da correção a aceitação de quota sem prova independente.
+116 testes dirigidos PASS, 100 subtestes; Ruff PASS. A conta do worker dedicado,
+a aplicabilidade das janelas a turnos de projeto e o envelope privado seguem
+sem prova; nenhum leitor ou supervisor foi ativado. Certificação distribuída
+do novo SHA e auditoria independente ainda pendentes. Histórico e job 950
+foram preservados.
