@@ -49,6 +49,9 @@ with open(trace,'a') as f: f.write(target+' '+command+'\\n')
 if 'test -x' in command:
     sys.exit(1 if os.environ.get('FAKE_PREFLIGHT_FAIL')==target else 0)
 if '/srv/andy-ci/bin/andy-ci-run' not in command:
+    if target=='note' and os.environ.get('FAKE_NOTE_AVAILABLE_KIB'):
+        threshold=re.search(r'-ge ([0-9]+)',command)
+        if threshold and int(threshold.group(1))>int(os.environ['FAKE_NOTE_AVAILABLE_KIB']): sys.exit(1)
     sys.exit(1 if os.environ.get('FAKE_BUDGET_FAIL')==target else 0)
 mode=os.environ.get('FAKE_MODE','pass')
 if mode=='hold':
@@ -204,6 +207,33 @@ sys.exit(1 if mode=='fail' else 0)
                 out2,err2=second.communicate(timeout=10)
                 self.assertEqual(second.returncode,0,out2+err2)
         self.assertEqual(proc.returncode,0,out+err)
+        self.assertEqual(self.leases(),[])
+
+    def test_four_gib_physical_floor_with_full_three_gib_reservation(self):
+        from unittest.mock import patch
+        config=json.loads(self.config.read_text())
+        policy=config["notebook_budget"]
+        policy["max_reserved_memory_kib"]=3*1024**2
+        policy["min_unreserved_memory_kib"]=1024**2
+        policy["suites"]["attention-router:python"]["memory_kib"]=1024**2
+        policy["suites"]["attention-router:postgres"]["memory_kib"]=2*1024**2
+        self.config.write_text(json.dumps(config))
+        release1,release2=self.root/"release1",self.root/"release2"
+        first=second=None
+        try:
+            with patch.dict(os.environ,{"FAKE_NOTE_AVAILABLE_KIB":str(int(4.98*1024**2))}):
+                first=self.hold("ci04","python",self.root/"mark1",release1)
+                second=self.hold("ci03","postgres",self.root/"mark2",release2)
+                self.assertCountEqual(self.leases(),[("notebook","ci04"),("notebook","ci03")])
+                physical=[line for line in self.trace.read_text().splitlines() if line.startswith("note ")]
+                self.assertTrue(any("4194304" in line for line in physical),physical)
+                self.assertFalse(any("5242880" in line for line in physical),physical)
+        finally:
+            release1.touch();release2.touch()
+            for process in (first,second):
+                if process is not None:
+                    out,err=process.communicate(timeout=10)
+                    self.assertEqual(process.returncode,0,out+err)
         self.assertEqual(self.leases(),[])
 
     def announce(self, suite, sha=SHA, *, stale=False):

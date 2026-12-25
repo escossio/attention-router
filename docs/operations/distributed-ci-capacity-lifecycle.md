@@ -161,7 +161,7 @@ with `memory_kib` and `disk_kib`, and a configured
 fail closed. Only configured, independently certified suites are eligible.
 The combined active reservations must fit both caps and the independently
 observed resource budget. Physical MemAvailable must be at least
-the greater of the unchanged 5 GiB admission floor and the configured
+the greater of the 4 GiB admission floor and the configured
 unreserved memory plus all reservations; disk must exceed 25 GiB plus
 all disk reservations. The floor already contains safety margin and
 must not be added a second time to a separate memory reserve. The guest floor remains 3 GiB RAM/5 GiB disk. The observation and

@@ -823,3 +823,16 @@ anteriores; 133 testes dirigidos passaram, Ruff, bash -n e diff-check passaram.
 Código candidato ainda não instalado; seis holds, recibos e checks históricos
 não foram alterados. Revisão independente e gates oficiais por SHA continuam
 necessários antes de integração ou promoção.
+
+## Recuperação CI R6 · 2026-12-25 · capacidade física do notebook (#324)
+
+O proprietário autorizou piso físico de 4 GiB e margem privada de 1 GiB,
+com reserva agregada de 3 GiB e concorrência CI03/CI04 preservadas. Teste
+sintético reproduziu a recusa antiga a 4,98 GiB com reservas 1+2 GiB e
+passou com piso de 4 GiB; 28 testes de admissão passaram. Duas janelas
+sustentadas de 60 amostras no notebook mostraram MemAvailable mínimo de
+5218588 e 5215392 KiB, PSI avg10 máximo zero e pswpout zero, porém sem
+PostgreSQL concorrente em carga. A configuração ativa segue com margem de
+2 GiB; um JSON privado candidato e runbook de promoção/reversão foram
+preparados. Código e configuração requerem revisão independente e janela
+com filas drenadas antes da validação física oficial de CI03+CI04.
