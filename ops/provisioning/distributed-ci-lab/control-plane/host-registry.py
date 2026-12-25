@@ -552,7 +552,7 @@ def acquire_group(db: sqlite3.Connection, args: argparse.Namespace, owner: str,
             # protect configured unreserved RAM after all pending reservations.
             # Do not count the existing admission margin twice.
             if ssh_command(db, args, parent, budget_command(
-                max(5 * 1024**2, unreserved + total_memory), 25 * 1024**2 + total_disk
+                max(4 * 1024**2, unreserved + total_memory), 25 * 1024**2 + total_disk
             ), timeout=10).returncode:
                 db.rollback()
                 return False
