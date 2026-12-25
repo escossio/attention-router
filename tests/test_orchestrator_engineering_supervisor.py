@@ -231,6 +231,25 @@ class TestSupervisor(unittest.TestCase):
         self.assertFalse(self.gh.writes)
         self.assertFalse(self.runner.launches)
 
+    def test_real_github_pilot_seam_requires_explicit_runner_and_policy(self):
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ops/github-orchestrator"))
+        from engineering_containment import EngineeringCodexRunner
+        gh=m.GitHub({"repo":"escossio/attention-router","project_owner":OWNER,
+                     "project":1})
+        ctl=m.Controller(gh,self.j,{"repo":"escossio/attention-router",
+                         "authority":OWNER},None,mode="engineering_pilot",
+                         budget=self.budget,quota_reader=lambda:None)
+        with self.assertRaises(m.Blocked):
+            ctl.engineering_supervisor(self.runner,clock=lambda:self.now,
+                                       approvals={},live_authorized=True)
+        runner=EngineeringCodexRunner(self.root,self.root,self.root,self.root/"prompt",
+                                      backend=object())
+        with self.assertRaises(m.Blocked):
+            ctl.engineering_supervisor(runner,clock=lambda:self.now,approvals={})
+        self.assertIsInstance(ctl.engineering_supervisor(runner,clock=lambda:self.now,
+                              approvals={},live_authorized=True),m.EngineeringSupervisor)
+
     def test_drift_no_launch(self):
         self.add(600)
         self.runner.drift = True

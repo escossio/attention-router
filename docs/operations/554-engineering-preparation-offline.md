@@ -246,6 +246,10 @@ limpo em tmpfs privado, aplica UID 53535, pins e controles de rede/sandbox,
 e preserva artefato e eventos privados. O Journal vincula progresso e o
 Budget recebe contadores cumulativos antes do terminal. Nenhuma CLI, timer
 ou serviço produtivo passou a construir esse runner automaticamente.
+O seam de GitHub real exige `engineering_pilot`, runner nativo, Budget privado
+atual, leitor de cota e opt-in explícito; força o inventário real de checks.
+A aprovação estruturada ainda precisa existir na issue e ser revalidada antes
+de qualquer lançamento. Esse seam não foi chamado com GitHub real na R6.
 
 Uma regressão física nova exigiu `fixture-ready.json` e detectou que
 `PrivateTmp=yes` ocultava o caminho da tentativa em `/var/tmp`, fazendo a

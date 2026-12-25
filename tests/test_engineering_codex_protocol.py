@@ -41,7 +41,8 @@ class Wire(unittest.TestCase):
                     assert x["params"]["input"] == [{"type":"text","text":"offline task"}]
                     # Notifications before the response are legal and must keep
                     # their exact identity/order when replayed by the bridge.
-                    emit({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}})
+                    if os.environ.get("FAULT") != "early_progress":
+                        emit({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn}}})
                     emit({"id":3,"result":{"turn":{"id":turn}}})
                     if os.environ.get("FAULT") == "wrong_turn": turn = "00000000-0000-4000-8000-000000000004"
                     emit({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":{"id":"x"}}})
@@ -79,6 +80,10 @@ class Wire(unittest.TestCase):
     def test_missing_usage_is_not_zero(self):
         with self.assertRaisesRegex(CodexProtocolError, "terminal_or_usage_unconfirmed"):
             self.run_wire("no_usage")
+
+    def test_progress_before_turn_start_is_rejected(self):
+        with self.assertRaisesRegex(CodexProtocolError, "progress_identity"):
+            self.run_wire("early_progress")
 
 
 if __name__ == "__main__":

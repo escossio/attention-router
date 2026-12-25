@@ -127,7 +127,7 @@ class EngineeringFixtureRunner:
 
 
 class EngineeringCodexRunner(EngineeringFixtureRunner):
-    """Inactive real Codex worker using the existing native jail and cgroup.
+    """Explicit real Codex worker using the existing native jail and cgroup.
 
     Construction requires an explicit private prompt and dedicated pinned
     account tree. The supervisor still requires its normal signed approval,
@@ -166,7 +166,7 @@ class EngineeringCodexRunner(EngineeringFixtureRunner):
         self.job(spec)
         if (not self.checkout.is_dir() or not self.dedicated.is_dir()
                 or self.prompt_file.is_symlink() or not self.prompt_file.is_file()
-                or self.prompt_file.stat().st_uid != 0
+                or (self.backend is n and self.prompt_file.stat().st_uid != 0)
                 or self.prompt_file.stat().st_mode & 0o077):
             raise n.ContainmentError("engineering_private_input_invalid")
         if hashlib.sha256(self.prompt_file.read_bytes()).hexdigest() != spec["envelope"]["prompt_sha256"]:

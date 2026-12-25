@@ -96,7 +96,7 @@ class CodexTurn:
         self.send({"id": number, "method": method, "params": params})
         while True:
             row = self.receive(deadline)
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or row.get("jsonrpc", "2.0") != "2.0":
                 raise CodexProtocolError("rpc_object_invalid")
             if "method" in row and "id" not in row:
                 if number == 3 and row["method"].startswith(("turn/", "item/", "thread/tokenUsage/")):
@@ -104,7 +104,8 @@ class CodexTurn:
                 else:
                     self.notification(row)
                 continue
-            if row.get("id") != number or "error" in row or not isinstance(row.get("result"), dict):
+            if (type(row.get("id")) is not int or row["id"] != number
+                    or "error" in row or not isinstance(row.get("result"), dict)):
                 raise CodexProtocolError("rpc_response_invalid")
             return row["result"]
 
@@ -127,7 +128,8 @@ class CodexTurn:
             self.evidence({"kind": "turn_started", "session": self.session,
                            "thread": self.thread, "turn": self.turn})
         elif method == "thread/tokenUsage/updated":
-            if params.get("threadId") != self.thread or params.get("turnId") != self.turn:
+            if (not self.started or params.get("threadId") != self.thread
+                    or params.get("turnId") != self.turn):
                 raise CodexProtocolError("usage_identity")
             value = params.get("tokenUsage")
             counters = _usage(value.get("total") if isinstance(value, dict) else None)
@@ -137,7 +139,8 @@ class CodexTurn:
             self.evidence({"kind": "usage", "session": self.session,
                            "thread": self.thread, "turn": self.turn, "usage": counters})
         elif method in ("item/started", "item/completed", "turn/diff/updated"):
-            if params.get("threadId") != self.thread or params.get("turnId") != self.turn:
+            if (not self.started or params.get("threadId") != self.thread
+                    or params.get("turnId") != self.turn):
                 raise CodexProtocolError("progress_identity")
             self.progress += 1
             self.evidence({"kind": "progress", "session": self.session,

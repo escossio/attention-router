@@ -985,10 +985,20 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
 
 
 class Controller:
-    def engineering_supervisor(self, runner, *, clock, approvals, checks):
-        """Inactive explicit candidate seam; never selected by the CLI."""
-        if (self.mode != "engineering_offline" or self.budget is None
-                or isinstance(self.gh, GitHub)):
+    def engineering_supervisor(self, runner, *, clock, approvals, checks=None,
+                               live_authorized=False):
+        """Explicit candidate seam, never selected by the CLI or a timer."""
+        if self.budget is None:
+            raise Blocked("engineering_activation_not_authorized")
+        if isinstance(self.gh, GitHub):
+            from engineering_containment import EngineeringCodexRunner
+            if (self.mode != "engineering_pilot" or live_authorized is not True
+                    or not isinstance(runner, EngineeringCodexRunner)
+                    or not self.budget.policy_current() or self.quota_reader is None
+                    or checks is not None):
+                raise Blocked("engineering_activation_not_authorized")
+            checks=self.gh.engineering_inventory
+        elif self.mode != "engineering_offline" or live_authorized is not False or checks is None:
             raise Blocked("engineering_activation_not_authorized")
         return EngineeringSupervisor(self, runner, clock, approvals, checks)
 
@@ -1503,14 +1513,14 @@ def engineering_check_receipts(sha, payload):
 
 
 class EngineeringSupervisor:
-    """Inactive multi-slot candidate using the controller's exclusive Journal.
+    """Explicitly constructed multi-slot runner using the exclusive Journal.
 
     Runner contract: prepare(spec, fence) -> exact effective envelope;
     start(spec, fence, lease, guard) -> bound identity; inspect(identity, fence)
     -> current independently observed identity; poll(identity, fence)
     -> None or terminal receipt; renew(identity, fence, deadline) -> acknowledged bool;
     cleanup(identity, fence) -> verified bool. Implementations must enforce
-    the lease independently of this process. No production runner is wired.
+    the lease independently of this process. No automatic construction is wired.
     """
     def __init__(self, ctl, runner, clock, approvals, checks):
         self.ctl, self.j, self.budget = ctl, ctl.j, ctl.budget
@@ -1584,7 +1594,7 @@ class EngineeringSupervisor:
                 or self.clock() >= spec["expires"] or self.ctl.stop()):
             raise Blocked("engineering_ineligible")
         # A complete exact-SHA/App inventory is required from the candidate
-        # verifier; offline only. The real #557 adapter remains unconnected.
+        # verifier, supplied by the real GitHub adapter in pilot mode.
         engineering_check_receipts(spec["sha"], self.checks(spec["sha"]))
         owner = self.ctl.c["authority"]
         approval_id = spec["approval_id"]

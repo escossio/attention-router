@@ -822,3 +822,17 @@ foi nula e `reached` nulo; nenhuma delas concede cota. A referência
 independente da conta, a aplicabilidade ao futuro turno, o envelope privado,
 a certificação do SHA e o piloto real seguem pendentes. Nenhum serviço,
 timer, piloto ou política operacional foi ativado.
+
+## Supervisor #554 · fechamento do adaptador R6 · 2026-12-25
+
+O Controller passou a expor um seam explícito de piloto para GitHub real,
+condicionado a modo `engineering_pilot`, autorização explícita, runner
+`EngineeringCodexRunner`, Budget privado vigente, leitor de cota e inventário
+real dos checks por SHA. CLI, timer e serviços não o constroem. O protocolo
+rejeita progresso/uso antes de `turn/started` e RPC de identidade errada.
+O primeiro SHA R6 teve falha real no Python distribuído: dois testes de fake
+criavam prompt com proprietário não root no worker CI01; a validação de
+proprietário continua estrita no backend físico e foi dispensada somente
+para backend falso. 120 testes dirigidos passaram (10 skips históricos),
+compilação e diff-check passaram. Nova certificação oficial por SHA é
+necessária; nenhum turno Codex real foi iniciado.
