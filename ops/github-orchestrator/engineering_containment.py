@@ -225,7 +225,8 @@ class EngineeringCodexRunner(EngineeringFixtureRunner):
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
         try:
             st=os.fstat(fd)
-            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077
+            if (not stat.S_ISREG(st.st_mode) or (self.backend is n and st.st_uid != 0)
+                    or st.st_mode & 0o077
                     or st.st_nlink != 1 or st.st_size > 262144):
                 raise n.ContainmentError("engineering_progress_file_invalid")
             data=os.read(fd,262145)

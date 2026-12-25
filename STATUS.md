@@ -846,3 +846,11 @@ propaga a sessão durável; o Controller exige sessão, thread e turno iguais
 à observação anterior, ou devolve falha com orçamento retido. 121 testes
 dirigidos passaram (10 skips históricos), compilação e diff-check passaram.
 O SHA final ainda requer certificação oficial; não houve turno Codex real.
+
+O Python distribuído do SHA `f5e3adf73d90b0dce85b692530b35c3da0aacbae`
+falhou em CI04 por outro acesso de teste fake a arquivo criado por usuário
+não root, desta vez no leitor de progresso. A condição de dono root foi
+mantida no backend físico e dispensada somente no fake; o teste local agora
+altera explicitamente o dono do arquivo quando executado como root. 121
+regressões dirigidas passaram após a correção. O check histórico falho será
+preservado e o próximo SHA exigirá nova certificação oficial.

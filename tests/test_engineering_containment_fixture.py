@@ -1,5 +1,6 @@
 """No provider, no actual systemd; exact adapters and cgroup evidence fixtures."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -177,6 +178,8 @@ class Adapter(unittest.TestCase):
               {"kind":"progress","session":"s","thread":"t","turn":"u","count":1}]
         path.write_text("".join(json.dumps(row)+"\n" for row in rows))
         path.chmod(0o600)
+        if os.geteuid() == 0:
+            os.chown(path, 65534, -1)  # Fake backend must also work as CI's unprivileged user.
         self.assertEqual(runner.progress(identity,self.fence)["progress_count"],1)
         rows[-1]["turn"]="different"
         path.write_text("".join(json.dumps(row)+"\n" for row in rows))
