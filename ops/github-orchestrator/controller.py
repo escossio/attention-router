@@ -1727,9 +1727,13 @@ class EngineeringSupervisor:
             raise Blocked("engineering_cleanup_uncertain")
         counters = sanitize_usage(receipt.get("usage")) or {}
         # No inferred zero, no release without complete counters.
+        session = receipt.get("session")
         thread = receipt.get("thread")
         turn = receipt.get("turn")
-        if (not isinstance(thread,str) or not thread or not isinstance(turn,str) or not turn
+        if (not isinstance(session,str) or not session
+                or r.get("session") not in (None,session)
+                or not isinstance(thread,str) or not thread or r.get("thread") not in (None,thread)
+                or not isinstance(turn,str) or not turn or r.get("turn") not in (None,turn)
                 or receipt.get("thread_started") is not True or receipt.get("turn_started") is not True
                 or (outcome == "ok" and receipt.get("turn_completed") is not True)):
             counters = {}
@@ -1738,7 +1742,8 @@ class EngineeringSupervisor:
             counters = {}
             outcome = "blocked_or_failed"
         self.save(key,"terminal",outcome=outcome,usage=counters,cleanup_confirmed=True,
-                  thread=thread if counters else None,turn=turn if counters else None)
+                  session=session if counters else None,thread=thread if counters else None,
+                  turn=turn if counters else None)
         self.settle(key,self.j.data[key])
 
     def settle(self,key,r):

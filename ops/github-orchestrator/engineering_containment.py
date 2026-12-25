@@ -212,7 +212,8 @@ class EngineeringCodexRunner(EngineeringFixtureRunner):
                            for k in ("session","thread","turn"))):
             raise n.ContainmentError("engineering_result_unconfirmed")
         return {"fence":fence,"identity":identity,**{k:result[k] for k in
-                ("outcome","usage","thread","turn","thread_started","turn_started","turn_completed")}}
+                ("outcome","usage","session","thread","turn","thread_started",
+                 "turn_started","turn_completed")}}
 
     def progress(self,identity,fence):
         """Read only bounded, durable metadata from the exact private attempt."""

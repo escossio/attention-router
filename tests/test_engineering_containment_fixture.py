@@ -155,6 +155,7 @@ class Adapter(unittest.TestCase):
             if path.name == "unit-result.json" else self.bound)
         n.atomic(runner.directory(self.fence)/"unit-result.json", self.backend.load(Path("unit-result.json")))
         receipt = runner.poll(identity,self.fence)
+        self.assertEqual(receipt["session"],"s")
         self.assertEqual(receipt["thread"],"t")
         self.assertEqual(receipt["identity"],identity)
 

@@ -836,3 +836,13 @@ proprietário continua estrita no backend físico e foi dispensada somente
 para backend falso. 120 testes dirigidos passaram (10 skips históricos),
 compilação e diff-check passaram. Nova certificação oficial por SHA é
 necessária; nenhum turno Codex real foi iniciado.
+
+## Supervisor #554 · vínculo terminal R6 · 2026-12-25
+
+Revisão do caminho de retorno achou que o Controller aceitava recibo terminal
+com sessão ou turno divergente do progresso já persistido. Uma regressão
+mostrou resultado indevidamente `ok` antes da correção. O runner agora
+propaga a sessão durável; o Controller exige sessão, thread e turno iguais
+à observação anterior, ou devolve falha com orçamento retido. 121 testes
+dirigidos passaram (10 skips históricos), compilação e diff-check passaram.
+O SHA final ainda requer certificação oficial; não houve turno Codex real.

@@ -45,6 +45,7 @@ class FakeRunner:
                 identity=identity,
                 outcome="ok",
                 usage=FULL,
+                session="s-" + fence,
                 thread="t-" + fence,
                 turn="u-" + fence,
                 thread_started=True,
@@ -301,6 +302,27 @@ class TestSupervisor(unittest.TestCase):
         self.sup.tick()
         self.assertEqual(self.gh.rows[600][1],m.AUDIT)
 
+    def test_terminal_cannot_change_bound_session_or_turn(self):
+        self.add(600)
+        self.restart()
+        self.sup.tick()
+        fence=self.runner.launches[0]
+        self.runner.progress_receipt={"session":"s-"+fence,"thread":"t-"+fence,
+                                      "turn":"u-"+fence,"progress_count":1,"usage":FULL}
+        self.sup.tick()
+        self.runner.complete=True
+        original=self.runner.poll
+        def wrong(identity, attempt):
+            receipt=original(identity,attempt)
+            receipt["session"]="different-session"
+            receipt["turn"]="different-turn"
+            return receipt
+        self.runner.poll=wrong
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1],m.AUDIT)
+        self.assertEqual(self.j.data["engineering/600/600"]["outcome"],"blocked_or_failed")
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"],1)
+
     def test_return_post_crash_no_replay(self):
         self.add(600)
         self.restart()
@@ -379,6 +401,7 @@ class TestSupervisor(unittest.TestCase):
         identity = next(iter(self.j.data.values()))["identity"]
         self.runner.poll = lambda _identity, fence: dict(
             fence=fence, identity=identity, outcome="ok", usage={},
+            session="s-" + fence,
             thread="t-" + fence, turn="u-" + fence,
             thread_started=True, turn_started=True, turn_completed=True,
         )
