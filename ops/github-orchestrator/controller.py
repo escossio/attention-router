@@ -1248,7 +1248,8 @@ class Controller:
             raise Blocked("return_status_drift")
 
     def tick(self, live=False):
-        if any(r.get("kind") == "engineering" for r in self.j.data.values()):
+        if any(r.get("kind") in ("engineering", "engineering_observation")
+               for r in self.j.data.values()):
             raise Blocked("engineering_journal_requires_engineering_supervisor")
         gate = getattr(self.runner, "release", None)
         if live and gate is not None and (gate.observation is None or set(self.c["pilots"]) != {str(gate.pilot["issue"])}):
@@ -1528,6 +1529,42 @@ class EngineeringSupervisor:
     def save(self, key, phase, **fields):
         self.j.save(key, phase=phase, **fields)
 
+    def note_waiting(self, spec, error):
+        """Persist a bounded routing observation, never a claim or authority."""
+        n, approval = spec.get("issue"), spec.get("approval_id")
+        if type(n) is not int or type(approval) is not int or n < 1 or approval < 1:
+            return
+        reason = str(error)
+        if not re.fullmatch(r"[a-z0-9_]{1,80}", reason):
+            reason = "engineering_unclassified_wait"
+        owner, action = {
+            "engineering_checks_incomplete": ("CI", "certify_exact_sha"),
+            "engineering_checks_invalid": ("CI", "reconcile_check_inventory"),
+            "engineering_checks_identity": ("CI", "reconcile_check_identity"),
+            "engineering_dependency": ("audit", "resolve_dependency"),
+            "engineering_slot_limit": ("supervisor", "await_verified_capacity"),
+            "engineering_resource_conflict": ("supervisor", "await_resource_release"),
+            "engineering_ineligible": ("audit", "reconcile_route_or_authority"),
+            "engineering_policy_drift": ("owner", "reapprove_private_policy"),
+        }.get(reason, ("audit", "inspect_blocking_evidence"))
+        key = f"engineering-observation/{n}/{approval}"
+        now = self.clock()
+        prior = self.j.data.get(key)
+        if (prior and prior.get("reason") == reason and prior.get("phase") == "waiting"
+                and now < prior.get("next_observation_at", 0)):
+            return
+        self.save(key, "waiting", kind="engineering_observation", number=n,
+                  approval_id=approval, reason=reason, responsible=owner,
+                  next_action=action, first_seen=prior.get("first_seen", now) if prior else now,
+                  observed_at=now, next_observation_at=now+300,
+                  authority_expires_at=spec.get("expires") if type(spec.get("expires")) is int else None)
+
+    def note_acquired(self, spec):
+        key = f"engineering-observation/{spec['issue']}/{spec['approval_id']}"
+        if self.j.data.get(key, {}).get("phase") == "waiting":
+            self.save(key, "acquired", observed_at=self.clock(),
+                      next_action="supervise_exact_attempt")
+
     def budget_rows(self):
         rows = self.budget.transaction(lambda j: {
             k: dict(r) for k, r in j.data.items() if k != "_quota_observation"
@@ -1600,9 +1637,12 @@ class EngineeringSupervisor:
         key = f"engineering/{n}/{run}"
         if key in self.j.data:
             return None
-        active = [r for r in self.j.data.values() if r["phase"] not in ("done","denied")]
-        if any(r.get("kind") != "engineering" for r in active):
+        if any(r.get("kind") not in ("engineering", "engineering_observation")
+               and r.get("phase") not in ("done", "denied")
+               for r in self.j.data.values()):
             raise Blocked("documentary_slot_conflict")
+        active = [r for r in self.j.data.values()
+                  if r.get("kind") == "engineering" and r["phase"] not in ("done","denied")]
         if any(r["number"] == n or r["spec"]["branch"] == spec["branch"]
                or set(r["spec"]["resources"]) & set(spec["resources"]) for r in active):
             raise Blocked("engineering_resource_conflict")
@@ -1844,13 +1884,16 @@ class EngineeringSupervisor:
         # every later admission; it need not freeze unrelated safe capacity.
         for spec in self.approvals.values():
             try:
-                self.reserve(spec)
-            except Blocked:
+                result = self.reserve(spec)
+                if result is not None:
+                    self.note_acquired(spec)
+            except Blocked as error:
                 # If an effect boundary exists, stop instead of continuing with
                 # another claim. Pure eligibility/conflict denial is harmless.
                 key = f"engineering/{spec['issue']}/{spec['approval_id']}"
                 if key in self.j.data:
                     raise
+                self.note_waiting(spec, error)
         return "observed"
 
 def documentary_prompt(context, documents):

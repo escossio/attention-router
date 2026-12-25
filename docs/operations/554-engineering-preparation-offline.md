@@ -222,3 +222,15 @@ O teste sintético R4 confirma uma devolução com consumo desconhecido,
 reinício do controlador, segunda demanda independente iniciada uma única
 vez e as duas reservas visíveis. Isso não homologa conta real nem autoriza
 o piloto Codex.
+
+Uma demanda elegível na fila, mas bloqueada antes de qualquer reserva,
+recebe uma observação privada no Journal com motivo verificável, responsável,
+próxima ação, primeiro registro, próxima observação (5 minutos) e expiração
+da autorização. Observações repetidas dentro da janela não ampliam o
+histórico. A observação não ocupa slot, não reserva orçamento, não move a fila
+e não autoriza execução; a aquisição posterior preserva o registro e marca
+`acquired`. O controlador documental recusa um Journal que contenha essas
+observações. Testes isolados cobrem dependência ausente, reinício, demanda
+independente e aquisição posterior sem repetição do lançamento. A detecção
+produtiva de ausência de progresso após o lançamento continua condicionada
+ao adapter real e à prova de sessão/turno, ainda não implementados.

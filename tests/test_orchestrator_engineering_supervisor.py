@@ -167,7 +167,8 @@ class TestSupervisor(unittest.TestCase):
                 self.restart()
                 self.sup.tick()
                 self.assertEqual(len(self.runner.launches), slots)
-                self.assertEqual(len({r["slot"] for r in self.j.data.values()}), slots)
+                self.assertEqual(len({r["slot"] for r in self.j.data.values()
+                                      if r.get("kind") == "engineering"}), slots)
                 self.runner.complete = True
                 self.sup.tick()
                 self.assertEqual(sum(v[1] == m.AUDIT for v in self.gh.rows.values()), slots)
@@ -182,6 +183,41 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(len(self.runner.launches), 1)
         self.assertEqual(self.gh.rows[600][1], m.QUEUE)
         self.assertEqual(self.gh.rows[602][1], m.QUEUE)
+
+    def test_waiting_is_durable_bounded_and_does_not_occupy_slot(self):
+        self.p = policy(slots=2)
+        self.add(600, dependencies=[999])
+        self.add(601)
+        self.restart()
+        self.sup.tick()
+        observation = self.j.data["engineering-observation/600/600"]
+        self.assertEqual(observation["phase"], "waiting")
+        self.assertEqual(observation["reason"], "engineering_dependency")
+        self.assertEqual(observation["responsible"], "audit")
+        self.assertEqual(observation["next_action"], "resolve_dependency")
+        self.assertEqual(len(self.runner.launches), 1)
+        self.assertEqual(self.gh.rows[600][1], m.QUEUE)
+        history = len(observation["history"])
+        self.restart()
+        self.sup.tick()
+        self.assertEqual(len(self.j.data["engineering-observation/600/600"]["history"]), history)
+        self.assertEqual(len(self.runner.launches), 1)
+        self.runner.complete = True
+        self.sup.tick()
+        self.gh.rows[999] = ("id999", m.STATES[-1])
+        self.sup.tick()
+        self.assertEqual(self.j.data["engineering-observation/600/600"]["phase"], "acquired", self.j.data)
+        self.assertEqual(self.gh.rows[600][1], m.RUN)
+        self.assertEqual(len(self.runner.launches), 2)
+
+    def test_waiting_observation_blocks_legacy_without_claim(self):
+        self.add(600, dependencies=[999])
+        self.restart()
+        self.sup.tick()
+        self.assertFalse(self.runner.launches)
+        self.assertFalse(self.gh.writes)
+        with self.assertRaises(m.Blocked):
+            self.ctl.tick(True)
 
     def test_unknown_no_claim(self):
         self.add(600)

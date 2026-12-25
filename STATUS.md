@@ -776,3 +776,9 @@ e consumo incerto, reter sua reserva no Budget sem congelar capacidade
 independente ainda disponível. A prova sintética cobre restart, devolução,
 segunda demanda e ausência de replay. Nenhum runner Codex real, cota real,
 serviço ou política de produção foi ativado.
+
+Observações duráveis para demandas ainda não adquiridas: razão, responsável,
+próxima ação e janela de reavaliação de 5 minutos em Journal privado. Elas
+não ocupam slots nem geram claim. Teste sintético cobre reinício, espera por
+dependência, demanda independente e aquisição posterior. Continua pendente
+adapter real e homologação física antes de qualquer piloto Codex.
