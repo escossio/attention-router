@@ -56,6 +56,82 @@ class Lifecycle:
         for name, kind in columns.items():
             if name not in current:
                 db.execute(f"ALTER TABLE {self.table} ADD COLUMN {name} {kind}")
+        db.execute("""CREATE TABLE IF NOT EXISTS ci_dispatch_dispositions (
+            queue_table TEXT NOT NULL,
+            job_id INTEGER NOT NULL,
+            repository TEXT NOT NULL,
+            pr_number INTEGER NOT NULL,
+            head_sha TEXT NOT NULL,
+            suite TEXT NOT NULL,
+            check_run_id INTEGER,
+            reason TEXT NOT NULL,
+            evidence_sha256 TEXT NOT NULL,
+            prior_state TEXT NOT NULL,
+            prior_phase TEXT,
+            prior_lease_until INTEGER,
+            prior_updated_at TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY(queue_table, job_id)
+        )""")
+
+    def hold_unreconciled(self, job_id, *, repository, pr_number, sha, suite,
+                          check_run_id, reason, evidence_sha256):
+        """Record an exact, evidence-bound operator hold without publishing.
+
+        This is a disposition of uncertainty, never a terminal test result or
+        authority to release a physical worker reservation.
+        """
+        with self.lock("daemon") as acquired:
+            if not acquired:
+                raise Uncertain("DISPOSITION_PUBLISHER_ACTIVE")
+            return self._hold_unreconciled_locked(
+                job_id, repository=repository, pr_number=pr_number, sha=sha,
+                suite=suite, check_run_id=check_run_id, reason=reason,
+                evidence_sha256=evidence_sha256,
+            )
+
+    def _hold_unreconciled_locked(self, job_id, *, repository, pr_number, sha,
+                                  suite, check_run_id, reason, evidence_sha256):
+        if (reason not in {"TERMINAL_PROOF_INCOMPLETE", "NO_TERMINAL_EVIDENCE",
+                           "LEGACY_ATTEMPT_UNLINKED"}
+                or len(evidence_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in evidence_sha256)):
+            raise ValueError("invalid disposition evidence")
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(f"SELECT * FROM {self.table} WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise Uncertain("DISPOSITION_JOB_MISSING")
+            identity = (row["repository"], row["pr_number"], row["head_sha"],
+                        row["suite"] if self.table == "distributed_shadow_jobs" else "postgres",
+                        row["check_run_id"])
+            if identity != (repository, pr_number, sha, suite, check_run_id):
+                raise Uncertain("DISPOSITION_IDENTITY_MISMATCH")
+            recorded = db.execute(
+                "SELECT reason,evidence_sha256 FROM ci_dispatch_dispositions "
+                "WHERE queue_table=? AND job_id=?", (self.table, job_id)
+            ).fetchone()
+            if recorded:
+                if (recorded["reason"], recorded["evidence_sha256"]) != (reason, evidence_sha256):
+                    raise Uncertain("DISPOSITION_EVIDENCE_CONFLICT")
+                if row["state"] != "UNRECONCILED":
+                    raise Uncertain("DISPOSITION_STATE_DRIFT")
+                return False
+            if (row["state"] not in {"RUNNING", "UNRECONCILED"}
+                    or row["phase"] not in {None, "dispatch"}
+                    or row["publication"] is not None):
+                raise Uncertain("DISPOSITION_UNSAFE_STATE")
+            db.execute("""INSERT INTO ci_dispatch_dispositions VALUES
+                (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                self.table, job_id, repository, pr_number, sha, suite,
+                check_run_id, reason, evidence_sha256, row["state"], row["phase"],
+                row["lease_until"], row["updated_at"], stamp(),
+            ))
+            db.execute(f"UPDATE {self.table} SET state='UNRECONCILED', "
+                       "detail=?,lease_until=NULL,updated_at=? WHERE id=?",
+                       (reason, stamp(), job_id))
+            return True
 
     @contextmanager
     def lock(self, kind, *, shared=False, table=None):
@@ -272,31 +348,17 @@ class Lifecycle:
                     state = "FINALIZING" if row["publication"] else "PENDING"
                     self.update(db, job, state, not_before=0, lease_until=None)
                 elif phase == "dispatch" and expired:
-                    if row["check_run_id"] is None:
-                        self.update(
-                            db,
-                            job,
-                            "UNRECONCILED",
-                            detail="DISPATCH_LEASE_EXPIRED",
-                            lease_until=None,
-                        )
-                    else:
-                        result = {
-                            "state": "UNRECONCILED",
-                            "conclusion": "action_required",
-                            "title": "CI dispatch lease expired",
-                            "detail": "Verified terminal result unavailable.",
-                            "deadline": int(self.clock()) + PUBLICATION_DEADLINE_SECONDS,
-                        }
-                        self.update(
-                            db,
-                            job,
-                            "FINALIZING",
-                            phase="publication",
-                            publication=json.dumps(result),
-                            not_before=0,
-                            lease_until=None,
-                        )
+                    # The lease only describes controller ownership. A remote
+                    # runner may have completed after the controller vanished.
+                    # Keep the check untouched until an exact receipt is
+                    # reconciled with this job and dispatch attempt.
+                    self.update(
+                        db,
+                        job,
+                        "UNRECONCILED",
+                        detail="DISPATCH_LEASE_EXPIRED_UNVERIFIED",
+                        lease_until=None,
+                    )
 
     def external_id(self, job):
         suite = job.get("suite", "postgres")
@@ -545,11 +607,13 @@ class Lifecycle:
             self.publish(job, name, token, lambda *args: complete(token, *args), current)
         except (OSError, RuntimeError, ValueError) as error:
             detail = str(error) if isinstance(error, Uncertain) else type(error).__name__
-            if job["phase"] == "dispatch" and job["check_run_id"] is not None:
-                self.stage_result(
-                    job, "UNRECONCILED", "action_required", "CI dispatch outcome uncertain", detail
+            if job["phase"] == "dispatch":
+                # SSH loss or a malformed/partial scheduler receipt does not
+                # prove whether the worker finished. Preserve the exact check
+                # and stop here; the operator must reconcile this attempt.
+                self.save(
+                    job, "UNRECONCILED", detail=detail[:2000], lease_until=None,
                 )
-                self.defer(job, detail, finalizing=True)
             elif (
                 self.clock() >= json.loads(job["publication"])["deadline"]
                 if job["publication"]

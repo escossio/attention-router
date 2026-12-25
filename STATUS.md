@@ -1,5 +1,16 @@
 # Project status
 
+## CI recovery R3 candidate · 2026-12-25
+
+R2 candidate `f2697d8` is extended with a bounded operator disposition helper,
+publisher singleton exclusion, and PostgreSQL cleanup failure signaling.
+An isolated signal probe also found that TERM could produce a PASS receipt;
+the runner now exits with rc 130/143 before EXIT cleanup, preserving FAIL.
+The helper is dry-run by default and cannot publish or dispatch. Live rollout
+requires a drained window, consistent backups, isolated replay, exact hashes,
+and verification of the current GitHub checks. Interrupted attempts without
+complete proof remain `UNRECONCILED`; no historical PASS is inferred.
+
 ## Lote A offline #428 · 2026-11-30
 
 NO_GO para validação operacional integrada: RC-001 continua impedindo o ensaio
@@ -765,3 +776,26 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+## Recuperação CI R2 · 2026-12-25 · candidato local sem implantação
+
+Checkout isolado da main `17d33a18c506906f17ea91b959606a5df4e07c01`:
+o lifecycle passou a manter despachos interrompidos ou com SSH incerto em
+`UNRECONCILED`, sem conclusão automática do check; a disposição manual de
+incerteza ganhou registro exato e idempotente. O harness PostgreSQL passou
+a remover volumes anônimos do container descartável, e o runner preserva
+containers residuais para reconciliação. Testes focais: 114 PASS antes da
+disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-check
+PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
+produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.
+
+## Recuperação CI R5 · 2026-12-25 · revisão de cleanup e lock (#324)
+
+O candidato do PR #564 distingue falha de `docker inspect` de ausência
+comprovada por listagem exata; valida o label da tentativa e remove por ID.
+O reconciliador adquire os locks de todas as filas antes de instalar schema,
+com retomada idempotente de lote parcial. Contraprovas reproduziram os defeitos
+anteriores; 133 testes dirigidos passaram, Ruff, bash -n e diff-check passaram.
+Código candidato ainda não instalado; seis holds, recibos e checks históricos
+não foram alterados. Revisão independente e gates oficiais por SHA continuam
+necessários antes de integração ou promoção.

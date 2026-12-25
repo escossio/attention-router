@@ -42,6 +42,7 @@ WORK="$BASE/work/$RUN_ID"
 LOG="$BASE/logs/$RUN_ID.log"
 RESULT="$BASE/results/$RUN_ID.json"
 PG_NAME="andy-ci-pg-$SHORT-$$"
+PG_ATTEMPT=0
 mkdir -p "$BASE"/{repos,work,logs,results,envs,shards,cache/pip,cache/npm,cache/gradle}
 exec 9>"$BASE/worker.lock"
 if ! flock -n 9; then
@@ -59,12 +60,41 @@ echo "CI_STARTED_AT=$STARTED_AT"
 finish() {
   rc=$?
   trap - EXIT
-  if [[ $rc -ne 0 ]] && docker inspect "$PG_NAME" >/dev/null 2>&1; then
-    echo "CI_POSTGRES_CONTAINER_LOG_BEGIN"
-    docker logs --tail 100 "$PG_NAME" 2>&1 || true
-    echo "CI_POSTGRES_CONTAINER_LOG_END"
+  if [[ $PG_ATTEMPT -eq 1 ]]; then
+    if ! docker info >/dev/null 2>&1; then
+      echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+      rc=70
+    else
+      local identity owner object_id matches
+      if identity=$(docker inspect --format '{{.Id}}|{{ index .Config.Labels "com.escossio.ci.run-id" }}' "$PG_NAME" 2>/dev/null); then
+        object_id=${identity%%|*}
+        owner=${identity#*|}
+        if [[ -z "$object_id" || "$owner" != "$RUN_ID" ]]; then
+          echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+          rc=70
+        else
+          if [[ $rc -ne 0 ]]; then
+            echo "CI_POSTGRES_CONTAINER_LOG_BEGIN"
+            docker logs --tail 100 "$PG_NAME" 2>&1 || true
+            echo "CI_POSTGRES_CONTAINER_LOG_END"
+          fi
+          if ! docker rm -fv "$object_id" >/dev/null; then
+            echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+            rc=70
+          fi
+        fi
+      elif matches=$(docker ps -a --filter "name=^/${PG_NAME}$" --format '{{.Names}}' 2>/dev/null); then
+        # A successful exact list proves absence; a failed inspect alone does not.
+        if [[ -n "$matches" ]]; then
+          echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+          rc=70
+        fi
+      else
+        echo "CI_POSTGRES_CLEANUP_UNVERIFIED" >&2
+        rc=70
+      fi
+    fi
   fi
-  docker rm -f "$PG_NAME" >/dev/null 2>&1 || true
   if [[ -d "$WORK" ]]; then
     git --git-dir="$MIRROR" worktree remove --force "$WORK" >/dev/null 2>&1 || rm -rf "$WORK"
   fi
@@ -89,6 +119,8 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ ! -d "$MIRROR" ]]; then
   git clone --mirror "$REPO_URL" "$MIRROR"
@@ -176,7 +208,12 @@ run_postgres() {
     export CONVERSATION_VECTOR_MODEL_ROOT="$BASE/cache/andy-embedding-model"
     echo "CI_VECTOR_STAGE=ready"
   fi
-  docker ps -aq --filter "name=andy-ci-pg-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  # A container left by a lost controller may still own evidence or be running.
+  # Never remove another attempt as a side effect of starting this one.
+  if [[ -n "$(docker ps -aq --filter "name=andy-ci-pg-")" ]]; then
+    echo "CI_POSTGRES_RESIDUE_REQUIRES_RECONCILIATION" >&2
+    return 70
+  fi
   PG_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(24))')
   export ADMIN_AUTH_ENABLED=true
   export ADMIN_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
@@ -197,7 +234,11 @@ run_postgres() {
     docker pull "$POSTGRES_CI_IMAGE" >/dev/null
   fi
   echo "CI_POSTGRES_STAGE=docker_start"
+  PG_ATTEMPT=1
   docker run -d --name "$PG_NAME" \
+    --label "com.escossio.ci.run-id=$RUN_ID" \
+    --label "com.escossio.ci.sha=$SHA" \
+    --label "com.escossio.ci.suite=postgres" \
     -e POSTGRES_USER=ar_test \
     -e POSTGRES_PASSWORD="$PG_PASSWORD" \
     -e POSTGRES_DB=attention_router_test \
@@ -233,7 +274,7 @@ run_postgres() {
       return 70
     }
     echo "CI_POSTGRES_DISCOVERY_SHA=$SHA"
-    docker rm -f "$PG_NAME" >/dev/null
+    docker rm -fv "$PG_NAME" >/dev/null
     unset DATABASE_URL PUBLIC_POSTGRES_TEST_URL ADMIN_TOKEN INTERNAL_INGRESS_HMAC_SECRET
     return
   fi
@@ -266,7 +307,7 @@ run_postgres() {
   else
     python -m pytest "${PYTEST_ARGS[@]}"
   fi
-  docker rm -f "$PG_NAME" >/dev/null
+  docker rm -fv "$PG_NAME" >/dev/null
   unset DATABASE_URL PUBLIC_POSTGRES_TEST_URL ADMIN_TOKEN INTERNAL_INGRESS_HMAC_SECRET
 }
 
