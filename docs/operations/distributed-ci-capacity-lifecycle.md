@@ -29,6 +29,12 @@ os lados devem ter relógio sincronizado por NTP. Lacuna maior que 12 horas,
 relógio retrocedido ou evidência de relógio insuficiente recebe disposição
 `CLOCK_UNVERIFIED`/`OUTAGE_EXCEEDS_BOUND`; o job afetado vai a
 `UNRECONCILED`, com o check preservado, para decisão auditada.
+O crédito exige a chamada de retomada depois de adquirir novamente o lock
+singleton do daemon. Uma chamada normal de heartbeat durante o loop apenas
+atualiza o sinal, ainda que tenha atrasado por capacidade, backoff ou carga;
+ela não registra crédito. Lacuna com relógios contraditórios permanece
+incerta. A guarda de retomada não atesta o instante exato de uma queda;
+por isso o crédito conserva a tolerância de cinco segundos e o teto absoluto.
 
 `Lifecycle.expired` desconta apenas a interseção comprovada dessas janelas
 com a idade do job. O crédito acumulado é limitado a 12 horas e nenhum job

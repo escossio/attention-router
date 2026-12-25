@@ -800,3 +800,15 @@ autorização, cotas e publicação mantêm seus limites. A falha observada nos
 jobs 2071/2072 da R3 é reproduzida em teste sintético; os terminais históricos
 não são reescritos. O candidato ainda exige checks oficiais no SHA próprio,
 revisão e janela de implantação segura antes de efeito operacional.
+
+## Recuperação CI R5 · 2026-12-25 · heartbeat do controlador (#324)
+
+A auditoria reproduziu crédito indevido quando um heartbeat comum atrasava
+com o daemon saudável. O candidato do PR #565 agora concede crédito apenas
+na retomada sob o lock singleton; sinais normais atrasados por capacidade,
+backoff ou carga atualizam o marcador sem contabilizar indisponibilidade.
+Contraprovas de 5,01/6/10/60 segundos e prazo de 60 minutos falharam no
+baseline e passaram após a correção. 136 testes dirigidos passaram, Ruff e
+diff-check passaram. O limite de 12 horas de crédito, a idade absoluta de
+24 horas e os terminais históricos permanecem preservados. Código ainda não
+instalado; revisão e gates oficiais do SHA final seguem pendentes.

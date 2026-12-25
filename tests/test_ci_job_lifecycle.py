@@ -649,6 +649,38 @@ def test_controller_outage_does_not_exhaust_pending_admission(staging):
     assert github.checks[1]["conclusion"] == "success"
 
 
+@pytest.mark.parametrize("delay", [5.01, 6, 10, 60])
+def test_healthy_daemon_heartbeat_delay_never_earns_outage_credit(staging, delay):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    wall[0] += delay
+    uptime[0] += delay
+    manager.controller_heartbeat()  # capacity wait or slow loop, daemon still alive
+    with sqlite3.connect(manager.path) as db:
+        assert db.execute("SELECT count(*) FROM ci_controller_outages").fetchone()[0] == 0
+    assert manager.expired(read(staging, job_id)) is False
+
+
+def test_healthy_loop_cannot_extend_sixty_minute_admission(staging):
+    _, _, wall, manager = staging
+    uptime = [1000.0]
+    manager.boottime = lambda: uptime[0]
+    manager.boot_id = lambda: "boot-a"
+    manager.clock_trusted = lambda: True
+    job_id = enqueue(staging)
+    manager.controller_heartbeat(resume=True)
+    for delay in (6, 10, 3600 - 16):
+        wall[0] += delay
+        uptime[0] += delay
+        manager.controller_heartbeat()
+    assert manager.expired(read(staging, job_id)) is True
+
+
 def test_outage_does_not_revive_already_expired_job(staging):
     _, _, wall, manager = staging
     uptime = [1000.0]

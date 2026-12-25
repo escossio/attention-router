@@ -150,18 +150,23 @@ class Lifecycle:
                         or (not same_boot and prior["synchronized"] and synchronized)
                     ))
                     gap = max(0, elapsed - HEARTBEAT_GRACE_SECONDS)
-                    basis = ("SAME_BOOT" if same_boot else "SYNCED_NEW_BOOT") if trusted else "CLOCK_UNVERIFIED"
-                    if gap > MAX_OUTAGE_CREDIT_SECONDS:
-                        basis = "OUTAGE_EXCEEDS_BOUND"
-                    credit = gap if trusted and gap <= MAX_OUTAGE_CREDIT_SECONDS else 0
-                    start = min(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
-                    end = max(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
-                    db.execute("""INSERT OR IGNORE INTO ci_controller_outages
-                        (queue_table,start_time,end_time,credit_seconds,basis,
-                         prior_boot_id,resumed_boot_id,recorded_at)
-                        VALUES (?,?,?,?,?,?,?,?)""",
-                        (self.table, start, end, credit, basis,
-                         prior["boot_id"], boot, stamp()))
+                    # Only startup under the newly acquired daemon lock proves
+                    # interruption. A slow live loop is still availability.
+                    if resume or not trusted:
+                        basis = ("SAME_BOOT" if same_boot else "SYNCED_NEW_BOOT") if trusted else "CLOCK_UNVERIFIED"
+                        if gap > MAX_OUTAGE_CREDIT_SECONDS:
+                            basis = "OUTAGE_EXCEEDS_BOUND"
+                        credit = gap if resume and trusted and gap <= MAX_OUTAGE_CREDIT_SECONDS else 0
+                        if not resume:
+                            basis = "CLOCK_UNVERIFIED"
+                        start = min(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
+                        end = max(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
+                        db.execute("""INSERT OR IGNORE INTO ci_controller_outages
+                            (queue_table,start_time,end_time,credit_seconds,basis,
+                             prior_boot_id,resumed_boot_id,recorded_at)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                            (self.table, start, end, credit, basis,
+                             prior["boot_id"], boot, stamp()))
             db.execute("""INSERT INTO ci_controller_heartbeat VALUES (?,?,?,?,?,?)
                 ON CONFLICT(queue_table) DO UPDATE SET wall_time=excluded.wall_time,
                 boot_time=excluded.boot_time,boot_id=excluded.boot_id,
