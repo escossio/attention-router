@@ -1837,9 +1837,11 @@ class EngineeringSupervisor:
         if errors:
             raise errors[0]
         if any(r.get("phase") not in ("running","done","denied")
-               or (r.get("phase") == "done" and r.get("budget_status") != "settled")
                for r in self.j.data.values() if r.get("kind") == "engineering"):
             return "reconciliation_required"
+        # A returned attempt with verified cleanup may retain unknown token
+        # consumption. Its Budget reservation remains held and participates in
+        # every later admission; it need not freeze unrelated safe capacity.
         for spec in self.approvals.values():
             try:
                 self.reserve(spec)

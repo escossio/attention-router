@@ -287,6 +287,29 @@ class TestSupervisor(unittest.TestCase):
             self.sup.tick()
         self.assertFalse(self.gh.writes)
 
+    def test_returned_uncertain_usage_keeps_budget_but_not_independent_queue(self):
+        self.add(600)
+        self.restart()
+        self.sup.tick()
+        first = self.runner.launches[0]
+        identity = next(iter(self.j.data.values()))["identity"]
+        self.runner.poll = lambda _identity, fence: dict(
+            fence=fence, identity=identity, outcome="ok", usage={},
+            thread="t-" + fence, turn="u-" + fence,
+            thread_started=True, turn_started=True, turn_completed=True,
+        )
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[600][1], m.AUDIT)
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"], 1)
+        self.add(601)
+        self.restart()
+        self.runner.poll = lambda *_: None
+        self.sup.tick()
+        self.assertEqual(self.gh.rows[601][1], m.RUN)
+        self.assertEqual(len(self.runner.launches), 2)
+        self.assertEqual(self.runner.launches[0], first)
+        self.assertEqual(self.budget.projection(self.ctl.read_quota())["active_reservations"], 2)
+
     def test_no_activation_by_legacy(self):
         self.ctl.mode = "dry_run"
         with self.assertRaises(m.Blocked):

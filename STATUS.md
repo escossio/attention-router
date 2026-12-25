@@ -765,3 +765,14 @@ PostgreSQL nova, custódia nativa do Lote A ou API OFF/ON/rollback integrados.
 Lote A NO_GO/RC-001; Lote B operacional PARCIAL; Lote C bloqueado. Nenhuma
 autorização produtiva foi inferida. Evidência e sequência:
 docs/operations/offline-lot-b-post-cert-integration-20261130.md.
+
+## Supervisor #554 · recuperação R4 · 2026-12-25
+
+No candidato stacked do PR #563, os três arquivos de fixtures Python foram
+formatados para corrigir E701/E702 sem alterar sua lógica; 146 testes
+dirigidos passaram e um teste físico opt-in permaneceu skip. O supervisor
+também deixa uma tentativa já devolvida à auditoria, com cleanup comprovado
+e consumo incerto, reter sua reserva no Budget sem congelar capacidade
+independente ainda disponível. A prova sintética cobre restart, devolução,
+segunda demanda e ausência de replay. Nenhum runner Codex real, cota real,
+serviço ou política de produção foi ativado.

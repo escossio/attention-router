@@ -208,3 +208,17 @@ observação falhar, sem modificar serviços de CI ou outros monitores.
 O observador de fila não prova despacho. Sentinela real requer decisão
 distinta, certificar oito checks por SHA/App, conta/topologia/reached/spend,
 envelope, identidade/cleanup físico e adapter de engenharia completo.
+
+### R4: continuidade de capacidade após retorno incerto
+
+Uma tentativa que chegou à Fila de auditoria com limpeza verificada, mas
+contadores incompletos, continua com a reserva do Budget em `held` e não
+pode ser lançada novamente. Ela não bloqueia, por si, as demandas
+independentes cuja admissão ainda cabe no limite de slots, orçamento local
+e janelas verificadas. `Budget.admit` continua contabilizando a reserva
+retida; um ledger órfão, processo sem cleanup, fronteira de lançamento
+incerta ou conflito de identidade continuam fechando novas admissões.
+O teste sintético R4 confirma uma devolução com consumo desconhecido,
+reinício do controlador, segunda demanda independente iniciada uma única
+vez e as duas reservas visíveis. Isso não homologa conta real nem autoriza
+o piloto Codex.
