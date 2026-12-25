@@ -10,11 +10,16 @@ import hashlib
 from pathlib import Path
 import os
 import sqlite3
+import subprocess
 import time
 
 from merged_main_evidence import APP_ID
 
 CAPACITY_DEADLINE_SECONDS = 3600
+MAX_ADMISSION_AGE_SECONDS = 24 * 3600
+MAX_OUTAGE_CREDIT_SECONDS = 12 * 3600
+HEARTBEAT_GRACE_SECONDS = 5
+CLOCK_SKEW_SECONDS = 30
 PUBLICATION_DEADLINE_SECONDS = 300
 PRIORITY_AGING_SECONDS = 900
 # Longer than the existing subprocess timeout. A vanished publisher cannot
@@ -31,12 +36,32 @@ class Uncertain(RuntimeError):
     pass
 
 
+class AdmissionClockUncertain(Uncertain):
+    pass
+
+
+def synchronized_clock():
+    """Only a synchronized system clock can bridge different kernel boots."""
+    try:
+        result = subprocess.run(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "yes"
+
+
 class Lifecycle:
-    def __init__(self, path, table, request, *, clock=None, priority_prs=None):
+    def __init__(self, path, table, request, *, clock=None, priority_prs=None,
+                 boottime=None, boot_id=None, clock_trusted=None):
         if table not in TABLES:
             raise ValueError("unknown CI queue")
         self.path, self.table, self.request = path, table, request
         self.clock = clock or time.time
+        self.boottime = boottime or (lambda: time.clock_gettime(time.CLOCK_BOOTTIME))
+        self.boot_id = boot_id or (lambda: Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        self.clock_trusted = clock_trusted or synchronized_clock
         raw = os.getenv("ANDY_CI_PRIORITY_PRS", "")
         configured = tuple(int(number) for number in raw.split(",")) if raw else ()
         self.priority_prs = configured if priority_prs is None else tuple(priority_prs)
@@ -73,6 +98,75 @@ class Lifecycle:
             recorded_at TEXT NOT NULL,
             PRIMARY KEY(queue_table, job_id)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ci_controller_heartbeat (
+            queue_table TEXT PRIMARY KEY,
+            wall_time REAL NOT NULL,
+            boot_time REAL NOT NULL,
+            boot_id TEXT NOT NULL,
+            synchronized INTEGER NOT NULL,
+            recorded_at TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ci_controller_outages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            queue_table TEXT NOT NULL,
+            start_time REAL NOT NULL,
+            end_time REAL NOT NULL,
+            credit_seconds REAL NOT NULL,
+            basis TEXT NOT NULL,
+            prior_boot_id TEXT NOT NULL,
+            resumed_boot_id TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            UNIQUE(queue_table, start_time, end_time)
+        )""")
+
+    def controller_heartbeat(self, *, resume=False):
+        """Persist availability under the daemon lock; credit only proven gaps.
+
+        The first observation establishes a baseline and never invents prior uptime.
+        A restart and its outage row commit atomically, so repeating a restart
+        cannot count the same interval twice. Worker leases are unaffected.
+        """
+        wall, uptime, boot = self.clock(), self.boottime(), self.boot_id()
+        if not boot or wall <= 0 or uptime < 0:
+            raise AdmissionClockUncertain("CONTROLLER_CLOCK_INVALID")
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT * FROM ci_controller_heartbeat WHERE queue_table=?", (self.table,)
+            ).fetchone()
+            if (prior and not resume and 0 <= wall - prior["wall_time"]
+                    < HEARTBEAT_GRACE_SECONDS):
+                return
+            synchronized = bool(self.clock_trusted())
+            if prior:
+                elapsed = wall - prior["wall_time"]
+                if elapsed > HEARTBEAT_GRACE_SECONDS or elapsed < 0:
+                    same_boot = boot == prior["boot_id"]
+                    monotonic_elapsed = uptime - prior["boot_time"] if same_boot else None
+                    trusted = (elapsed > 0 and (
+                        (same_boot and monotonic_elapsed >= 0
+                         and abs(elapsed - monotonic_elapsed) <= CLOCK_SKEW_SECONDS)
+                        or (not same_boot and prior["synchronized"] and synchronized)
+                    ))
+                    gap = max(0, elapsed - HEARTBEAT_GRACE_SECONDS)
+                    basis = ("SAME_BOOT" if same_boot else "SYNCED_NEW_BOOT") if trusted else "CLOCK_UNVERIFIED"
+                    if gap > MAX_OUTAGE_CREDIT_SECONDS:
+                        basis = "OUTAGE_EXCEEDS_BOUND"
+                    credit = gap if trusted and gap <= MAX_OUTAGE_CREDIT_SECONDS else 0
+                    start = min(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
+                    end = max(prior["wall_time"] + HEARTBEAT_GRACE_SECONDS, wall)
+                    db.execute("""INSERT OR IGNORE INTO ci_controller_outages
+                        (queue_table,start_time,end_time,credit_seconds,basis,
+                         prior_boot_id,resumed_boot_id,recorded_at)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                        (self.table, start, end, credit, basis,
+                         prior["boot_id"], boot, stamp()))
+            db.execute("""INSERT INTO ci_controller_heartbeat VALUES (?,?,?,?,?,?)
+                ON CONFLICT(queue_table) DO UPDATE SET wall_time=excluded.wall_time,
+                boot_time=excluded.boot_time,boot_id=excluded.boot_id,
+                synchronized=excluded.synchronized,recorded_at=excluded.recorded_at""",
+                (self.table, wall, uptime, boot, int(synchronized), stamp()))
 
     def hold_unreconciled(self, job_id, *, repository, pr_number, sha, suite,
                           check_run_id, reason, evidence_sha256):
@@ -313,10 +407,27 @@ class Lifecycle:
             self.update(db, job, state, **fields)
 
     def expired(self, job):
-        return (
-            self.clock()
-            >= datetime.fromisoformat(job["created_at"]).timestamp() + CAPACITY_DEADLINE_SECONDS
-        )
+        created = datetime.fromisoformat(job["created_at"]).timestamp()
+        now = self.clock()
+        age = now - created
+        if age < -CLOCK_SKEW_SECONDS:
+            raise AdmissionClockUncertain("ADMISSION_CLOCK_MOVED_BACKWARD")
+        if age >= MAX_ADMISSION_AGE_SECONDS:
+            return True  # Absolute safety bound, including every outage.
+        credit = 0.0
+        with sqlite3.connect(self.path) as db:
+            for start, end, allowed, basis in db.execute(
+                "SELECT start_time,end_time,credit_seconds,basis "
+                "FROM ci_controller_outages WHERE queue_table=? AND end_time>? "
+                "AND start_time<? ORDER BY start_time", (self.table, created, now)
+            ):
+                overlap = max(0, min(end, now) - max(start, created))
+                if not overlap:
+                    continue
+                if basis in {"CLOCK_UNVERIFIED", "OUTAGE_EXCEEDS_BOUND"}:
+                    raise AdmissionClockUncertain("ADMISSION_OUTAGE_UNVERIFIED")
+                credit += min(overlap, allowed)
+        return age - min(credit, MAX_OUTAGE_CREDIT_SECONDS) >= CAPACITY_DEADLINE_SECONDS
 
     def defer(self, job, detail, *, finalizing=False):
         count = job["retry_count"] + 1
@@ -605,6 +716,8 @@ class Lifecycle:
                     conclusion, title, detail = publication[0]
                     self.stage_result(job, state, conclusion, title, detail)
             self.publish(job, name, token, lambda *args: complete(token, *args), current)
+        except AdmissionClockUncertain as error:
+            self.save(job, "UNRECONCILED", detail=str(error), lease_until=None)
         except (OSError, RuntimeError, ValueError) as error:
             detail = str(error) if isinstance(error, Uncertain) else type(error).__name__
             if job["phase"] == "dispatch":
@@ -614,11 +727,16 @@ class Lifecycle:
                 self.save(
                     job, "UNRECONCILED", detail=detail[:2000], lease_until=None,
                 )
-            elif (
-                self.clock() >= json.loads(job["publication"])["deadline"]
-                if job["publication"]
-                else self.expired(job)
-            ):
+                return
+            try:
+                deadline_expired = (
+                    self.clock() >= json.loads(job["publication"])["deadline"]
+                    if job["publication"] else self.expired(job)
+                )
+            except AdmissionClockUncertain as clock_error:
+                self.save(job, "UNRECONCILED", detail=str(clock_error), lease_until=None)
+                return
+            if deadline_expired:
                 self.save(job, "UNRECONCILED", detail=detail[:2000], lease_until=None)
             else:
                 self.defer(job, detail, finalizing=bool(job["publication"]))
@@ -630,11 +748,13 @@ def serve(lifecycle, enqueue, run, parallel):
     with lifecycle.lock("daemon") as acquired:
         if not acquired:
             raise RuntimeError("CI_QUEUE_DAEMON_ALREADY_ACTIVE")
+        lifecycle.controller_heartbeat(resume=True)
         lifecycle.recover(restart=True)
         with ThreadPoolExecutor(max_workers=parallel) as pool:
             running = {}
             while True:
                 try:
+                    lifecycle.controller_heartbeat()
                     enqueue()
                     lifecycle.recover(active=running.values())
                     free = parallel - len(running)

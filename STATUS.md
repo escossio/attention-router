@@ -788,3 +788,15 @@ containers residuais para reconciliação. Testes focais: 114 PASS antes da
 disposição formal, 33 PASS após sua inclusão; lint, sintaxe shell e diff-check
 PASS. Requer revisão, checks oficiais e janela de implantação antes de uso
 produtivo. Nenhum publicador foi iniciado nem resultado externo publicado.
+
+## Recuperação CI R4 · 2026-12-25 · contagem de indisponibilidade
+
+O candidato sobre o PR #564 registra heartbeat e janelas auditáveis de
+indisponibilidade por fila no SQLite de eventos. O prazo de admissão de
+60 minutos desconta somente lacunas verificadas do controlador, até 12 horas
+de crédito e 24 horas de idade cronológica; relógio inconclusivo coloca a
+tentativa em UNRECONCILED sem concluir o check. Leases, execução, credenciais,
+autorização, cotas e publicação mantêm seus limites. A falha observada nos
+jobs 2071/2072 da R3 é reproduzida em teste sintético; os terminais históricos
+não são reescritos. O candidato ainda exige checks oficiais no SHA próprio,
+revisão e janela de implantação segura antes de efeito operacional.
