@@ -61,10 +61,10 @@ def _effective_thread(started, thread, cwd, model, effort):
         "provider": started.get("modelProvider") == "openai",
         "effort": started.get("reasoningEffort") == effort,
         "approval": started.get("approvalPolicy") == "never",
-        "profile": isinstance(profile, dict) and profile.get("id") == ":workspace",
-        "sandbox": isinstance(sandbox, dict) and sandbox.get("type") == "workspaceWrite",
-        "network": isinstance(sandbox, dict) and sandbox.get("networkAccess") is False,
-        "roots": isinstance(sandbox, dict) and sandbox.get("writableRoots") == [],
+        "profile": isinstance(profile, dict) and profile.get("id") == "engineering",
+        "sandbox": isinstance(sandbox, dict) and sandbox.get("type") == "externalSandbox",
+        "network": isinstance(sandbox, dict) and sandbox.get("networkAccess") == "restricted",
+        "roots": isinstance(sandbox, dict) and "writableRoots" not in sandbox,
         "thread_cwd": thread.get("cwd") == cwd,
         "thread_model": thread.get("model") == model,
         "thread_provider": thread.get("modelProvider") == "openai",
@@ -200,7 +200,7 @@ class CodexTurn:
         self.send({"method": "initialized"})
         started = self.request(2, "thread/start", {"cwd": cwd, "model": model,
                                "modelProvider": "openai", "approvalPolicy": "never",
-                               "sandbox": "workspace-write", "ephemeral": True,
+                               "permissions": "engineering", "ephemeral": True,
                                "allowProviderModelFallback": False,
                                "config": {"model_reasoning_effort": effort}}, deadline)
         thread = started.get("thread")

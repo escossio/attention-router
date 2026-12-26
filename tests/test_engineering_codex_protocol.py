@@ -35,15 +35,16 @@ class Wire(unittest.TestCase):
                 elif x.get("method") == "thread/start":
                     assert x["params"]["ephemeral"] is True
                     assert x["params"]["approvalPolicy"] == "never"
+                    assert x["params"]["permissions"] == "engineering"
+                    assert "sandbox" not in x["params"]
                     if os.environ.get("FAULT") == "require_no_fallback":
                         assert x["params"].get("allowProviderModelFallback") is False
                     cwd = x["params"]["cwd"]
                     model = x["params"]["model"]
                     effective = {"cwd":cwd,"model":model,"modelProvider":"openai",
                                  "approvalPolicy":"never","reasoningEffort":"low",
-                                 "activePermissionProfile":{"id":":workspace"},
-                                 "sandbox":{"type":"workspaceWrite","networkAccess":False,
-                                            "writableRoots":[]},
+                                 "activePermissionProfile":{"id":"engineering"},
+                                 "sandbox":{"type":"externalSandbox","networkAccess":"restricted"},
                                  "thread":{"id":thread,"sessionId":session,"cwd":cwd,"ephemeral":True,
                                            "model":model,"modelProvider":"openai"}}
                     fault = os.environ.get("FAULT")
@@ -51,7 +52,7 @@ class Wire(unittest.TestCase):
                     if fault == "wrong_provider": effective["modelProvider"] = "other"
                     if fault == "wrong_cwd": effective["cwd"] = "/tmp/other"
                     if fault == "danger_sandbox": effective["sandbox"] = {"type":"dangerFullAccess"}
-                    if fault == "network_sandbox": effective["sandbox"]["networkAccess"] = True
+                    if fault == "network_sandbox": effective["sandbox"]["networkAccess"] = "enabled"
                     if fault == "wrong_profile": effective["activePermissionProfile"]["id"] = "documentary"
                     if fault == "wrong_effort": effective["reasoningEffort"] = "high"
                     emit({"id":2,"result":effective})

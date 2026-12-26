@@ -563,7 +563,7 @@ MAX_EVENT_BYTES = 256 * 1024
 CLIENT_PIN = (
     "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d",
     "573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
-    "14a9d41a39cef770560d57a4b45f219d00c03114c404c9ba324a7a694a8f8164",
+    "86450b4e53da324dc94dc67ef85324c1283109649e2d1635f3d758c88ba1e7c5",
 )
 CODE_MODE_WARNING = ("Code Mode is unavailable because code-mode host is disabled. "
                      "Code mode will fail closed; enable `features.code_mode_host` "
