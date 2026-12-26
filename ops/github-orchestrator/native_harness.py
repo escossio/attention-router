@@ -129,7 +129,8 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
         import hashlib
         import re
         if (metadata_only or not isinstance(engineering, dict)
-                or set(engineering) != {'checkout','sha','model','effort','prompt_sha256'}
+                or set(engineering) != {'checkout','sha','model','effort','prompt_sha256',
+                                        'max_gross_tokens'}
                 or not isinstance(engineering['checkout'], str)
                 or not Path(engineering['checkout']).is_dir()
                 or not isinstance(engineering['sha'], str)
@@ -137,7 +138,9 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                 or not isinstance(engineering['prompt_sha256'], str)
                 or not re.fullmatch('[0-9a-f]{64}', engineering['prompt_sha256'])
                 or not isinstance(engineering['model'], str) or not engineering['model']
-                or not isinstance(engineering['effort'], str) or not engineering['effort']):
+                or not isinstance(engineering['effort'], str) or not engineering['effort']
+                or type(engineering['max_gross_tokens']) is not int
+                or not 1 <= engineering['max_gross_tokens'] <= 2**53 - 1):
             raise RuntimeError('engineering_job_invalid')
         prompt = (root / 'prompt.txt').read_text()
         if (hashlib.sha256(prompt.encode()).hexdigest() != engineering['prompt_sha256']
@@ -347,8 +350,18 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
         mkdir('/run/lock', '1777')
         for n in ('vendor', 'tools'):
             bind(d / n, d / n)
+        pilot_thread_probe = (metadata_only and isinstance(context, dict)
+                              and context.get('pilot_thread_probe') is True)
         if engineering is None:
-            bind(d / 'work', d / 'work')
+            if pilot_thread_probe:
+                # The probe's writable workspace is a fresh finite tmpfs,
+                # never the dedicated account tree on the host.
+                mkdir(d / 'work', '755', 53535)
+                run(ns + ['touch', jp(d / 'work/sentinel')])
+                run(ns + ['chown', '53535:53535', jp(d / 'work/sentinel')])
+                run(ns + ['touch', jp(d / 'work/schema.json')])
+            else:
+                bind(d / 'work', d / 'work')
             schema_target=d/"work/schema.json"
             if not schema_target.is_file() or schema_target.is_symlink():
                 raise RuntimeError("native_schema_mountpoint")
@@ -457,6 +470,29 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                     or account['status'] not in ('observed','unknown')):
                 raise RuntimeError('account_probe_invalid')
             result = {'outcome':'metadata_only','account':account,'runner':rr}
+            if pilot_thread_probe:
+                # A real app-server thread is ephemeral and receives no turn.
+                # This checks the effective engineering profile in the same jail
+                # that a later authorized worker would use, without inference.
+                from engineering_codex import probe_codex_thread
+                import controller as m
+                pin = tuple(hashlib.file_digest(f.open('rb'), 'sha256').hexdigest()
+                            for f in [exe, d / 'tools/bwrap', d / 'home/.codex/config.toml'])
+                if pin != m.CLIENT_PIN:
+                    raise RuntimeError('engineering_client_pin_mismatch')
+                engineering_probe = textwrap.dedent("\n     import os,sys,socket,pathlib\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     work=pathlib.Path(sys.argv[2]).parent\n     q=work/'pilot-profile-probe';q.write_text('ok');assert q.read_text()=='ok';q.unlink()\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     print('engineering_profile_write_and_denials_PASS')\n     ")
+                rr_profile = bounded(auth + ['sandbox', '-P', 'engineering', '--', py,
+                                             '-c', engineering_probe, str(cred),
+                                             str(d / 'work/sentinel')],
+                                     'engineering-profile-control', str(exe))
+                if rr_profile['exit'] != 0 or rr_profile['reason'] is not None:
+                    raise RuntimeError('engineering_profile_sandbox_unconfirmed')
+                def factory(args, **kwargs):
+                    kwargs['cwd'] = '/'
+                    return s.Popen(client + args, **kwargs)
+                result['thread_probe'] = probe_codex_thread(
+                    str(exe), str(d / 'work'), 'gpt-6.2-sol', 'low', checkpoint,
+                    seconds=15, factory=factory)
         elif engineering is not None:
             import hashlib
             from engineering_codex import run_codex_turn
@@ -465,8 +501,8 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                         for f in [exe, d / 'tools/bwrap', d / 'home/.codex/config.toml'])
             if pin != m.CLIENT_PIN:
                 raise RuntimeError('engineering_client_pin_mismatch')
-            probe = textwrap.dedent("\n     import os,sys,socket\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     assert os.path.isfile(sys.argv[2]) and os.access(sys.argv[2],os.R_OK)\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     ")
-            rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe,
+            probe = textwrap.dedent("\n     import os,sys,socket,pathlib\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     work=pathlib.Path(sys.argv[2]).parent\n     q=work/'pilot-profile-probe';q.write_text('ok');assert q.read_text()=='ok';q.unlink()\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     ")
+            rr = bounded(auth + ['sandbox', '-P', 'engineering', '--', py, '-c', probe,
                                  str(cred), str(d / 'work/README.md')],
                          'engineering-sandbox-control', str(exe))
             if rr['exit'] != 0 or rr['reason'] is not None:
@@ -485,6 +521,7 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                                          engineering['model'], engineering['effort'],
                                          checkpoint, evidence,
                                          seconds=min(120, max(1, int(deadline-time.monotonic()))),
+                                         max_gross_tokens=engineering['max_gross_tokens'],
                                          factory=factory)
             archive_after = s.run(ns + ['/usr/bin/tar','-c','-C',jp(d/'work'),'.'],
                                   capture_output=True,timeout=15,check=True).stdout

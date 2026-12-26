@@ -51,10 +51,36 @@ def _usage(value):
     return counters
 
 
+def _effective_thread(started, thread, cwd, model, effort):
+    """Reject an effective thread that differs from the approved turn envelope."""
+    sandbox = started.get("sandbox")
+    profile = started.get("activePermissionProfile")
+    checks = {
+        "cwd": started.get("cwd") == cwd,
+        "model": started.get("model") == model,
+        "provider": started.get("modelProvider") == "openai",
+        "effort": started.get("reasoningEffort") == effort,
+        "approval": started.get("approvalPolicy") == "never",
+        "profile": isinstance(profile, dict) and profile.get("id") == "engineering",
+        "sandbox": isinstance(sandbox, dict) and sandbox.get("type") == "workspaceWrite",
+        "network": isinstance(sandbox, dict) and sandbox.get("networkAccess") is False,
+        "roots": isinstance(sandbox, dict) and sandbox.get("writableRoots") == [],
+        "thread_cwd": thread.get("cwd") == cwd,
+        "thread_model": thread.get("model") == model,
+        "thread_provider": thread.get("modelProvider") == "openai",
+        "ephemeral": thread.get("ephemeral") is True,
+    }
+    failed = [name for name, passed in checks.items() if not passed]
+    if failed:
+        # Field names are fixed labels; no raw account, path or model is logged.
+        raise CodexProtocolError("thread_effective_mismatch:" + ",".join(failed))
+
+
 class CodexTurn:
     """Single-use RPC bridge; all metadata emitted to evidence is sanitized."""
 
-    def __init__(self, process, guard, evidence, *, clock=time.monotonic):
+    def __init__(self, process, guard, evidence, *, clock=time.monotonic,
+                 max_gross_tokens=None):
         self.process, self.guard, self.evidence, self.clock = process, guard, evidence, clock
         self.selector = selectors.DefaultSelector()
         self.selector.register(process.stdout, selectors.EVENT_READ)
@@ -64,6 +90,7 @@ class CodexTurn:
         self.usage = None
         self.progress = 0
         self.deferred = []
+        self.max_gross_tokens = max_gross_tokens
 
     def send(self, value):
         self.guard()
@@ -138,6 +165,13 @@ class CodexTurn:
             self.usage = counters
             self.evidence({"kind": "usage", "session": self.session,
                            "thread": self.thread, "turn": self.turn, "usage": counters})
+            # Provider notifications are asynchronous. This cancels on the
+            # first observed limit, while preserving the measured counters;
+            # in-flight tokens remain uncertain and the Budget hold remains.
+            if (self.max_gross_tokens is not None
+                    and counters["input_tokens"] + counters["output_tokens"]
+                    >= self.max_gross_tokens):
+                raise CodexProtocolError("usage_budget_exceeded")
         elif method in ("item/started", "item/completed", "turn/diff/updated"):
             if (not self.started or params.get("threadId") != self.thread
                     or params.get("turnId") != self.turn):
@@ -161,9 +195,8 @@ class CodexTurn:
         # Other notifications are ignored; they cannot prove completion or
         # progress. In particular, assistant text is never copied to evidence.
 
-    def run(self, *, prompt, cwd, model, effort, deadline):
-        if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384
-                or not isinstance(cwd, str) or not os.path.isabs(cwd)
+    def start_thread(self, *, cwd, model, effort, deadline):
+        if (not isinstance(cwd, str) or not os.path.isabs(cwd)
                 or not isinstance(model, str) or not model
                 or not isinstance(effort, str) or not effort):
             raise CodexProtocolError("turn_parameters_invalid")
@@ -175,14 +208,22 @@ class CodexTurn:
             raise CodexProtocolError("initialize_invalid")
         self.send({"method": "initialized"})
         started = self.request(2, "thread/start", {"cwd": cwd, "model": model,
-                               "approvalPolicy": "never", "sandbox": "workspace-write",
-                               "ephemeral": True}, deadline)
+                               "modelProvider": "openai", "approvalPolicy": "never",
+                               "permissions": "engineering", "ephemeral": True,
+                               "allowProviderModelFallback": False,
+                               "config": {"model_reasoning_effort": effort}}, deadline)
         thread = started.get("thread")
         if not isinstance(thread, dict) or not _uuid(thread.get("id")) or not _uuid(thread.get("sessionId")):
             raise CodexProtocolError("thread_identity_invalid")
+        _effective_thread(started, thread, cwd, model, effort)
         self.thread, self.session = thread["id"], thread["sessionId"]
         self.evidence({"kind": "thread_started", "session": self.session,
                        "thread": self.thread})
+
+    def run(self, *, prompt, cwd, model, effort, deadline):
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384:
+            raise CodexProtocolError("turn_parameters_invalid")
+        self.start_thread(cwd=cwd, model=model, effort=effort, deadline=deadline)
         turn = self.request(3, "turn/start", {"threadId": self.thread,
                             "input": [{"type": "text", "text": prompt}],
                             "model": model, "effort": effort, "cwd": cwd}, deadline).get("turn")
@@ -222,19 +263,44 @@ def terminate(process):
 
 
 def run_codex_turn(codex, prompt, cwd, model, effort, guard, evidence, *,
-                   seconds=120, factory=subprocess.Popen):
+                   seconds=120, max_gross_tokens=None, factory=subprocess.Popen):
     """Execute one real turn. Caller owns isolated process/cgroup and evidence."""
     if (not os.path.isabs(codex) or not os.path.isfile(codex)
-            or type(seconds) is not int or not 1 <= seconds <= 120):
+            or type(seconds) is not int or not 1 <= seconds <= 120
+            or (max_gross_tokens is not None and
+                (type(max_gross_tokens) is not int or not 1 <= max_gross_tokens <= 2**53 - 1))):
         raise CodexProtocolError("client_or_window_invalid")
     process = factory([codex, "app-server", "--listen", "stdio://", "--strict-config"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL, bufsize=0, cwd=cwd,
                       start_new_session=True)
-    bridge = CodexTurn(process, guard, evidence)
+    bridge = CodexTurn(process, guard, evidence,
+                       max_gross_tokens=max_gross_tokens)
     try:
         return bridge.run(prompt=prompt, cwd=cwd, model=model, effort=effort,
                           deadline=time.monotonic()+seconds)
+    finally:
+        bridge.close()
+        terminate(process)
+        process.stdin.close()
+        process.stdout.close()
+
+
+def probe_codex_thread(codex, cwd, model, effort, guard, *, seconds=15,
+                       factory=subprocess.Popen):
+    """Check effective app-server settings without starting a turn or inference."""
+    if (not os.path.isabs(codex) or not os.path.isfile(codex)
+            or type(seconds) is not int or not 1 <= seconds <= 15):
+        raise CodexProtocolError("client_or_window_invalid")
+    process = factory([codex, "app-server", "--listen", "stdio://", "--strict-config"],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, bufsize=0, cwd=cwd,
+                      start_new_session=True)
+    bridge = CodexTurn(process, guard, lambda _: None)
+    try:
+        bridge.start_thread(cwd=cwd, model=model, effort=effort,
+                            deadline=time.monotonic()+seconds)
+        return {"effective": True, "turn_started": False}
     finally:
         bridge.close()
         terminate(process)
