@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probe import CONFIG, INSTALLATION_CONFIG, load_env, make_jwt, request_json
 from ci_impact_policy import get_pr_impact
 from ci_job_lifecycle import Lifecycle, Uncertain, serve
+from ci_configuration import effective_preflight, manual_context
 from merged_main_evidence import (
     APP_ID, EvidenceError, PublicationUncertain, authenticate, finalize, validate,
 )
@@ -50,6 +51,12 @@ MAX_PARALLEL = max(len(item["suites"]) for item in REPOSITORIES.values())
 
 def lifecycle() -> Lifecycle:
     return Lifecycle(DB_PATH, QUEUE_TABLE, request_json)
+
+
+def configuration_preflight(repo, sha, suite):
+    # The configured suite and host profiles must be valid before any new
+    # claim, check or main intent. No worker is selected or contacted here.
+    effective_preflight(lifecycle(), repo, suite)
 
 
 def now_iso() -> str:
@@ -326,6 +333,11 @@ def verified_shadow(summary: dict, project: str, sha: str, suite: str, output: s
 
 def execute_exact_sha(repo, pr_number, sha, suite, *, merged_main=False, queued=None):
     manager = lifecycle()
+    if queued is None:
+        try:
+            configuration_preflight(repo, sha, suite)
+        except Uncertain as error:
+            return "REFUSED", str(error), None
     if queued is not None or not manager.explicit_policy():
         return _execute_exact_sha(repo, pr_number, sha, suite, merged_main=merged_main, queued=queued)
     if not manager.path.is_file():
@@ -334,6 +346,7 @@ def execute_exact_sha(repo, pr_number, sha, suite, *, merged_main=False, queued=
         if not acquired:
             return "REFUSED", "EXACT_SHA_SUITE_PUBLISHER_BUSY", None
         try:
+            manual_context(manager)
             return _execute_exact_sha(repo, pr_number, sha, suite, merged_main=merged_main, queued=queued)
         except Uncertain as error:
             return "UNRECONCILED", str(error), None
@@ -397,6 +410,7 @@ def _execute_exact_sha(
             publish()
 
     def schedule(command):
+        lifecycle().prospective_guard(repo, sha, suite)
         return run_command(command) if queued is None else run_command(command, persistent=True)
 
     def deferred(result):
@@ -464,6 +478,7 @@ def run_job(job: dict) -> None:
             token, repo, sha=sha, pr_number=number, suite=job["suite"], external_id=external,
         ),
         complete=lambda token, *result: complete_check(token, repo, *result),
+        preflight=configuration_preflight,
         execute=lambda token, check, stage: execute_exact_sha(repo, number, sha, job["suite"], queued=(token, check, stage)),
     )
     print(f"JOB={job['id']} PR={number} SHA={sha[:12]} STATE={job['state']} CHECK={job['check_run_id']}", flush=True)
@@ -473,7 +488,7 @@ def daemon() -> None:
     ensure_tables()
     bootstrap_cursor()
     print("DISTRIBUTED_SHADOW_CI_DAEMON=READY", flush=True)
-    serve(lifecycle(), enqueue_new_deliveries, run_job, MAX_PARALLEL)
+    serve(lifecycle(), enqueue_new_deliveries, run_job, MAX_PARALLEL, preflight=configuration_preflight)
 
 
 def main() -> None:
@@ -487,6 +502,7 @@ def main() -> None:
     run.add_argument("--suite", required=True)
     run.add_argument("--merged-main", action="store_true", help="Certify the integrated commit of a merged main PR.")
 
+    run.add_argument("--suite-config", help="Use the verified provisioned suite profile for this manual context.")
     run.add_argument("--preflight", action="store_true", help="Validate merged main and App authority without publishing or dispatching.")
     sub.add_parser("daemon")
     args = parser.parse_args()
@@ -494,6 +510,11 @@ def main() -> None:
     if args.command == "daemon":
         daemon()
         return
+    try:
+        manual_context(lifecycle(), args.suite_config)
+    except Uncertain as error:
+        print(f"PREFLIGHT=REFUSED {error}")
+        raise SystemExit(1) from None
     if args.preflight:
         if not args.merged_main or args.suite != "python" or args.repo != TARGET_REPO:
             parser.error("--preflight requires the canonical --merged-main target")
@@ -502,6 +523,12 @@ def main() -> None:
         except EvidenceError as error:
             print(f"PREFLIGHT=REFUSED {error}")
             raise SystemExit(1) from None
+        try:
+            configuration_preflight(args.repo, args.sha.lower(), args.suite)
+        except Uncertain as error:
+            print(f"APP_PREFLIGHT=PASS CONFIG_PREFLIGHT=REFUSED {error}")
+            raise SystemExit(1) from None
+        print("CONFIG_PREFLIGHT=PASS")
         print(f"PREFLIGHT=PASS app={APP_ID} pr={result.number} head={result.head} "
               f"commit={result.commit} tree={result.tree} strategy={result.strategy} head_checks={len(result.checks)}")
         return
@@ -513,6 +540,11 @@ def main() -> None:
     if args.suite not in REPOSITORIES[args.repo]["suites"]:
         raise SystemExit("invalid repository/suite pair")
 
+    try:
+        configuration_preflight(args.repo, args.sha.lower(), args.suite)
+    except Uncertain as error:
+        print(f"PREFLIGHT=REFUSED {error}")
+        raise SystemExit(1) from None
     priority = lifecycle().main_priority(args.repo, args.sha.lower(), args.suite) if args.merged_main and DB_PATH.is_file() else nullcontext()
     with priority:
         state, detail, check_id = execute_exact_sha(
@@ -530,3 +562,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

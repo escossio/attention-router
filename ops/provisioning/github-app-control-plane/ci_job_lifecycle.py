@@ -266,16 +266,41 @@ class Lifecycle:
     def explicit_policy(self):
         path = self.registry_path()
         if not path.is_file():
-            return False  # legacy installations have no explicit registry
-        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            if os.getenv("ANDY_CI_SUITE_CONFIG") or "ANDY_CI_HOST_REGISTRY_DB" in os.environ:
+                raise Uncertain("CI_CONFIG_REGISTRY_UNAVAILABLE")
+            return False  # genuinely unconfigured legacy installation
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1) as db:
             row = db.execute("SELECT value FROM registry_meta WHERE key='ci_selection_policy'").fetchone()
             mode = row[0] if row else "legacy"
             if mode not in {"legacy", "explicit"}:
                 raise Uncertain("CI_INVALID_SELECTION_POLICY")
             return mode == "explicit"
 
+    def prospective_guard(self, repository, sha, suite, *, claim=False):
+        """An enrolled target cannot take an alternate claim/dispatch path.
+
+        Only the in-process journal holding the exact lock can advance it.
+        Persisted fences after process loss never authorize redispatch.
+        """
+        if not self.path.is_file():
+            return
+        with sqlite3.connect(self.path, timeout=1) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ci_preexecution_occurrences'").fetchone():
+                return
+            row = db.execute(
+                "SELECT occurrence,state FROM ci_preexecution_occurrences "
+                "WHERE repository=? AND sha=? AND suite=?", (repository,sha,suite)
+            ).fetchone()
+        if row is None:
+            return
+        active = getattr(self, "_receipt_occurrence", None)
+        expected = "BEGUN" if claim else "DISPATCH_FENCED"
+        if row != (active, expected):
+            raise Uncertain("PROSPECTIVE_OCCURRENCE_GUARD")
+
     @contextmanager
     def main_intent(self, repository, sha, suite):
+        self.prospective_guard(repository, sha, suite)
         project = repository.split("/", 1)[1]
         key = (project, suite, sha)
         pid = os.getpid()
@@ -302,6 +327,7 @@ class Lifecycle:
             yield acquired
 
     def manual_claim(self, repository, sha, suite):
+        self.prospective_guard(repository, sha, suite, claim=True)
         with sqlite3.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (self.table,)).fetchone():
@@ -337,10 +363,9 @@ class Lifecycle:
                     return
             yield True
 
-    def claim(self, limit):
-        with sqlite3.connect(self.path) as db:
+    def claim(self, limit, *, preflight=None):
+        with sqlite3.connect(self.path, timeout=1) as db:
             db.row_factory = sqlite3.Row
-            db.execute("BEGIN IMMEDIATE")
             suite_order = (
                 "CASE WHEN suite='python' THEN 0 ELSE 1 END,"
                 if self.table == "distributed_shadow_jobs"
@@ -356,24 +381,65 @@ class Lifecycle:
             # Legacy mode retains the per-PR exclusion. Explicit mode
             # admits independent suites of the same SHA, with exact identity
             # exclusion plus registry-owned physical resource admission.
-            exclusive_suite = self.explicit_policy() and self.table == "distributed_shadow_jobs"
+            try:
+                explicit = self.explicit_policy()
+            except (Uncertain, OSError, sqlite3.Error):
+                # Policy unavailable: only established publication identity
+                # can be reconciled; no new admission or check creation.
+                explicit = None
+            exclusive_suite = explicit is not False and self.table == "distributed_shadow_jobs"
+            publication_only = ("AND job.state='FINALIZING' AND job.publication IS NOT NULL "
+                                "AND job.phase='publication' AND job.check_run_id IS NOT NULL"
+                                if explicit is None else "")
             active_scope = (
                 "AND active.head_sha=job.head_sha AND active.suite=job.suite"
                 if exclusive_suite else "AND active.pr_number=job.pr_number"
             )
             sql = f"""SELECT * FROM {self.table} AS job
                 WHERE job.state IN ('PENDING','FINALIZING') AND job.not_before<=?
+                {publication_only}
                 AND NOT EXISTS (SELECT 1 FROM {self.table} AS active
                     WHERE active.repository=job.repository {active_scope}
                     AND active.state='RUNNING' AND active.phase IS NOT NULL)
                 ORDER BY CASE WHEN job.state='FINALIZING' THEN 0 WHEN job.created_at<=? THEN 1
                     WHEN {priority} THEN 2 ELSE 3 END,
-                    job.created_at, {suite_order} job.id"""
+                    job.not_before, job.created_at, {suite_order} job.id LIMIT 64"""
+            parameters = (int(self.clock()), old, *self.priority_prs)
+            # Snapshot bounded candidates without holding the write lock.
+            # No external/config callback under BEGIN IMMEDIATE.
+            verdicts = {}
+            deadline = time.monotonic() + 2
+            if preflight is not None:
+                for row in db.execute(sql, parameters).fetchall():
+                    if time.monotonic() >= deadline:
+                        break
+                    if not row["publication"] and row["check_run_id"] is None and row["phase"] is None:
+                        suite = row["suite"] if self.table == "distributed_shadow_jobs" else "postgres"
+                        key = (row["id"], row["repository"], row["head_sha"], suite)
+                        try:
+                            preflight(row["repository"], row["head_sha"], suite)
+                            verdicts[key] = None
+                        except Uncertain as error:
+                            verdicts[key] = str(error)
+            db.execute("BEGIN IMMEDIATE")
             picked = []
             prs = set()
             identities = set()
             additional = []
-            for row in db.execute(sql, (int(self.clock()), old, *self.priority_prs)):
+            for row in db.execute(sql, parameters):
+                if (preflight is not None and not row["publication"]
+                        and row["check_run_id"] is None and row["phase"] is None):
+                    suite = row["suite"] if self.table == "distributed_shadow_jobs" else "postgres"
+                    key = (row["id"], row["repository"], row["head_sha"], suite)
+                    if key not in verdicts:
+                        continue
+                    error = verdicts[key]
+                    if error is not None:
+                        pending = dict(row)
+                        self.update(db, pending, "UNRECONCILED" if self.expired(pending) else "PENDING",
+                                    detail=error, lease_until=None,
+                                    not_before=int(self.clock()) + 30)
+                        continue
                 pr = (row["repository"], row["pr_number"])
                 identity = (row["repository"], row["head_sha"], row["suite"]) if exclusive_suite else pr
                 if identity in identities:
@@ -583,6 +649,7 @@ class Lifecycle:
         return remote
 
     def begin_dispatch(self, job):
+        self.prospective_guard(job["repository"], job["head_sha"], job.get("suite", "postgres"))
         self.save(
             job,
             "RUNNING",
@@ -643,11 +710,17 @@ class Lifecycle:
             job, result["state"], detail=result["detail"][:2000], publication=None, phase=None
         )
 
-    def run(self, job, *, name, authenticate, current, create, complete, execute):
+    def run(self, job, *, name, authenticate, current, create, complete, execute, preflight=None):
         kwargs = dict(name=name, authenticate=authenticate, current=current,
-                      create=create, complete=complete, execute=execute)
-        if not self.explicit_policy():
-            return self.run_claimed(job, **kwargs)
+                      create=create, complete=complete, execute=execute, preflight=preflight)
+        # Publication has its own durable result and exact check identity.
+        # Do not consult admission policy before taking its exact lock.
+        if not job["publication"]:
+            if not self.explicit_policy():
+                return self.run_claimed(job, **kwargs)
+        elif job["phase"] != "publication" or not job["check_run_id"]:
+            self.save(job, "UNRECONCILED", detail="PUBLICATION_IDENTITY_UNCERTAIN", lease_until=None)
+            return
         suite = job.get("suite", "postgres")
         with self.exact_lock(job["repository"], job["head_sha"], suite) as acquired:
             if not acquired:
@@ -658,13 +731,14 @@ class Lifecycle:
                 return
             return self.run_claimed(job, **kwargs)
 
-    def run_claimed(self, job, *, name, authenticate, current, create, complete, execute):
+    def run_claimed(self, job, *, name, authenticate, current, create, complete, execute, preflight=None):
         """Run a claimed row, preserving the external identity at every retry."""
         try:
             token = authenticate()
             if job["publication"]:
                 self.publish(job, name, token, lambda *args: complete(token, *args), current)
                 return
+            self.prospective_guard(job["repository"], job["head_sha"], job.get("suite", "postgres"))
             if not current(token):
                 if job["check_run_id"] is None and job["phase"] != "creating":
                     self.save(
@@ -688,6 +762,8 @@ class Lifecycle:
                     "PR closed or SHA superseded",
                 )
             else:
+                if preflight is not None:
+                    preflight(job["repository"], job["head_sha"], job.get("suite", "postgres"))
                 remote = self.ensure_check(
                     job, name, token, lambda external: create(token, external)
                 )
@@ -702,6 +778,8 @@ class Lifecycle:
                         "No verified run within the operational deadline.",
                     )
                 else:
+                    if preflight is not None:
+                        preflight(job["repository"], job["head_sha"], job.get("suite", "postgres"))
                     with self.candidate_admission() as can_dispatch:
                         if not can_dispatch:
                             self.defer(job, "Integrated main certification has dispatch priority")
@@ -747,7 +825,7 @@ class Lifecycle:
                 self.defer(job, detail, finalizing=bool(job["publication"]))
 
 
-def serve(lifecycle, enqueue, run, parallel):
+def serve(lifecycle, enqueue, run, parallel, *, preflight=None):
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
     with lifecycle.lock("daemon") as acquired:
@@ -764,7 +842,7 @@ def serve(lifecycle, enqueue, run, parallel):
                     lifecycle.recover(active=running.values())
                     free = parallel - len(running)
                     if free:
-                        for item in lifecycle.claim(free):
+                        for item in lifecycle.claim(free, preflight=preflight):
                             running[pool.submit(run, item)] = item["id"]
                     if not running:
                         time.sleep(1)
@@ -779,3 +857,4 @@ def serve(lifecycle, enqueue, run, parallel):
                 except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
                     print(f"DAEMON_ERROR={type(error).__name__}", flush=True)
                     time.sleep(3)
+

@@ -228,7 +228,7 @@ def _head_checks(session, head):
     return tuple(sorted(row["id"] for row in latest.values()))
 
 
-def validate(session, repo, number, sha):
+def validate(session, repo, number, sha, *, head_checks=None):
     _require(repo == REPO and type(number) is int and number > 0, "CONTRADICTION", "requested_pr")
     _sha(sha, "requested_sha")
     main = _main(session)
@@ -256,7 +256,7 @@ def validate(session, repo, number, sha):
     relation = _object(session.read(f"compare/{sha}...{main}?per_page=1", "ancestry"), "ancestry")
     _expect(relation.get("status"), "identical" if sha == main else "ahead", "ancestry")
     _expect(_object(relation.get("merge_base_commit"), "ancestry").get("sha"), sha, "ancestry")
-    checks = _head_checks(session, head)
+    checks = (head_checks or _head_checks)(session, head)
     _expect(_pull(session, number, sha), (head, legacy_sha), "pr_changed_during_validation")
     _expect(_main(session), main, "main_changed_during_validation")
     return Integration(number, head, sha, tree, strategy, checks)
@@ -282,3 +282,4 @@ def finalize(session, check_id, sha, name, conclusion, publish):
             _expect(app.get("id"), APP_ID, "completion")
         except EvidenceError:
             raise PublicationUncertain("MERGED_MAIN_CHECK_COMPLETION_UNRECONCILED") from None
+
