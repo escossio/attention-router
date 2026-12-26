@@ -44,7 +44,8 @@ class Wire(unittest.TestCase):
                     effective = {"cwd":cwd,"model":model,"modelProvider":"openai",
                                  "approvalPolicy":"never","reasoningEffort":"low",
                                  "activePermissionProfile":{"id":"engineering"},
-                                 "sandbox":{"type":"externalSandbox","networkAccess":"restricted"},
+                                 "sandbox":{"type":"workspaceWrite","networkAccess":False,
+                                            "writableRoots":[]},
                                  "thread":{"id":thread,"sessionId":session,"cwd":cwd,"ephemeral":True,
                                            "model":model,"modelProvider":"openai"}}
                     fault = os.environ.get("FAULT")
@@ -52,7 +53,7 @@ class Wire(unittest.TestCase):
                     if fault == "wrong_provider": effective["modelProvider"] = "other"
                     if fault == "wrong_cwd": effective["cwd"] = "/tmp/other"
                     if fault == "danger_sandbox": effective["sandbox"] = {"type":"dangerFullAccess"}
-                    if fault == "network_sandbox": effective["sandbox"]["networkAccess"] = "enabled"
+                    if fault == "network_sandbox": effective["sandbox"]["networkAccess"] = True
                     if fault == "wrong_profile": effective["activePermissionProfile"]["id"] = "documentary"
                     if fault == "wrong_effort": effective["reasoningEffort"] = "high"
                     emit({"id":2,"result":effective})
