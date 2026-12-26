@@ -837,6 +837,23 @@ PostgreSQL concorrente em carga. A configuração ativa segue com margem de
 preparados. Código e configuração requerem revisão independente e janela
 com filas drenadas antes da validação física oficial de CI03+CI04.
 
+## Supervisor #554 · recuperação R4 · 2026-12-25
+
+No candidato stacked do PR #563, os três arquivos de fixtures Python foram
+formatados para corrigir E701/E702 sem alterar sua lógica; 146 testes
+dirigidos passaram e um teste físico opt-in permaneceu skip. O supervisor
+também deixa uma tentativa já devolvida à auditoria, com cleanup comprovado
+e consumo incerto, reter sua reserva no Budget sem congelar capacidade
+independente ainda disponível. A prova sintética cobre restart, devolução,
+segunda demanda e ausência de replay. Nenhum runner Codex real, cota real,
+serviço ou política de produção foi ativado.
+
+Observações duráveis para demandas ainda não adquiridas: razão, responsável,
+próxima ação e janela de reavaliação de 5 minutos em Journal privado. Elas
+não ocupam slots nem geram claim. Teste sintético cobre reinício, espera por
+dependência, demanda independente e aquisição posterior. Continua pendente
+adapter real e homologação física antes de qualquer piloto Codex.
+
 # R5 — cotas #553 / PR #562 (2026-12-25)
 
 O leitor candidato verifica `account/read` antes e depois de
@@ -849,3 +866,62 @@ a aplicabilidade das janelas a turnos de projeto e o envelope privado seguem
 sem prova; nenhum leitor ou supervisor foi ativado. Certificação distribuída
 do novo SHA e auditoria independente ainda pendentes. Histórico e job 950
 foram preservados.
+
+## Supervisor #554 · integração R5 · 2026-12-25
+
+O candidato empilhado incorporou o novo leitor de cotas #553 e atualizou
+o fixture RPC de integração para verificar a identidade antes e depois da
+leitura. O fixture antigo falhou de forma segura após o novo contrato; 80
+testes dirigidos e 57 subtestes passaram após a adaptação, com Ruff e diff
+check aprovados. A execução segue restrita a fakes/fixture local. Adaptador
+Codex real, isolamento físico por tentativa, IDs reais de sessão/thread/turno,
+progresso, leases em execução real e conta do worker continuam sem prova.
+Supervisor automático e pilotos reais não foram iniciados.
+
+## Supervisor #554 · candidato R6 · 2026-12-25
+
+O candidato adiciona o adaptador RPC real do Codex app-server e o runner
+inativo `native_engineering`: checkout aprovado copiado para tmpfs privado,
+UID 53535, limites de cgroup, rede allowlist, sandbox de ferramentas,
+lease, IDs de sessão/thread/turno, progresso e consumo cumulativo no Budget.
+A regressão física da fixture passou a exigir prontidão do worker; revelou
+conflito de `PrivateTmp` com o caminho da tentativa em `/var/tmp`, corrigido
+no candidato. Sondagens reais somente de metadados, sem thread ou inferência,
+comprovaram execução do UID no jail, bloqueio de leitura de auth e rede
+lateral para ferramentas, limites e limpeza. A janela secundária observada
+foi nula e `reached` nulo; nenhuma delas concede cota. A referência
+independente da conta, a aplicabilidade ao futuro turno, o envelope privado,
+a certificação do SHA e o piloto real seguem pendentes. Nenhum serviço,
+timer, piloto ou política operacional foi ativado.
+
+## Supervisor #554 · fechamento do adaptador R6 · 2026-12-25
+
+O Controller passou a expor um seam explícito de piloto para GitHub real,
+condicionado a modo `engineering_pilot`, autorização explícita, runner
+`EngineeringCodexRunner`, Budget privado vigente, leitor de cota e inventário
+real dos checks por SHA. CLI, timer e serviços não o constroem. O protocolo
+rejeita progresso/uso antes de `turn/started` e RPC de identidade errada.
+O primeiro SHA R6 teve falha real no Python distribuído: dois testes de fake
+criavam prompt com proprietário não root no worker CI01; a validação de
+proprietário continua estrita no backend físico e foi dispensada somente
+para backend falso. 120 testes dirigidos passaram (10 skips históricos),
+compilação e diff-check passaram. Nova certificação oficial por SHA é
+necessária; nenhum turno Codex real foi iniciado.
+
+## Supervisor #554 · vínculo terminal R6 · 2026-12-25
+
+Revisão do caminho de retorno achou que o Controller aceitava recibo terminal
+com sessão ou turno divergente do progresso já persistido. Uma regressão
+mostrou resultado indevidamente `ok` antes da correção. O runner agora
+propaga a sessão durável; o Controller exige sessão, thread e turno iguais
+à observação anterior, ou devolve falha com orçamento retido. 121 testes
+dirigidos passaram (10 skips históricos), compilação e diff-check passaram.
+O SHA final ainda requer certificação oficial; não houve turno Codex real.
+
+O Python distribuído do SHA `f5e3adf73d90b0dce85b692530b35c3da0aacbae`
+falhou em CI04 por outro acesso de teste fake a arquivo criado por usuário
+não root, desta vez no leitor de progresso. A condição de dono root foi
+mantida no backend físico e dispensada somente no fake; o teste local agora
+altera explicitamente o dono do arquivo quando executado como root. 121
+regressões dirigidas passaram após a correção. O check histórico falho será
+preservado e o próximo SHA exigirá nova certificação oficial.

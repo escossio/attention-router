@@ -115,7 +115,8 @@ def capture_process(a, root, label, expected, deadline, checkpoint, limits, time
     print(label, json.dumps(res), flush=True)
     return res
 
-def run_candidate(root, dedicated, context, seconds, guard):
+def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=False,
+                  engineering=None):
     root = Path(root)
     d = Path(dedicated)
     if not (os.geteuid() == 0 and root.is_dir() and (root.stat().st_uid == 0) and (root.stat().st_mode & 63 == 0)):
@@ -124,6 +125,31 @@ def run_candidate(root, dedicated, context, seconds, guard):
         raise RuntimeError('native_control_failed')
     if not (type(seconds) is int and 1 <= seconds <= 120):
         raise RuntimeError('native_control_failed')
+    if engineering is not None:
+        import hashlib
+        import re
+        if (metadata_only or not isinstance(engineering, dict)
+                or set(engineering) != {'checkout','sha','model','effort','prompt_sha256'}
+                or not isinstance(engineering['checkout'], str)
+                or not Path(engineering['checkout']).is_dir()
+                or not isinstance(engineering['sha'], str)
+                or not re.fullmatch('[0-9a-f]{40}', engineering['sha'])
+                or not isinstance(engineering['prompt_sha256'], str)
+                or not re.fullmatch('[0-9a-f]{64}', engineering['prompt_sha256'])
+                or not isinstance(engineering['model'], str) or not engineering['model']
+                or not isinstance(engineering['effort'], str) or not engineering['effort']):
+            raise RuntimeError('engineering_job_invalid')
+        prompt = (root / 'prompt.txt').read_text()
+        if (hashlib.sha256(prompt.encode()).hexdigest() != engineering['prompt_sha256']
+                or not prompt.strip() or len(prompt) > 16384):
+            raise RuntimeError('engineering_prompt_drift')
+        check = s.run(['git','-C',engineering['checkout'],'rev-parse','HEAD'],
+                      text=True,capture_output=True,timeout=3)
+        clean = s.run(['git','-C',engineering['checkout'],'status','--porcelain','--untracked-files=all'],
+                      text=True,capture_output=True,timeout=3)
+        if (check.returncode or check.stdout.strip() != engineering['sha']
+                or clean.returncode or clean.stdout.strip()):
+            raise RuntimeError('engineering_checkout_drift')
     deadline = time.monotonic() + seconds
     # This identity is dedicated to the candidate; no concurrent client.
     for entry in Path("/proc").iterdir():
@@ -319,13 +345,34 @@ def run_candidate(root, dedicated, context, seconds, guard):
         mkdir('/var/tmp', '755')
         mkdir('/run', '755')
         mkdir('/run/lock', '1777')
-        for n in ('vendor', 'tools', 'work'):
+        for n in ('vendor', 'tools'):
             bind(d / n, d / n)
-        schema_target=d/"work/schema.json"
-        if not schema_target.is_file() or schema_target.is_symlink():
-            raise RuntimeError("native_schema_mountpoint")
-        run(ns+["mount","--bind",str(root/"schema.json"),jp(schema_target)])
-        run(ns+["mount","-o","remount,bind,ro",jp(schema_target)])
+        if engineering is None:
+            bind(d / 'work', d / 'work')
+            schema_target=d/"work/schema.json"
+            if not schema_target.is_file() or schema_target.is_symlink():
+                raise RuntimeError("native_schema_mountpoint")
+            run(ns+["mount","--bind",str(root/"schema.json"),jp(schema_target)])
+            run(ns+["mount","-o","remount,bind,ro",jp(schema_target)])
+        else:
+            # The approved checkout is copied into the finite per-attempt
+            # tmpfs; no shared work tree is mounted into the agent namespace.
+            import io
+            import tarfile
+            mkdir(d / 'work', '755', 53535)
+            archive = s.run(['git','-C',engineering['checkout'],'archive','--format=tar',
+                             engineering['sha']], capture_output=True,timeout=12,check=True).stdout
+            if len(archive) > 128*1024**2:
+                raise RuntimeError('engineering_checkout_too_large')
+            with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+                members = tree.getmembers()
+                if (sum(m.size for m in members) > 192*1024**2
+                        or any(not (m.isfile() or m.isdir()) or m.name.startswith('/')
+                               or '..' in Path(m.name).parts for m in members)):
+                    raise RuntimeError('engineering_archive_unsafe')
+            s.run(ns + ['/usr/bin/tar','--no-same-owner','-x','-C',jp(d/'work')],
+                  input=archive,capture_output=True,timeout=15,check=True)
+            run(ns + ['/usr/bin/chown','-R','53535:53535',jp(d/'work')])
         mkdir(d / 'home', '700', 53535)
         mkdir(d / 'home/.codex', '700', 53535)
         bind(cred, d / 'home/.codex/auth.json', dir=False)
@@ -360,74 +407,161 @@ def run_candidate(root, dedicated, context, seconds, guard):
         rr = bounded(client + [py, '-c', 'import time;time.sleep(30)'], 'timeout-control', py, timeout=1)
         if not (rr['reason'] == 'timeout' and rr['actual_pid_observed'] and rr['identity_gone']):
             raise RuntimeError('native_control_failed')
-        import controller as m
-        ctx = context
-        doc = dict(ctx, entry_preflight='a', claim_record='b', audit_return='c', state_vs_authority='d')
+        if metadata_only:
+            # A read-only RPC in the exact UID 53535 jail. No thread, turn,
+            # login, redemption or inference; only a one-way identity digest.
+            probe = textwrap.dedent("\n     import os,sys,socket\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     assert os.path.isfile(sys.argv[2]) and os.access(sys.argv[2],os.R_OK)\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     print('credential_denied; workspace_read_allowed; lateral_network_denied')\n     ")
+            rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe,
+                                 str(cred), str(d / 'work/sentinel')],
+                         'account-sandbox-control', str(exe))
+            if (rr['exit'] != 0 or rr['reason'] is not None
+                    or b'credential_denied' not in (root / 'account-sandbox-control.stdout').read_bytes()):
+                raise RuntimeError('account_probe_sandbox_unconfirmed')
+            account_script = textwrap.dedent("""\
+                import hashlib,json,os,select,subprocess,sys,time
+                p=subprocess.Popen([sys.argv[1],"app-server","--listen","stdio://","--strict-config"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                try:
+                 def send(x):p.stdin.write(json.dumps(x).encode()+b"\\n");p.stdin.flush()
+                 def recv(i):
+                  end=time.monotonic()+5
+                  while time.monotonic()<end:
+                   if not select.select([p.stdout],[],[],max(0,end-time.monotonic()))[0]:break
+                   row=json.loads(p.stdout.readline())
+                   if row.get("id")==i and isinstance(row.get("result"),dict):return row["result"]
+                  raise RuntimeError("account_rpc_unconfirmed")
+                 send({"id":1,"method":"initialize","params":{"clientInfo":{"name":"andy-account-probe","version":"1"},"capabilities":{"experimentalApi":True}}})
+                 assert isinstance(recv(1).get("codexHome"),str)
+                 send({"method":"initialized"})
+                 send({"id":2,"method":"account/read","params":{}})
+                 before=recv(2);routing=before.get("workspaceRouting")
+                 ident=routing.get("chatgptAccountId") if isinstance(routing,dict) else None
+                 send({"id":3,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":True,"supportsLunaReserve":False}})
+                 rate=recv(3)
+                 send({"id":4,"method":"account/read","params":{}})
+                 after=recv(4);after_route=after.get("workspaceRouting")
+                 same=(isinstance(after_route,dict) and after_route.get("chatgptAccountId")==ident)
+                 valid=(os.geteuid()==53535 and before.get("requiresOpenaiAuth") is True and isinstance(before.get("account"),dict) and before["account"].get("type")=="chatgpt" and isinstance(ident,str) and bool(ident) and same and rate.get("accountId")==ident)
+                 buckets=rate.get("rateLimitsByLimitId");bucket=buckets.get("codex") if isinstance(buckets,dict) else None
+                 def state(row,name):return "absent" if name not in row else "valid" if isinstance(row[name],dict) else "null" if row[name] is None else "unknown"
+                 quota={"bucket":"coherent" if isinstance(bucket,dict) and bucket.get("limitId")=="codex" and rate.get("rateLimits")==bucket else "unknown","primary":state(bucket,"primary") if isinstance(bucket,dict) else "unknown","secondary":state(bucket,"secondary") if isinstance(bucket,dict) else "unknown","ordinary":"allowed" if rate.get("ordinaryUsageAllowed") is True else "denied" if rate.get("ordinaryUsageAllowed") is False else "unknown","spend":"clear" if isinstance(bucket,dict) and bucket.get("spendControlReached") is False else "reached" if isinstance(bucket,dict) and bucket.get("spendControlReached") is True else "unknown","reached":"null" if isinstance(bucket,dict) and "rateLimitReachedType" in bucket and bucket["rateLimitReachedType"] is None else "reached" if isinstance(bucket,dict) and isinstance(bucket.get("rateLimitReachedType"),str) else "unknown"}
+                 print(json.dumps({"uid":os.geteuid(),"status":"observed" if valid else "unknown","workspace_sha256":hashlib.sha256(ident.encode()).hexdigest() if valid else None,"default_quota":quota}),flush=True)
+                finally:
+                 p.kill();p.wait(timeout=2)
+            """)
+            rr = bounded(client + [py, '-c', account_script, str(exe)],
+                         'account-read', py, timeout=15, cap=4096)
+            if rr['exit'] != 0 or rr['reason'] is not None or not rr['identity_gone']:
+                raise RuntimeError('account_probe_unconfirmed')
+            account = json.loads((root / 'account-read.stdout').read_text())
+            if (set(account) != {'uid','status','workspace_sha256','default_quota'} or account['uid'] != 53535
+                    or account['status'] not in ('observed','unknown')):
+                raise RuntimeError('account_probe_invalid')
+            result = {'outcome':'metadata_only','account':account,'runner':rr}
+        elif engineering is not None:
+            import hashlib
+            from engineering_codex import run_codex_turn
+            import controller as m
+            pin = tuple(hashlib.file_digest(f.open('rb'), 'sha256').hexdigest()
+                        for f in [exe, d / 'tools/bwrap', d / 'home/.codex/config.toml'])
+            if pin != m.CLIENT_PIN:
+                raise RuntimeError('engineering_client_pin_mismatch')
+            probe = textwrap.dedent("\n     import os,sys,socket\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     assert os.path.isfile(sys.argv[2]) and os.access(sys.argv[2],os.R_OK)\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     ")
+            rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe,
+                                 str(cred), str(d / 'work/README.md')],
+                         'engineering-sandbox-control', str(exe))
+            if rr['exit'] != 0 or rr['reason'] is not None:
+                raise RuntimeError('engineering_sandbox_unconfirmed')
+            events_path = root / 'engineering-events.jsonl'
+            with events_path.open('x') as events:
+                events_path.chmod(0o600)
+                def evidence(event):
+                    events.write(json.dumps(event, sort_keys=True) + '\n')
+                    events.flush()
+                    os.fsync(events.fileno())
+                def factory(args, **kwargs):
+                    kwargs['cwd'] = '/'
+                    return s.Popen(client + args, **kwargs)
+                receipt = run_codex_turn(str(exe), prompt, str(d / 'work'),
+                                         engineering['model'], engineering['effort'],
+                                         checkpoint, evidence,
+                                         seconds=min(120, max(1, int(deadline-time.monotonic()))),
+                                         factory=factory)
+            archive_after = s.run(ns + ['/usr/bin/tar','-c','-C',jp(d/'work'),'.'],
+                                  capture_output=True,timeout=15,check=True).stdout
+            if len(archive_after) > 192*1024**2:
+                raise RuntimeError('engineering_artifact_too_large')
+            (root / 'engineering-artifacts.tar').write_bytes(archive_after)
+            (root / 'engineering-artifacts.tar').chmod(0o600)
+            result = dict(receipt, artifact_sha256=hashlib.sha256(archive_after).hexdigest())
+        else:
+            import controller as m
+            ctx = context
+            doc = dict(ctx, entry_preflight='a', claim_record='b', audit_return='c', state_vs_authority='d')
 
-        def mock(x):
-            return ('\n'.join(map(json.dumps, [{'type': 'thread.started', 'thread_id': '00000000-0000-4000-8000-000000000001'}, {'type': 'turn.started'}, {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'agent_message', 'text': json.dumps(x)}}, {'type': 'turn.completed', 'usage': {k: 0 for k in m.EVENT_USAGE_KEYS}}])) + '\n').encode()
-        if not (m.parse_events(mock(doc), ctx, 0)['outcome'] == 'ok' and m.parse_events(mock(dict(doc, issue=0)), ctx, 0)['outcome'] != 'ok'):
-            raise RuntimeError('native_control_failed')
-        pin = tuple((hashlib.file_digest(f.open('rb'), 'sha256').hexdigest() for f in [exe, d / 'tools/bwrap', d / 'home/.codex/config.toml']))
-        if not pin == m.CLIENT_PIN:
-            raise RuntimeError('native_control_failed')
-        if not hashlib.file_digest((d / 'work/catalog.json').open('rb'), 'sha256').hexdigest() == 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068':
-            raise RuntimeError('native_control_failed')
-        print('parser_local_controls PASS', flush=True)
-        rr = bounded(auth + ['login', 'status'], 'login-status', str(exe))
-        if not (rr['exit'] == 0 and rr['reason'] is None):
-            raise RuntimeError('native_control_failed')
-        probe = textwrap.dedent("\n     import os,sys,socket\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     assert os.path.isfile(sys.argv[2]) and os.access(sys.argv[2],os.R_OK)\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     print('credential_open_denied; root_paths_denied; workspace_read_allowed; sandbox_network_denied')\n     ")
-        rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe, str(cred), str(d / 'work/sentinel')], 'sandbox-control', str(exe))
-        if not (rr['exit'] == 0 and rr['reason'] is None):
-            raise RuntimeError('native_control_failed')
-        if b'credential_open_denied' not in (root / 'sandbox-control.stdout').read_bytes():
-            raise RuntimeError('native_control_failed')
-        print('credential_sandbox_control PASS', flush=True)
-        args = auth + ['exec', '--skip-git-repo-check', '--ephemeral', '--json', '--output-schema', str(d/'work/schema.json'), '--strict-config', '-m', 'gpt-6.2-sol', '-c', f'model_catalog_json="{d}/work/catalog.json"', '-c', 'features.code_mode=false', '-c', 'features.code_mode_only=false', '-c', 'model_provider="openai"', '-c', 'chatgpt_base_url="https://chatgpt.com/backend-api/"', '-c', 'model_reasoning_effort="low"', '-']
-        with (root / 'cancel.stdout').open('wb') as o, (root / 'cancel.stderr').open('wb') as e:
-            q = s.Popen(args, stdin=s.PIPE, stdout=o, stderr=e, preexec_fn=limits)
-            child = None
-            for _ in range(80):
-                child = actual(q, str(exe))
-                if child or q.poll() is not None:
-                    break
-                time.sleep(0.025)
-            if not child:
+            def mock(x):
+                return ('\n'.join(map(json.dumps, [{'type': 'thread.started', 'thread_id': '00000000-0000-4000-8000-000000000001'}, {'type': 'turn.started'}, {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'agent_message', 'text': json.dumps(x)}}, {'type': 'turn.completed', 'usage': {k: 0 for k in m.EVENT_USAGE_KEYS}}])) + '\n').encode()
+            if not (m.parse_events(mock(doc), ctx, 0)['outcome'] == 'ok' and m.parse_events(mock(dict(doc, issue=0)), ctx, 0)['outcome'] != 'ok'):
                 raise RuntimeError('native_control_failed')
-            cancel(q, child)
-            os.close(child[2])
-            q.stdin.close()
-            if not gone(child):
+            pin = tuple((hashlib.file_digest(f.open('rb'), 'sha256').hexdigest() for f in [exe, d / 'tools/bwrap', d / 'home/.codex/config.toml']))
+            if not pin == m.CLIENT_PIN:
                 raise RuntimeError('native_control_failed')
-        print('effective_runner_cancelled_no_input PASS', flush=True)
-        before = out(ns + ['df', '-B1', '--output=size,used,avail', str(jail)]).splitlines()[-1].split()
-        print('state_before', before, flush=True)
-        checkpoint(force=True)
-        with (root / 'prompt.txt').open('rb') as inp:
-            rr = bounded(args, 'smoke', str(exe), min(90, max(0.1, deadline - time.monotonic())), inp)
-        raw = (root / 'smoke.stdout').read_bytes()
-        counts = {}
-        unknown = False
-        for line in raw.splitlines():
-            try:
-                k = json.loads(line).get('type')
-                counts[k] = counts.get(k, 0) + 1
-                if k not in {'thread.started', 'turn.started', 'turn.completed', 'item.started', 'item.updated', 'item.completed'}:
+            if not hashlib.file_digest((d / 'work/catalog.json').open('rb'), 'sha256').hexdigest() == 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068':
+                raise RuntimeError('native_control_failed')
+            print('parser_local_controls PASS', flush=True)
+            rr = bounded(auth + ['login', 'status'], 'login-status', str(exe))
+            if not (rr['exit'] == 0 and rr['reason'] is None):
+                raise RuntimeError('native_control_failed')
+            probe = textwrap.dedent("\n     import os,sys,socket\n     for p in [sys.argv[1],'/root/.ssh','/root/.config/gh']:\n      try:fd=os.open(p,os.O_RDONLY);os.close(fd);raise AssertionError('unexpected access')\n      except OSError:pass\n     assert os.path.isfile(sys.argv[2]) and os.access(sys.argv[2],os.R_OK)\n     try:socket.create_connection(('198.51.100.99',443),.3)\n     except OSError:pass\n     else:raise AssertionError('network')\n     print('credential_open_denied; root_paths_denied; workspace_read_allowed; sandbox_network_denied')\n     ")
+            rr = bounded(auth + ['sandbox', '-P', 'documentary', '--', py, '-c', probe, str(cred), str(d / 'work/sentinel')], 'sandbox-control', str(exe))
+            if not (rr['exit'] == 0 and rr['reason'] is None):
+                raise RuntimeError('native_control_failed')
+            if b'credential_open_denied' not in (root / 'sandbox-control.stdout').read_bytes():
+                raise RuntimeError('native_control_failed')
+            print('credential_sandbox_control PASS', flush=True)
+            args = auth + ['exec', '--skip-git-repo-check', '--ephemeral', '--json', '--output-schema', str(d/'work/schema.json'), '--strict-config', '-m', 'gpt-6.2-sol', '-c', f'model_catalog_json="{d}/work/catalog.json"', '-c', 'features.code_mode=false', '-c', 'features.code_mode_only=false', '-c', 'model_provider="openai"', '-c', 'chatgpt_base_url="https://chatgpt.com/backend-api/"', '-c', 'model_reasoning_effort="low"', '-']
+            with (root / 'cancel.stdout').open('wb') as o, (root / 'cancel.stderr').open('wb') as e:
+                q = s.Popen(args, stdin=s.PIPE, stdout=o, stderr=e, preexec_fn=limits)
+                child = None
+                for _ in range(80):
+                    child = actual(q, str(exe))
+                    if child or q.poll() is not None:
+                        break
+                    time.sleep(0.025)
+                if not child:
+                    raise RuntimeError('native_control_failed')
+                cancel(q, child)
+                os.close(child[2])
+                q.stdin.close()
+                if not gone(child):
+                    raise RuntimeError('native_control_failed')
+            print('effective_runner_cancelled_no_input PASS', flush=True)
+            before = out(ns + ['df', '-B1', '--output=size,used,avail', str(jail)]).splitlines()[-1].split()
+            print('state_before', before, flush=True)
+            checkpoint(force=True)
+            with (root / 'prompt.txt').open('rb') as inp:
+                rr = bounded(args, 'smoke', str(exe), min(90, max(0.1, deadline - time.monotonic())), inp)
+            raw = (root / 'smoke.stdout').read_bytes()
+            counts = {}
+            unknown = False
+            for line in raw.splitlines():
+                try:
+                    k = json.loads(line).get('type')
+                    counts[k] = counts.get(k, 0) + 1
+                    if k not in {'thread.started', 'turn.started', 'turn.completed', 'item.started', 'item.updated', 'item.completed'}:
+                        unknown = True
+                except Exception:
                     unknown = True
-            except Exception:
-                unknown = True
-        result = m.parse_events(raw, ctx, rr['exit'], rr['reason'] or ('invalid_output' if unknown else None), client_pin=pin)
-        if not rr['identity_gone'] or not rr['actual_pid_observed']:
-            raise RuntimeError('native_identity_unconfirmed')
-        result['log_sha256'] = hashlib.sha256(raw).hexdigest()
-        rec = {'result': result, 'runner': rr, 'event_counts': counts, 'unknown_event': unknown}
-        (root / 'smoke-receipt.json').write_text(json.dumps(rec))
-        print('receipt', json.dumps(rec), flush=True)
-        after = out(ns + ['df', '-B1', '--output=size,used,avail', str(jail)]).splitlines()[-1].split()
-        print('state_after', after, flush=True)
-        print('final_policy', out(net + ['/usr/sbin/nft', 'list', 'chain', 'inet', 'andy535', 'output']).splitlines()[-3:], flush=True)
-        checkpoint()
+            result = m.parse_events(raw, ctx, rr['exit'], rr['reason'] or ('invalid_output' if unknown else None), client_pin=pin)
+            if not rr['identity_gone'] or not rr['actual_pid_observed']:
+                raise RuntimeError('native_identity_unconfirmed')
+            result['log_sha256'] = hashlib.sha256(raw).hexdigest()
+            rec = {'result': result, 'runner': rr, 'event_counts': counts, 'unknown_event': unknown}
+            (root / 'smoke-receipt.json').write_text(json.dumps(rec))
+            print('receipt', json.dumps(rec), flush=True)
+            after = out(ns + ['df', '-B1', '--output=size,used,avail', str(jail)]).splitlines()[-1].split()
+            print('state_after', after, flush=True)
+            print('final_policy', out(net + ['/usr/sbin/nft', 'list', 'chain', 'inet', 'andy535', 'output']).splitlines()[-3:], flush=True)
+            checkpoint()
     finally:
         errors = []
         for process, process_fd in [(pasta, pfd), (mp, mfd), (p, fd)]:

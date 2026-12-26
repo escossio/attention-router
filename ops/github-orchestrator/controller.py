@@ -260,6 +260,14 @@ class GitHub:
                     raise Blocked("native_check_inventory_drift")
             return first
 
+    def engineering_inventory(self, sha):
+        """#557 bounded complete REST inventory (read-only, not an authorization)."""
+        if not SHA.fullmatch(sha):
+            raise Blocked("engineering_checks_sha")
+        return self._native_check_inventory(sha, lambda path: json.loads(
+            cmd(["gh", "api", f"repos/{self.repo}/{path}"])))
+
+
     def native_checks(self, sha, pilot=None):
         if pilot:
             with command_window(time.monotonic() + 30):
@@ -977,6 +985,23 @@ def observe_queue_once(github, projection, config, clock=now, history=None):
 
 
 class Controller:
+    def engineering_supervisor(self, runner, *, clock, approvals, checks=None,
+                               live_authorized=False):
+        """Explicit candidate seam, never selected by the CLI or a timer."""
+        if self.budget is None:
+            raise Blocked("engineering_activation_not_authorized")
+        if isinstance(self.gh, GitHub):
+            from engineering_containment import EngineeringCodexRunner
+            if (self.mode != "engineering_pilot" or live_authorized is not True
+                    or not isinstance(runner, EngineeringCodexRunner)
+                    or not self.budget.policy_current() or self.quota_reader is None
+                    or checks is not None):
+                raise Blocked("engineering_activation_not_authorized")
+            checks=self.gh.engineering_inventory
+        elif self.mode != "engineering_offline" or live_authorized is not False or checks is None:
+            raise Blocked("engineering_activation_not_authorized")
+        return EngineeringSupervisor(self, runner, clock, approvals, checks)
+
     def read_quota(self):
         # Reader failure is an unavailable acquisition, not a provider
         # observation. Budget persists its local barrier; never log raw errors.
@@ -1233,6 +1258,9 @@ class Controller:
             raise Blocked("return_status_drift")
 
     def tick(self, live=False):
+        if any(r.get("kind") in ("engineering", "engineering_observation")
+               for r in self.j.data.values()):
+            raise Blocked("engineering_journal_requires_engineering_supervisor")
         gate = getattr(self.runner, "release", None)
         if live and gate is not None and (gate.observation is None or set(self.c["pilots"]) != {str(gate.pilot["issue"])}):
             raise Blocked("native_observer_required")
@@ -1445,6 +1473,459 @@ class Controller:
         self.publish("idle")
         return "idle"
 
+
+def engineering_check_receipts(sha, payload):
+    """Select strict eight gates from the complete #557 inventory.
+
+    Known aliases differ only in ASCII case. Nonpolicy auxiliary runs do not
+    grant authority; recognized optional contexts must pass if present.
+    """
+    expected = {name.casefold():app for name,app in NATIVE_CHECKS.items()}
+    required = {"python-tests","transport-tests","docker-build","secret-scan",
+                "analyze (python)","analyze (javascript-typescript)",
+                "distributed-postgres","distributed-python","impact"}
+    if (not isinstance(payload,dict) or not isinstance(payload.get("check_runs"),list)
+            or type(payload.get("total_count")) is not int
+            or payload["total_count"] != len(payload["check_runs"])
+            or not 0 <= payload["total_count"] <= 500):
+        raise Blocked("engineering_checks_incomplete")
+    seen, ids = {}, set()
+    for row in payload["check_runs"]:
+        if not isinstance(row,dict):
+            raise Blocked("engineering_checks_invalid")
+        name, cid = row.get("name"), row.get("id")
+        app = row.get("app")
+        if (not isinstance(name,str) or not name or type(cid) is not int or cid < 1
+                or cid in ids or row.get("head_sha") != sha or not isinstance(app,dict)
+                or type(app.get("id")) is not int or app["id"] < 1):
+            raise Blocked("engineering_checks_identity")
+        ids.add(cid)
+        key = name.casefold()
+        if key not in expected:
+            continue
+        if (key in seen or app["id"] != expected[key]
+                or row.get("status") != "completed" or row.get("conclusion") != "success"):
+            raise Blocked("engineering_checks_invalid")
+        seen[key] = cid
+    if not required <= set(seen):
+        raise Blocked("engineering_checks_incomplete")
+    return seen
+
+
+class EngineeringSupervisor:
+    """Explicitly constructed multi-slot runner using the exclusive Journal.
+
+    Runner contract: prepare(spec, fence) -> exact effective envelope;
+    start(spec, fence, lease, guard) -> bound identity; inspect(identity, fence)
+    -> current independently observed identity; poll(identity, fence)
+    -> None or terminal receipt; renew(identity, fence, deadline) -> acknowledged bool;
+    cleanup(identity, fence) -> verified bool. Implementations must enforce
+    the lease independently of this process. No automatic construction is wired.
+    """
+    def __init__(self, ctl, runner, clock, approvals, checks):
+        self.ctl, self.j, self.budget = ctl, ctl.j, ctl.budget
+        self.gh, self.runner, self.clock = ctl.gh, runner, clock
+        self.checks = checks
+        self.approvals = json.loads(json.dumps(approvals, allow_nan=False))
+        self.approval_source = approvals
+        self.approval_digest = self.hash(self.approvals)
+        self.restarted = set(self.j.data)
+        self.lease_seconds = 6
+
+    @staticmethod
+    def hash(value):
+        return digest(json.dumps(value, sort_keys=True, allow_nan=False))
+
+    def save(self, key, phase, **fields):
+        self.j.save(key, phase=phase, **fields)
+
+    def note_waiting(self, spec, error):
+        """Persist a bounded routing observation, never a claim or authority."""
+        n, approval = spec.get("issue"), spec.get("approval_id")
+        if type(n) is not int or type(approval) is not int or n < 1 or approval < 1:
+            return
+        reason = str(error)
+        if not re.fullmatch(r"[a-z0-9_]{1,80}", reason):
+            reason = "engineering_unclassified_wait"
+        owner, action = {
+            "engineering_checks_incomplete": ("CI", "certify_exact_sha"),
+            "engineering_checks_invalid": ("CI", "reconcile_check_inventory"),
+            "engineering_checks_identity": ("CI", "reconcile_check_identity"),
+            "engineering_dependency": ("audit", "resolve_dependency"),
+            "engineering_slot_limit": ("supervisor", "await_verified_capacity"),
+            "engineering_resource_conflict": ("supervisor", "await_resource_release"),
+            "engineering_ineligible": ("audit", "reconcile_route_or_authority"),
+            "engineering_policy_drift": ("owner", "reapprove_private_policy"),
+        }.get(reason, ("audit", "inspect_blocking_evidence"))
+        key = f"engineering-observation/{n}/{approval}"
+        now = self.clock()
+        prior = self.j.data.get(key)
+        if (prior and prior.get("reason") == reason and prior.get("phase") == "waiting"
+                and now < prior.get("next_observation_at", 0)):
+            return
+        self.save(key, "waiting", kind="engineering_observation", number=n,
+                  approval_id=approval, reason=reason, responsible=owner,
+                  next_action=action, first_seen=prior.get("first_seen", now) if prior else now,
+                  observed_at=now, next_observation_at=now+300,
+                  authority_expires_at=spec.get("expires") if type(spec.get("expires")) is int else None)
+
+    def note_acquired(self, spec):
+        key = f"engineering-observation/{spec['issue']}/{spec['approval_id']}"
+        if self.j.data.get(key, {}).get("phase") == "waiting":
+            self.save(key, "acquired", observed_at=self.clock(),
+                      next_action="supervise_exact_attempt")
+
+    def budget_rows(self):
+        rows = self.budget.transaction(lambda j: {
+            k: dict(r) for k, r in j.data.items() if k != "_quota_observation"
+        })
+        if not isinstance(rows, dict):
+            raise Blocked("budget_ledger_unavailable")
+        return {k:r for k,r in rows.items() if r.get("issue") is not None}
+
+    def eligible(self, spec, status, marker=None):
+        if self.hash(self.approval_source) != self.approval_digest or not self.budget.policy_current():
+            raise Blocked("engineering_policy_drift")
+        n = spec["issue"]
+        item, observed = self.ctl.read_items().get(n, (None, None))
+        issue, comments = self.gh.issue(n)
+        if (not item or observed != status or self.gh.main() != spec["sha"]
+                or issue.get("state") != "open" or issue.get("assignees")
+                or self.clock() >= spec["expires"] or self.ctl.stop()):
+            raise Blocked("engineering_ineligible")
+        # A complete exact-SHA/App inventory is required from the candidate
+        # verifier, supplied by the real GitHub adapter in pilot mode.
+        engineering_check_receipts(spec["sha"], self.checks(spec["sha"]))
+        owner = self.ctl.c["authority"]
+        approval_id = spec["approval_id"]
+        exact = [c for c in comments if c["id"] == approval_id
+                 and c["user"]["login"] == owner
+                 and c.get("created_at") == c.get("updated_at")]
+        body = {k:v for k,v in spec.items() if k not in ("approval_id","approval_digest")}
+        if (len(exact) != 1 or digest(exact[0]["body"]) != spec["approval_digest"]
+                or self.hash(strict_json(exact[0]["body"])) != self.hash(body)):
+            raise Blocked("engineering_decision_unverified")
+        if any(c["id"] > approval_id and (c["user"]["login"] != owner
+                   or c["body"] != marker) for c in comments):
+            raise Blocked("engineering_authority_changed")
+        if marker and sum(c["body"] == marker for c in comments) != 1:
+            raise Blocked("engineering_claim_unconfirmed")
+        if any(self.ctl.read_items().get(d, (None,None))[1] != STATES[-1]
+               for d in spec["dependencies"]):
+            raise Blocked("engineering_dependency")
+        return item
+
+    def validate(self, spec):
+        fields = {"version","decision","operation","issue","repo","sha","approval_id",
+                  "approval_digest","dependencies","branch","resources","expires","task_class",
+                  "model","effort","envelope","budget_binding"}
+        if (set(spec) != fields or type(spec["version"]) is not int or spec["version"] != 1
+                or spec["decision"] != "authorized" or spec["operation"] != "engineering"
+                or type(spec["issue"]) is not int or spec["issue"] < 1
+                or spec["repo"] != self.ctl.c["repo"] or not SHA.fullmatch(spec["sha"])
+                or type(spec["approval_id"]) is not int or spec["approval_id"] < 1
+                or not DIGEST.fullmatch(spec["approval_digest"])
+                or not isinstance(spec["dependencies"],list)
+                or any(type(d) is not int or d < 1 or d == spec["issue"] for d in spec["dependencies"])
+                or not isinstance(spec["branch"],str) or not spec["branch"]
+                or not isinstance(spec["resources"],list) or not spec["resources"]
+                or any(not isinstance(r,str) or not r for r in spec["resources"])
+                or type(spec["expires"]) is not int
+                or spec["budget_binding"] != self.budget.envelope):
+            raise Blocked("engineering_spec_invalid")
+        e = spec["envelope"]
+        if (not isinstance(e,dict) or any(e.get(k) is not True for k in
+                ("workspace_only","network_denied","auth_read_denied","docker_denied"))
+                or any(type(e.get(k)) is not int or e[k] <= 0 for k in
+                       ("cpu","memory_bytes","pids","seconds"))
+                or e["seconds"] > 120 or not isinstance(e.get("tools"),list) or not e["tools"]):
+            raise Blocked("engineering_envelope_invalid")
+
+    def reserve(self, spec):
+        self.validate(spec)
+        n, run = spec["issue"], str(spec["approval_id"])
+        key = f"engineering/{n}/{run}"
+        if key in self.j.data:
+            return None
+        if any(r.get("kind") not in ("engineering", "engineering_observation")
+               and r.get("phase") not in ("done", "denied")
+               for r in self.j.data.values()):
+            raise Blocked("documentary_slot_conflict")
+        active = [r for r in self.j.data.values()
+                  if r.get("kind") == "engineering" and r["phase"] not in ("done","denied")]
+        if any(r["number"] == n or r["spec"]["branch"] == spec["branch"]
+               or set(r["spec"]["resources"]) & set(spec["resources"]) for r in active):
+            raise Blocked("engineering_resource_conflict")
+        slots = self.budget._policy["slots"]
+        used = {r["slot"] for r in active}
+        slot = next((i for i in range(1,slots+1) if i not in used),None)
+        if slot is None:
+            raise Blocked("engineering_slot_limit")
+        item = self.eligible(spec, QUEUE)
+        fence = uuid.uuid4().hex
+        marker = f"EXECUÇÃO — EM EXECUÇÃO — #{n} — engenharia {fence}; SHA {spec['sha']}; autorização {run}."
+        # WAL before Budget: an interrupted reservation is never repeated.
+        self.save(key,"reserve_intent",kind="engineering",number=n,run_id=run,attempt=fence,
+                  slot=slot,item=item,spec=spec,marker=marker,sha=spec["sha"],
+                  approval_id=spec["approval_id"],budget_required=True,budget_status="pending")
+        verdict = self.budget.admit(n,run,fence,spec["task_class"],self.ctl.read_quota(),
+                                    model=spec["model"],effort=spec["effort"])
+        if verdict != "admitted":
+            self.save(key,"denied" if verdict not in ("budget_lock_unavailable","duplicate_attempt") else "uncertain",
+                      budget_status=verdict)
+            return None
+        self.save(key,"reserved")
+        if self.eligible(spec,QUEUE) != item:
+            raise Blocked("engineering_item_drift")
+        effective = self.runner.prepare(spec,fence)
+        if self.hash(effective) != self.hash(spec["envelope"]):
+            raise Blocked("engineering_effective_envelope_drift")
+        self.save(key,"claim_attempted")
+        self.gh.comment(n,marker)
+        if self.eligible(spec,QUEUE,marker) != item:
+            raise Blocked("engineering_claim_drift")
+        self.save(key,"move_attempted")
+        self.gh.move(item,RUN)
+        if self.eligible(spec,RUN,marker) != item:
+            raise Blocked("engineering_move_drift")
+        if self.budget.revalidate(n,run,fence,self.ctl.read_quota()) != "admitted":
+            raise Blocked("engineering_budget_revalidation")
+        deadline = min(self.clock()+self.lease_seconds,spec["expires"])
+        self.save(key,"launch_attempted",lease=deadline,
+                  hard_deadline=min(self.clock()+spec["envelope"]["seconds"],spec["expires"]))
+        def guard():
+            r = self.j.data[key]
+            if r["attempt"] != fence or self.clock() >= r["lease"]:
+                raise Blocked("engineering_lease_lost")
+            if self.eligible(spec,RUN,marker) != item:
+                raise Blocked("engineering_item_drift")
+            if self.budget.revalidate(n,run,fence,self.ctl.read_quota()) != "admitted":
+                raise Blocked("engineering_budget_revalidation")
+        guard()
+        identity = self.runner.start(spec,fence,deadline,guard)
+        if (not isinstance(identity,dict) or identity.get("fence") != fence
+                or any(not isinstance(identity.get(k),str) or not identity[k]
+                       for k in ("host","boot","unit","invocation"))
+                or not isinstance(identity.get("kernel"),list)
+                or len(identity["kernel"]) != 2
+                or any(type(x) is not int or x < 1 for x in identity["kernel"])):
+            raise Blocked("engineering_identity_unbound")
+        self.save(key,"running",identity=identity,heartbeat=self.clock())
+        return key
+
+    def terminal(self,key,r,receipt):
+        # Only exact fence/identity and independently verified cleanup can settle.
+        if (not isinstance(receipt,dict) or receipt.get("fence") != r["attempt"]
+                or receipt.get("identity") != r.get("identity")
+                or not r.get("identity")):
+            raise Blocked("engineering_terminal_identity")
+        outcome = receipt.get("outcome")
+        if outcome not in RECEIPT_OUTCOMES:
+            raise Blocked("engineering_terminal_outcome")
+        cleanup = self.runner.cleanup(r["identity"],r["attempt"]) is True
+        if not cleanup:
+            raise Blocked("engineering_cleanup_uncertain")
+        counters = sanitize_usage(receipt.get("usage")) or {}
+        # No inferred zero, no release without complete counters.
+        session = receipt.get("session")
+        thread = receipt.get("thread")
+        turn = receipt.get("turn")
+        if (not isinstance(session,str) or not session
+                or r.get("session") not in (None,session)
+                or not isinstance(thread,str) or not thread or r.get("thread") not in (None,thread)
+                or not isinstance(turn,str) or not turn or r.get("turn") not in (None,turn)
+                or receipt.get("thread_started") is not True or receipt.get("turn_started") is not True
+                or (outcome == "ok" and receipt.get("turn_completed") is not True)):
+            counters = {}
+            outcome = "blocked_or_failed"
+        elif self.budget.bind_thread(r["number"],r["run_id"],r["attempt"],thread) != "bound":
+            counters = {}
+            outcome = "blocked_or_failed"
+        self.save(key,"terminal",outcome=outcome,usage=counters,cleanup_confirmed=True,
+                  session=session if counters else None,thread=thread if counters else None,
+                  turn=turn if counters else None)
+        self.settle(key,self.j.data[key])
+
+    def settle(self,key,r):
+        verdict = self.budget.record(r["number"],r["run_id"],r["attempt"],r["usage"],
+                  outcome=r["outcome"],cleanup=r["cleanup_confirmed"],thread_id=r.get("thread"))
+        state = "settled" if verdict in ("settled","already_settled") else "held"
+        body = (f"EXECUÇÃO — AGUARDANDO AUDITORIA — #{r['number']} — engenharia {r['attempt']}; "
+                f"SHA {r['sha']}; resultado {r['outcome']}; cleanup {r['cleanup_confirmed']}; "
+                f"contabilização {state}; sem replay/autoaprovação.")
+        self.save(key,"result",return_body=body,budget_status=state)
+        self.return_result(key,self.j.data[key])
+
+    def return_result(self,key,r):
+        # Existing Controller's own-claim, conflicting-comment and readback
+        # semantics, with engineering-specific authority checked separately.
+        if r["phase"] == "result" and r["outcome"] == "ok":
+            self.eligible(r["spec"],RUN,r["marker"])
+        # Legacy return checks documentary pilots for success; perform the same
+        # exact claim/readback protocol here without treating it as documentary.
+        n = r["number"]
+        item, status = self.ctl.read_items().get(n,(None,None))
+        issue, comments = self.gh.issue(n)
+        owner = self.ctl.c["authority"]
+        bodies = [c["body"] for c in comments if c["user"]["login"] == owner]
+        if (item != r["item"] or issue.get("state") != "open" or issue.get("assignees")
+                or bodies.count(r["marker"]) != 1
+                or any(c["id"] > r["approval_id"] and (c["user"]["login"] != owner
+                       or c["body"] not in (r["marker"],r["return_body"])) for c in comments)):
+            raise Blocked("engineering_return_conflict")
+        count = bodies.count(r["return_body"])
+        if r["phase"] == "result":
+            if status != RUN or count:
+                raise Blocked("engineering_return_state")
+            self.save(key,"return_attempted")
+            self.gh.comment(n,r["return_body"])
+            return self.return_result(key,self.j.data[key])
+        if count != 1:
+            raise Blocked("engineering_return_uncertain")
+        if status == AUDIT:
+            self.save(key,"done")
+        elif status == RUN and r["phase"] == "return_attempted":
+            self.save(key,"move_return_attempted")
+            self.gh.move(item,AUDIT)
+            return self.return_result(key,self.j.data[key])
+        else:
+            raise Blocked("engineering_return_move_uncertain")
+
+    def advance(self,key,r):
+        phase = r["phase"]
+        if phase == "terminal":
+            self.settle(key,r)
+        elif phase in ("result","return_attempted","move_return_attempted"):
+            self.return_result(key,r)
+        elif phase == "running" and key not in self.restarted:
+            spec = r["spec"]
+            try:
+                if self.clock() >= min(r["lease"],r["hard_deadline"]):
+                    raise Blocked("engineering_lease_lost")
+                self.eligible(spec,RUN,r["marker"])
+                if self.budget.revalidate(r["number"],r["run_id"],r["attempt"],
+                                          self.ctl.read_quota()) != "admitted":
+                    raise Blocked("engineering_budget_revalidation")
+                receipt = self.runner.poll(r["identity"],r["attempt"])
+                if receipt is not None:
+                    self.terminal(key,r,receipt)
+                else:
+                    observed = self.runner.inspect(r["identity"],r["attempt"])
+                    if observed != r["identity"]:
+                        raise Blocked("engineering_identity_lost")
+                    progress_fn = getattr(self.runner,"progress",None)
+                    progress = progress_fn(r["identity"],r["attempt"]) if callable(progress_fn) else None
+                    fields = {}
+                    if progress is not None:
+                        if (any(r.get(k) not in (None,progress[k]) for k in ("session","thread","turn"))
+                                or progress["progress_count"] < r.get("progress_count",0)):
+                            raise Blocked("engineering_progress_identity")
+                        if self.budget.bind_thread(r["number"],r["run_id"],r["attempt"],
+                                                   progress["thread"]) != "bound":
+                            raise Blocked("engineering_progress_budget_binding")
+                        if progress["usage"] is not None:
+                            verdict=self.budget.record(r["number"],r["run_id"],r["attempt"],
+                                    progress["usage"],cumulative=True,thread_id=progress["thread"])
+                            if verdict not in ("held","duplicate_or_old_event"):
+                                raise Blocked("engineering_progress_budget_conflict")
+                        fields={k:progress[k] for k in ("session","thread","turn","progress_count")}
+                    deadline = min(self.clock()+self.lease_seconds,r["hard_deadline"])
+                    if self.runner.renew(r["identity"],r["attempt"],deadline) is not True:
+                        raise Blocked("engineering_lease_renewal_unconfirmed")
+                    self.save(key,"running",lease=deadline,heartbeat=self.clock(),**fields)
+            except Exception:
+                # A terminal/result/return boundary already persisted must never
+                # be overwritten by an error from its following external write.
+                if self.j.data[key]["phase"] == "running":
+                    self.save(key,"recovery")
+                raise
+        elif phase == "unclaimed_hold":
+            raise Blocked("engineering_unclaimed_budget_hold")
+        elif phase not in ("done","denied"):
+            # Restart/uncertain launch: never start again. Only bound identity
+            # may be cleaned; unknown usage retains Budget indefinitely.
+            self.save(key,"recovery",recovery_from=r.get("recovery_from",phase))
+            if not r.get("identity"):
+                # WAL phase positively proves no launch at these boundaries.
+                # Preserve Budget hold; never mark usage zero or release it.
+                origin = r.get("recovery_from",phase)
+                if origin == "launch_attempted" and callable(getattr(self.runner,"recover",None)):
+                    proof = self.runner.recover(r["attempt"])
+                    if (not isinstance(proof,dict) or proof.get("fence") != r["attempt"]
+                            or proof.get("cleanup_confirmed") is not True
+                            or any(not isinstance(proof.get(k),str) or not proof[k]
+                                   for k in ("unit","boot","invocation"))
+                            or not isinstance(proof.get("kernel"),list) or len(proof["kernel"]) != 2):
+                        raise Blocked("engineering_recovery_cleanup_unconfirmed")
+                    self.save(key,"terminal",outcome="blocked_or_failed",usage={},
+                              cleanup_confirmed=True,thread=None,turn=None,recovery_proof=proof)
+                    return self.settle(key,self.j.data[key])
+                if origin in ("reserve_intent","reserved","claim_attempted","move_attempted"):
+                    item,status = self.ctl.read_items().get(r["number"],(None,None))
+                    issue,comments = self.gh.issue(r["number"])
+                    owner = self.ctl.c["authority"]
+                    marked = [c for c in comments if c.get("body") == r["marker"]
+                              and c["user"]["login"] == owner]
+                    if item != r["item"] or issue.get("state") != "open" or issue.get("assignees"):
+                        raise Blocked("engineering_reconciliation_required")
+                    if any(c["id"] > r["approval_id"] and c not in marked for c in comments):
+                        raise Blocked("engineering_reconciliation_conflict")
+                    if status == RUN and len(marked) == 1 and origin == "move_attempted":
+                        self.save(key,"terminal",outcome="blocked_or_failed",usage={},
+                                  cleanup_confirmed=True,thread=None,turn=None,
+                                  boundary_proof="no_launch_intent_confirmed_claim")
+                        return self.settle(key,self.j.data[key])
+                    if status == QUEUE and not marked and origin in ("reserve_intent","reserved"):
+                        self.save(key,"unclaimed_hold",boundary_proof="no_claim_or_launch_intent")
+                        raise Blocked("engineering_unclaimed_budget_hold")
+                raise Blocked("engineering_reconciliation_required")
+            if self.runner.cleanup(r["identity"],r["attempt"]) is not True:
+                raise Blocked("engineering_cleanup_uncertain")
+            self.save(key,"terminal",outcome="blocked_or_failed",usage={},
+                      cleanup_confirmed=True,thread=None,turn=None)
+            self.settle(key,self.j.data[key])
+
+    def tick(self):
+        # Detect reserve without WAL (foreign/legacy or orphan), without
+        # deleting evidence. A WAL with an unconfirmed reservation is held.
+        errors = []
+        try:
+            rows = self.budget_rows()
+            known = {f"{r['number']}/{r['run_id']}/{r['attempt']}" for r in self.j.data.values()
+                     if r.get("kind") == "engineering"}
+            if any(k not in known and r["phase"] != "settled" for k,r in rows.items()):
+                errors.append(Blocked("engineering_orphan_reservation"))
+        except Exception as exc:
+            errors.append(exc)
+        # Do not let failure of one slot suppress supervision of the others.
+        # Never renew a slot whose own authority/lease cannot be verified.
+        for key,r in list(self.j.data.items()):
+            if r.get("kind") == "engineering":
+                try:
+                    self.advance(key,r)
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise errors[0]
+        if any(r.get("phase") not in ("running","done","denied")
+               for r in self.j.data.values() if r.get("kind") == "engineering"):
+            return "reconciliation_required"
+        # A returned attempt with verified cleanup may retain unknown token
+        # consumption. Its Budget reservation remains held and participates in
+        # every later admission; it need not freeze unrelated safe capacity.
+        for spec in self.approvals.values():
+            try:
+                result = self.reserve(spec)
+                if result is not None:
+                    self.note_acquired(spec)
+            except Blocked as error:
+                # If an effect boundary exists, stop instead of continuing with
+                # another claim. Pure eligibility/conflict denial is harmless.
+                key = f"engineering/{spec['issue']}/{spec['approval_id']}"
+                if key in self.j.data:
+                    raise
+                self.note_waiting(spec, error)
+        return "observed"
 
 def documentary_prompt(context, documents):
     """Only validated context and exact-SHA fixed documents, never issue prose."""
