@@ -137,11 +137,16 @@ class Adapter(unittest.TestCase):
         self.spec.update(model="model", effort="low")
         self.spec["envelope"].update(
             tools=["codex-app-server"],
+            max_gross_tokens=25000,
             prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest(),
         )
         runner = EngineeringCodexRunner(self.root, self.root, self.root, prompt,
                                         clock=lambda:100, backend=self.backend)
         self.assertEqual(runner.job(self.spec)["mode"], "native_engineering")
+        saved_limit = self.spec["envelope"].pop("max_gross_tokens")
+        with self.assertRaises(n.ContainmentError):
+            runner.job(self.spec)
+        self.spec["envelope"]["max_gross_tokens"] = saved_limit
         self.spec["envelope"]["prompt_sha256"] = "0" * 64
         with self.assertRaises(n.ContainmentError):
             runner.prepare(self.spec,self.fence)
@@ -167,7 +172,7 @@ class Adapter(unittest.TestCase):
         prompt.write_text("bounded engineering task")
         prompt.chmod(0o600)
         self.spec.update(model="model",effort="low")
-        self.spec["envelope"].update(tools=["codex-app-server"],
+        self.spec["envelope"].update(tools=["codex-app-server"],max_gross_tokens=25000,
             prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest())
         runner=EngineeringCodexRunner(self.root,self.root,self.root,prompt,
                                       clock=lambda:100,backend=self.backend)

@@ -129,7 +129,8 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
         import hashlib
         import re
         if (metadata_only or not isinstance(engineering, dict)
-                or set(engineering) != {'checkout','sha','model','effort','prompt_sha256'}
+                or set(engineering) != {'checkout','sha','model','effort','prompt_sha256',
+                                        'max_gross_tokens'}
                 or not isinstance(engineering['checkout'], str)
                 or not Path(engineering['checkout']).is_dir()
                 or not isinstance(engineering['sha'], str)
@@ -137,7 +138,9 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                 or not isinstance(engineering['prompt_sha256'], str)
                 or not re.fullmatch('[0-9a-f]{64}', engineering['prompt_sha256'])
                 or not isinstance(engineering['model'], str) or not engineering['model']
-                or not isinstance(engineering['effort'], str) or not engineering['effort']):
+                or not isinstance(engineering['effort'], str) or not engineering['effort']
+                or type(engineering['max_gross_tokens']) is not int
+                or not 1 <= engineering['max_gross_tokens'] <= 2**53 - 1):
             raise RuntimeError('engineering_job_invalid')
         prompt = (root / 'prompt.txt').read_text()
         if (hashlib.sha256(prompt.encode()).hexdigest() != engineering['prompt_sha256']
@@ -518,6 +521,7 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                                          engineering['model'], engineering['effort'],
                                          checkpoint, evidence,
                                          seconds=min(120, max(1, int(deadline-time.monotonic()))),
+                                         max_gross_tokens=engineering['max_gross_tokens'],
                                          factory=factory)
             archive_after = s.run(ns + ['/usr/bin/tar','-c','-C',jp(d/'work'),'.'],
                                   capture_output=True,timeout=15,check=True).stdout

@@ -145,11 +145,13 @@ class EngineeringCodexRunner(EngineeringFixtureRunner):
     def job(self, spec):
         e = spec["envelope"]
         if (set(e) != {"cpu","memory_bytes","pids","seconds","tools","workspace_only",
-                       "network_denied","auth_read_denied","docker_denied","prompt_sha256"}
+                       "network_denied","auth_read_denied","docker_denied","prompt_sha256",
+                       "max_gross_tokens"}
                 or e["tools"] != ["codex-app-server"]
                 or any(e[k] is not True for k in
                        ("workspace_only","network_denied","auth_read_denied","docker_denied"))
                 or type(e["seconds"]) is not int or not 6 <= e["seconds"] <= 120
+                or type(e["max_gross_tokens"]) is not int or e["max_gross_tokens"] < 1
                 or not isinstance(e["prompt_sha256"],str)
                 or not re.fullmatch(r"[0-9a-f]{64}",e["prompt_sha256"])):
             raise n.ContainmentError("engineering_codex_envelope_invalid")
@@ -157,6 +159,7 @@ class EngineeringCodexRunner(EngineeringFixtureRunner):
                "dedicated":str(self.dedicated),"context":{},
                "engineering":{"checkout":str(self.checkout),"sha":spec["sha"],
                               "model":spec["model"],"effort":spec["effort"],
+                              "max_gross_tokens":e["max_gross_tokens"],
                               "prompt_sha256":e["prompt_sha256"]}}
         n.engineering_limits(job)
         return job

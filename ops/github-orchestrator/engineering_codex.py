@@ -79,7 +79,8 @@ def _effective_thread(started, thread, cwd, model, effort):
 class CodexTurn:
     """Single-use RPC bridge; all metadata emitted to evidence is sanitized."""
 
-    def __init__(self, process, guard, evidence, *, clock=time.monotonic):
+    def __init__(self, process, guard, evidence, *, clock=time.monotonic,
+                 max_gross_tokens=None):
         self.process, self.guard, self.evidence, self.clock = process, guard, evidence, clock
         self.selector = selectors.DefaultSelector()
         self.selector.register(process.stdout, selectors.EVENT_READ)
@@ -89,6 +90,7 @@ class CodexTurn:
         self.usage = None
         self.progress = 0
         self.deferred = []
+        self.max_gross_tokens = max_gross_tokens
 
     def send(self, value):
         self.guard()
@@ -163,6 +165,13 @@ class CodexTurn:
             self.usage = counters
             self.evidence({"kind": "usage", "session": self.session,
                            "thread": self.thread, "turn": self.turn, "usage": counters})
+            # Provider notifications are asynchronous. This cancels on the
+            # first observed limit, while preserving the measured counters;
+            # in-flight tokens remain uncertain and the Budget hold remains.
+            if (self.max_gross_tokens is not None
+                    and counters["input_tokens"] + counters["output_tokens"]
+                    >= self.max_gross_tokens):
+                raise CodexProtocolError("usage_budget_exceeded")
         elif method in ("item/started", "item/completed", "turn/diff/updated"):
             if (not self.started or params.get("threadId") != self.thread
                     or params.get("turnId") != self.turn):
@@ -254,16 +263,19 @@ def terminate(process):
 
 
 def run_codex_turn(codex, prompt, cwd, model, effort, guard, evidence, *,
-                   seconds=120, factory=subprocess.Popen):
+                   seconds=120, max_gross_tokens=None, factory=subprocess.Popen):
     """Execute one real turn. Caller owns isolated process/cgroup and evidence."""
     if (not os.path.isabs(codex) or not os.path.isfile(codex)
-            or type(seconds) is not int or not 1 <= seconds <= 120):
+            or type(seconds) is not int or not 1 <= seconds <= 120
+            or (max_gross_tokens is not None and
+                (type(max_gross_tokens) is not int or not 1 <= max_gross_tokens <= 2**53 - 1))):
         raise CodexProtocolError("client_or_window_invalid")
     process = factory([codex, "app-server", "--listen", "stdio://", "--strict-config"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL, bufsize=0, cwd=cwd,
                       start_new_session=True)
-    bridge = CodexTurn(process, guard, evidence)
+    bridge = CodexTurn(process, guard, evidence,
+                       max_gross_tokens=max_gross_tokens)
     try:
         return bridge.run(prompt=prompt, cwd=cwd, model=model, effort=effort,
                           deadline=time.monotonic()+seconds)

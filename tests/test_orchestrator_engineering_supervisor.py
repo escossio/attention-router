@@ -232,6 +232,15 @@ class TestSupervisor(unittest.TestCase):
         self.assertFalse(self.gh.writes)
         self.assertFalse(self.runner.launches)
 
+    def test_observed_gross_limit_must_equal_approved_class_reserve(self):
+        self.add(600)
+        spec = self.specs["600"]
+        spec["envelope"]["max_gross_tokens"] = 101
+        with self.assertRaisesRegex(m.Blocked, "engineering_envelope_invalid"):
+            self.sup.validate(spec)
+        spec["envelope"]["max_gross_tokens"] = 100
+        self.sup.validate(spec)
+
     def test_real_github_pilot_seam_requires_explicit_runner_and_policy(self):
         import sys
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ops/github-orchestrator"))

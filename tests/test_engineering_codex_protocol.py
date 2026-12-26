@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -23,7 +24,7 @@ class Wire(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
         script = textwrap.dedent('''
-            import json, os, sys
+            import json, os, sys, time
             thread = "00000000-0000-4000-8000-000000000001"
             session = "00000000-0000-4000-8000-000000000002"
             turn = "00000000-0000-4000-8000-000000000003"
@@ -71,19 +72,24 @@ class Wire(unittest.TestCase):
                     emit({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":{"id":"x"}}})
                     if os.environ.get("FAULT") != "no_usage":
                         emit({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":turn,"tokenUsage":{"total":{"inputTokens":12,"cachedInputTokens":2,"outputTokens":4,"reasoningOutputTokens":1,"totalTokens":16}}}})
+                    if os.environ.get("FAULT") == "slow_after_usage": time.sleep(5)
                     emit({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})
         ''')
         self.fake = self.path / "fake.py"
         self.fake.write_text(script)
 
-    def run_wire(self, fault=None):
+    def run_wire(self, fault=None, max_gross_tokens=None, processes=None):
         events = []
         def factory(args, **kwargs):
-            return subprocess.Popen([sys.executable, str(self.fake)],
-                                    env={**os.environ, "FAULT": fault or ""}, **kwargs)
+            process = subprocess.Popen([sys.executable, str(self.fake)],
+                                       env={**os.environ, "FAULT": fault or ""}, **kwargs)
+            if processes is not None:
+                processes.append(process)
+            return process
+        options = {"max_gross_tokens": max_gross_tokens} if max_gross_tokens is not None else {}
         result = run_codex_turn(str(self.fake), "offline task", str(self.path),
                                 "model", "low", lambda: None, events.append,
-                                seconds=3, factory=factory)
+                                seconds=3, factory=factory, **options)
         return result, events
 
     def test_real_rpc_sequence_and_ids(self):
@@ -103,6 +109,15 @@ class Wire(unittest.TestCase):
     def test_missing_usage_is_not_zero(self):
         with self.assertRaisesRegex(CodexProtocolError, "terminal_or_usage_unconfirmed"):
             self.run_wire("no_usage")
+
+    def test_observed_gross_limit_cancels_turn(self):
+        processes = []
+        started = time.monotonic()
+        with self.assertRaisesRegex(CodexProtocolError, "usage_budget_exceeded"):
+            self.run_wire("slow_after_usage", max_gross_tokens=15, processes=processes)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
 
     def test_progress_before_turn_start_is_rejected(self):
         with self.assertRaisesRegex(CodexProtocolError, "progress_identity"):

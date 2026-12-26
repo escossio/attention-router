@@ -1640,6 +1640,11 @@ class EngineeringSupervisor:
                        ("cpu","memory_bytes","pids","seconds"))
                 or e["seconds"] > 120 or not isinstance(e.get("tools"),list) or not e["tools"]):
             raise Blocked("engineering_envelope_invalid")
+        if ("max_gross_tokens" in e and
+                (type(e["max_gross_tokens"]) is not int or
+                 e["max_gross_tokens"] != self.budget._policy.get("classes", {}).get(
+                     spec["task_class"], {}).get("tokens"))):
+            raise Blocked("engineering_envelope_invalid")
 
     def reserve(self, spec):
         self.validate(spec)
