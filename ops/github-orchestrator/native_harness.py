@@ -457,6 +457,17 @@ def run_candidate(root, dedicated, context, seconds, guard, *, metadata_only=Fal
                     or account['status'] not in ('observed','unknown')):
                 raise RuntimeError('account_probe_invalid')
             result = {'outcome':'metadata_only','account':account,'runner':rr}
+            if context.get('pilot_thread_probe') is True:
+                # A real app-server thread is ephemeral and receives no turn.
+                # This checks the effective engineering profile in the same jail
+                # that a later authorized worker would use, without inference.
+                from engineering_codex import probe_codex_thread
+                def factory(args, **kwargs):
+                    kwargs['cwd'] = '/'
+                    return s.Popen(client + args, **kwargs)
+                result['thread_probe'] = probe_codex_thread(
+                    str(exe), str(d / 'work'), 'gpt-6.2-sol', 'low', checkpoint,
+                    seconds=15, factory=factory)
         elif engineering is not None:
             import hashlib
             from engineering_codex import run_codex_turn

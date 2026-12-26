@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/github-orchestrator"))
-from engineering_codex import CodexProtocolError, run_codex_turn
+from engineering_codex import CodexProtocolError, probe_codex_thread, run_codex_turn
 
 
 THREAD = "00000000-0000-4000-8000-000000000001"
@@ -35,8 +35,29 @@ class Wire(unittest.TestCase):
                 elif x.get("method") == "thread/start":
                     assert x["params"]["ephemeral"] is True
                     assert x["params"]["approvalPolicy"] == "never"
-                    emit({"id":2,"result":{"thread":{"id":thread,"sessionId":session}}})
+                    if os.environ.get("FAULT") == "require_no_fallback":
+                        assert x["params"].get("allowProviderModelFallback") is False
+                    cwd = x["params"]["cwd"]
+                    model = x["params"]["model"]
+                    effective = {"cwd":cwd,"model":model,"modelProvider":"openai",
+                                 "approvalPolicy":"never","reasoningEffort":"low",
+                                 "activePermissionProfile":{"id":":workspace"},
+                                 "sandbox":{"type":"workspaceWrite","networkAccess":False,
+                                            "writableRoots":[]},
+                                 "thread":{"id":thread,"sessionId":session,"cwd":cwd,"ephemeral":True,
+                                           "model":model,"modelProvider":"openai"}}
+                    fault = os.environ.get("FAULT")
+                    if fault == "fallback_model": effective["model"] = "other-model"
+                    if fault == "wrong_provider": effective["modelProvider"] = "other"
+                    if fault == "wrong_cwd": effective["cwd"] = "/tmp/other"
+                    if fault == "danger_sandbox": effective["sandbox"] = {"type":"dangerFullAccess"}
+                    if fault == "network_sandbox": effective["sandbox"]["networkAccess"] = True
+                    if fault == "wrong_profile": effective["activePermissionProfile"]["id"] = "documentary"
+                    if fault == "wrong_effort": effective["reasoningEffort"] = "high"
+                    emit({"id":2,"result":effective})
                 elif x.get("method") == "turn/start":
+                    if os.environ.get("PROBE_MARKER"):
+                        open(os.environ["PROBE_MARKER"], "w").write("turn-started")
                     assert x["params"]["threadId"] == thread
                     assert x["params"]["input"] == [{"type":"text","text":"offline task"}]
                     # Notifications before the response are legal and must keep
@@ -84,6 +105,28 @@ class Wire(unittest.TestCase):
     def test_progress_before_turn_start_is_rejected(self):
         with self.assertRaisesRegex(CodexProtocolError, "progress_identity"):
             self.run_wire("early_progress")
+
+    def test_effective_thread_drift_blocks_turn(self):
+        for fault in ("fallback_model", "wrong_provider", "wrong_cwd",
+                      "danger_sandbox", "network_sandbox", "wrong_profile",
+                      "wrong_effort"):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(CodexProtocolError, "thread_effective_mismatch"):
+                    self.run_wire(fault)
+
+    def test_provider_fallback_must_be_disabled_explicitly(self):
+        receipt, _ = self.run_wire("require_no_fallback")
+        self.assertEqual(receipt["outcome"], "ok")
+
+    def test_real_wire_probe_stops_before_turn(self):
+        marker = self.path / "turn-attempted"
+        def factory(args, **kwargs):
+            return subprocess.Popen([sys.executable, str(self.fake)],
+                                    env={**os.environ, "PROBE_MARKER": str(marker)}, **kwargs)
+        receipt = probe_codex_thread(str(self.fake), str(self.path), "model", "low",
+                                     lambda: None, factory=factory)
+        self.assertEqual(receipt, {"effective": True, "turn_started": False})
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
